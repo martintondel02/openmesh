@@ -7,9 +7,11 @@
 #   docker build -f packaging/Dockerfile -t openmesh-backbone:0.2.0 .
 #
 # Or use packaging/docker-compose.yml. The image runs as an unprivileged user and keeps all
-# mutable state under /var/lib/openmesh (mount a volume there). The panel/API listens on
-# 0.0.0.0:8787 by default so a published port works; override the command to bind
-# 127.0.0.1:8787 when using host networking (the compose example does this).
+# mutable state under /var/lib/openmesh (mount a volume there). The panel/API binds loopback
+# (127.0.0.1:8787) by default: exposing the token-protected control API on every interface is
+# never the safe default. To publish the panel, override the command with an explicit
+# `--listen 0.0.0.0:8787` *and* a host firewall/reverse proxy; use host networking (the compose
+# example) for normal deployments.
 #
 # Not built on the OpenMesh development host (no Docker); syntax and stages are reviewed and
 # documented rather than verified locally. See docs/install for the supported installer path.
@@ -72,4 +74,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["openmesh-bridge"]
 CMD ["backbone", "--data-dir", "/var/lib/openmesh", \
-     "--serve-web", "/usr/share/openmesh/web", "--listen", "0.0.0.0:8787"]
+     "--serve-web", "/usr/share/openmesh/web", "--listen", "127.0.0.1:8787"]

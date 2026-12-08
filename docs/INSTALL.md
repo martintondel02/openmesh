@@ -319,12 +319,16 @@ docker volume create openmesh-data
 docker run -d --name openmesh-backbone --restart unless-stopped \
   --network host \
   -v openmesh-data:/var/lib/openmesh \
-  openmesh-backbone:0.2.0
+  openmesh-backbone:0.2.0 \
+  backbone --data-dir /var/lib/openmesh --serve-web /usr/share/openmesh/web \
+  --listen 127.0.0.1:8787
 ```
 
 * On Linux, `--network host` is recommended: the backbone then sees real peer IPs (per-IP
   handshake rate limiting) and port 9443 is directly reachable. The container binds the panel to
-  `127.0.0.1:8787` by default in the Compose file.
+  `127.0.0.1:8787` by default (image CMD and Compose), so the API is reachable only from the host,
+  an SSH tunnel or a TLS reverse proxy. Publishing the API on `0.0.0.0` requires an explicit
+  `--listen` override plus firewall/proxy rules — it is not the default.
 * On Docker Desktop (macOS/Windows), host networking is restricted; publish
   `9443:9443` and `127.0.0.1:8787:8787` instead. All remote peers then appear as the Docker
   gateway IP, so per-IP rate limiting becomes global — acceptable for a small trusted network,
