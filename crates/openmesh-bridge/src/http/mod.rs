@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::activity::{self, ActivityLog};
-use crate::attachments::MAX_ATTACHMENT_BYTES;
+use crate::attachments::{MAX_ATTACHMENT_BYTES, validate_mime};
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
 use crate::runtime::{self, CommandError, CommandKind, Shared};
@@ -1096,6 +1096,9 @@ async fn upload_attachment(request: &HttpRequest, state: &Arc<HttpState>) -> Htt
             serde_json::json!({ "error": "bad_request", "message": "Content-Type required" }),
         );
     }
+    if let Err(error) = validate_mime(&content_type) {
+        return bad_request(&error.to_string());
+    }
     let filename = request.header("x-openmesh-filename").map(|s| s.to_string());
     let duration_ms = request
         .header("x-openmesh-duration-ms")
@@ -1501,6 +1504,40 @@ mod tests {
         assert_eq!(request.method, "POST");
         assert_eq!(request.body, b"hello");
         assert_eq!(request.header("content-type"), Some("text/plain"));
+    }
+
+    #[tokio::test]
+    async fn invalid_upload_mime_is_a_bad_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let bridge = crate::Bridge::start(crate::BridgeOptions {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            token: Some("integration-test-token".to_string()),
+            token_file: dir.path().join("bridge-token"),
+            db_path: data_dir.join("openmesh.redb"),
+            identity_seed_path: data_dir.join("identity.key"),
+            data_dir,
+            api_only: true,
+            ..crate::BridgeOptions::default()
+        })
+        .await
+        .unwrap();
+        let mut stream = TcpStream::connect(bridge.addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /api/attachments HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer integration-test-token\r\nContent-Type: not-a-mime\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let attachment_count = bridge.shared.store.attachment_count().unwrap();
+        bridge.shutdown().await;
+
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains("bad_request"), "{response}");
+        assert_eq!(attachment_count, 0);
     }
 
     #[test]
