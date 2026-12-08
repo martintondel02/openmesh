@@ -221,9 +221,9 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | **Mirrored internet content** | Copyright, privacy, stale content | Opt-in mirroring, provenance labels, sanitization, no silent rehosting |
 | **Remote code in pages** | XSS/escape risk | Declarative-only default; WASM apps signed, sandboxed, capability-scoped, clearly labelled |
 | **OBB/2 mutual authentication** | Backbone trust model | [ADR 0016](adr/0016-obb-2-trust-model.md): per-peer Ed25519/X25519 authenticated + encrypted sessions (no new deps), opt-in until v1.0, external review gate |
-| **Identity seed at rest** | Bridge and Android store the seed plaintext today | [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md): versioned encrypted envelope + operator key file / Android Keystore, identity-preserving migration |
+| **Identity seed at rest** | The bridge stores the seed plaintext today (Android is already Keystore-wrapped) | [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md): versioned encrypted envelope + operator key file, identity-preserving migration (bridge implemented on the audit branch) |
 | **msg_id-only storage and API** | Cross-sender overwrite; ambiguous message commands | [ADR 0015](adr/0015-composite-storage-keys.md): composite `(sender, msg_id)` schema v2 with resumable migration and 409 for ambiguity |
-| **Client data safety and durability** | Android cache/logging/atomicity; firmware sequence/RNG/store | [ADR 0017](adr/0017-android-firmware-data-safety.md): sender-scoped keys, redaction, Keystore, atomic writes, wear-leveled sequence slots, fail-closed RNG |
+| **Client data safety and durability** | Android cache/logging/PSK-at-rest/atomicity; firmware sequence/RNG/store | [ADR 0017](adr/0017-android-firmware-data-safety.md): sender-scoped keys, log redaction, wrapped PSKs, atomic writes, wear-leveled sequence slots, fail-closed RNG |
 | **Deferred Rust majors** | Dependency drift over time | Dependabot groups minor/patch; majors get a dedicated crypto/wire/FFI migration task |
 | **Single-maintainer bus factor** | Delivery risk | Contracts, docs, CI gates, release automation, open source |
 

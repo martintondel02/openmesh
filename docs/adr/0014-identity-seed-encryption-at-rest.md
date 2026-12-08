@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Firmware | `sealSeedAtRest` with an MCU-unique-id-derived key ([main.cpp](../../firmware/src/main.cpp)); documented as protection against casual flash extraction only | Compliant as scoped; threat model must be documented consistently |
 | Bridge | plaintext hex in `identity.key` (mode 0600) | **Not compliant**: disk image, backup, container volume or accidental copy exposes the node identity |
-| Android | plaintext seed in DataStore preferences; the FFI contract explicitly says the app must store it encrypted | **Not compliant** |
+| Android | already wrapped with an Android Keystore AES-GCM key (`IdentityStore`); only IV+ciphertext is persisted in DataStore | Compliant |
 
 The seed is the root of the node identity (Ed25519 + X25519) and of all derived state. Rotating it
 silently is worse than disclosing it, so any scheme must never replace an unreadable seed. The
@@ -38,8 +38,10 @@ host, a compromised process, or memory scraping; that is out of scope and must b
    - `OPENMESH_IDENTITY_KEY_FILE` — a file containing 32 raw bytes or 64 hex characters, intended
      for systemd `LoadCredential=` / Docker secrets. Derive the envelope key with
      HKDF-SHA256(domain `openmesh/v1/identity-kek`).
-   - Android: an **Android Keystore** AES-GCM key (hardware-backed where available) wraps the seed;
-     implemented with platform APIs only (no new dependency).
+   - Android: **no change needed** — `IdentityStore` already wraps the seed with a
+     hardware-backed Android Keystore AES-GCM key using platform APIs only; the audit confirmed this
+     is the intended scheme, and the remaining Android at-rest gap is channel PSK material in
+     invite URLs (see [ADR 0017](0017-android-firmware-data-safety.md)).
    - No key configured: keep writing/reading the existing plaintext v1 file, but log a prominent
      startup warning. Do **not** derive a "key" from `/etc/machine-id` or similar: that is
      obfuscation, breaks data-dir relocation, and would look like compliance without being it.
@@ -53,9 +55,8 @@ host, a compromised process, or memory scraping; that is out of scope and must b
    startup/error paths do not contain the seed hex.
 6. **Firmware** keeps its existing scheme; the key source (MCU unique id) and its limits are
    documented in `firmware/README.md` and cross-referenced from the protocol note. No format change.
-7. **Android** adopts the Keystore wrapper and migrates the existing plaintext value in place
-   (read → wrap → write → verify → delete plaintext), with a hard failure if the migration cannot
-   complete rather than silently generating a new identity.
+7. **Android** keeps its existing Keystore wrapper; the wrapper is documented as the compliant
+   scheme (no migration needed).
 
 ## 3. Consequences
 
@@ -74,8 +75,8 @@ host, a compromised process, or memory scraping; that is out of scope and must b
   v2 without key refuses; corrupted seed still never rotates (extends the existing regression).
 - Integration: start bridge with key, restart, node id stable; assert the on-disk file no longer
   contains the seed hex; reset rotates atomically.
-- Android: JVM tests for wrap/unwrap and migration idempotence; instrumentation/device check for
-  Keystore availability remains a hardware QA gate.
+- Android: the existing JVM suite covers the Keystore-backed identity store; a device check
+  remains a hardware QA gate.
 - Docs: `PROTOCOL.md` key-storage section, `docs/INSTALL.md`, `docs/operations/`, firmware README,
   help topic for "Identity and recovery".
 

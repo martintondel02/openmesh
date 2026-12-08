@@ -18,7 +18,9 @@ not need protocol changes:
    overwrite another conversation's cached content.
 2. `MeshLog` calls include payload sizes and, in some paths, message bodies/PSK material; logcat
    is readable by adb and bug-report tooling.
-3. The identity seed is stored as plaintext in DataStore (see ADR 0014).
+3. Channel invite URLs (which embed the channel PSK as `psk=…`) are persisted verbatim in Room, so
+   channel PSK material sits in plaintext at rest. (The identity seed itself is already wrapped
+   with an Android Keystore key — see ADR 0014.)
 4. Attachment writes are not atomic: a crash mid-write leaves a truncated file that later reads
    as valid.
 5. Identity reset and engine start/stop race: concurrent reset/start can leave a half-reset state
@@ -46,9 +48,10 @@ not need protocol changes:
    the local peer. Message bodies, attachment bytes, PSKs, seeds and tokens are never logged; a
    redaction helper is used in error paths. Regression tests assert that representative paths do
    not contain body/PSK strings.
-3. **Seed at rest via Android Keystore AES-GCM**, platform APIs only (no new dependency), with
-   in-place migration per ADR 0014. Failure to unwrap is a hard, user-visible error, never a new
-   identity.
+3. **Channel PSK material at rest.** Persist invite URLs wrapped with the existing
+   Keystore-backed AES-GCM helper (`enc:v1:` prefix); unwrap on read, treat legacy plaintext
+   rows as readable and re-wrap them on the next write. A failed unwrap is a user-visible error,
+   never a silently dropped channel.
 4. **Atomic attachment writes.** Write to `*.part`, fsync, rename over the final name; startup
    discards stale `.part` files; readers verify a stored length/checksum before use.
 5. **Serialized lifecycle.** One mutex/state machine owns start, stop, reset and demo-mode
