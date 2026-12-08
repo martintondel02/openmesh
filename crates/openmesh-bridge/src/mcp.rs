@@ -287,21 +287,21 @@ fn http_error(status: u16, value: &Value) -> ToolError {
 
 /// Remove bearer secrets from strings before they reach a model.
 fn redact_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for token in text.split_inclusive('&') {
-        if let Some((key, _value)) = token.split_once('=') {
-            if matches!(key, "token" | "psk" | "identity" | "seed") {
-                out.push_str(key);
-                out.push_str("=<redacted-by-mcp>");
-                if token.ends_with('&') {
-                    out.push('&');
-                }
-                continue;
-            }
-        }
-        out.push_str(token);
+    crate::transport::backbone::redact_connection_string(text)
+}
+
+/// Recursively redact secret query values in every string of a JSON payload.
+///
+/// Tool results can nest the connection string inside commands (for example the
+/// `openmesh-bridge join '<url>'` setup step), so redacting only the top-level
+/// `connection_string` field is not enough.
+fn redact_json_secrets(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_json_secrets),
+        Value::Object(map) => map.values_mut().for_each(redact_json_secrets),
+        _ => {}
     }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1139,9 +1139,9 @@ impl McpServer {
             "openmesh_backbone_setup" => {
                 let setup = self.get("/api/backbone/setup").await?;
                 let mut safe = setup.clone();
-                if let Some(connection) = safe.get("connection_string").and_then(|v| v.as_str()) {
-                    safe["connection_string"] = json!(redact_secrets(connection));
-                }
+                // Sanitize every string, not just `connection_string`: the setup steps embed the
+                // same connection string inside copy-paste commands.
+                redact_json_secrets(&mut safe);
                 let text = format!(
                     "Backbone setup: listen {} (auth {}). The connection-string token is redacted here — copy the full string from the web panel (panel_url: {}).",
                     safe.get("listen").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -1844,10 +1844,44 @@ mod tests {
 
     #[test]
     fn secrets_are_redacted() {
-        let text = "openmesh://backbone?host=x&port=1&token=abc123&name=y";
-        let redacted = redact_secrets(text);
-        assert!(!redacted.contains("abc123"));
-        assert!(redacted.contains("token=<redacted-by-mcp>"));
-        assert!(redacted.contains("name=y"));
+        for text in [
+            "openmesh://backbone?host=x&port=1&token=abc123&name=y",
+            "openmesh://backbone?token=abc123&host=x&port=1&name=y",
+            "openmesh://backbone?host=x&port=1&name=y&token=abc123",
+            "openmesh://backbone?host=x&%74oken=abc123&port=1",
+        ] {
+            let redacted = redact_secrets(text);
+            assert!(!redacted.contains("abc123"), "leaked token in {redacted}");
+            assert!(
+                redacted.contains("redacted"),
+                "token not marked: {redacted}"
+            );
+            assert!(redacted.contains("host=x"), "prefix lost: {redacted}");
+        }
+    }
+
+    #[test]
+    fn nested_backbone_setup_payloads_are_fully_redacted() {
+        let mut setup = json!({
+            "listen": "0.0.0.0:9443",
+            "connection_string": "openmesh://backbone?host=x&port=9443&token=SUPERSECRET&node=abc",
+            "steps": [
+                {"title": "Connect a gateway", "commands": ["openmesh-bridge join 'openmesh://backbone?host=x&port=9443&token=SUPERSECRET&node=abc'"]},
+                {"title": "Nested", "commands": [{"note": "token=SUPERSECRET"}]}
+            ],
+            "firewall": {"ufw": ["sudo ufw allow 9443/tcp"]}
+        });
+        redact_json_secrets(&mut setup);
+        let serialized = serde_json::to_string(&setup).unwrap();
+        assert!(
+            !serialized.contains("SUPERSECRET"),
+            "setup leaked the token: {serialized}"
+        );
+        assert!(
+            serialized.contains("openmesh-bridge join"),
+            "command must stay readable"
+        );
+        assert!(serialized.contains("host=x"));
+        assert!(serialized.contains("port=9443"));
     }
 }

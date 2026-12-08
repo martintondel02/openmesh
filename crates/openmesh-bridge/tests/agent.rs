@@ -880,7 +880,13 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         !connection.contains(token),
         "MCP must not leak the OBB token"
     );
-    assert!(connection.contains("redacted-by-mcp"));
+    assert!(connection.contains("redacted"));
+    // The setup steps embed the same connection string, so scan the entire tool response.
+    let serialized_setup = serde_json::to_string(&setup["result"]).unwrap();
+    assert!(
+        !serialized_setup.contains(token),
+        "MCP setup output must not leak the OBB token anywhere: {serialized_setup}"
+    );
 
     mcp.shutdown().await;
     bridge.shutdown().await;

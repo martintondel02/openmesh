@@ -246,18 +246,68 @@ fn valid_link_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Replace the `token=...` query value of a connection string with `redacted`.
+/// Percent-decode one query key (`%74oken` must still be treated as `token`).
+fn decoded_query_key(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Redact sensitive query values (`token`, and the invite secrets `psk`/`identity`/`seed`) in a
+/// connection string or URL. Works regardless of parameter order or an embedded URL prefix
+/// (`openmesh://backbone?token=...`), and tolerates percent-encoded key names.
 pub fn redact_connection_string(url: &str) -> String {
+    fn redact_part(part: &str, out: &mut String) {
+        // Keep the URL prefix/scheme and everything before `?` untouched.
+        let (prefix, query) = match part.split_once('?') {
+            Some((prefix, query)) => (Some(prefix), query),
+            None => (None, part),
+        };
+        if let Some(prefix) = prefix {
+            out.push_str(prefix);
+            out.push('?');
+        }
+        let (key, value) = match query.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (query, None),
+        };
+        let sensitive = matches!(
+            decoded_query_key(key).to_ascii_lowercase().as_str(),
+            "token" | "psk" | "identity" | "seed"
+        );
+        if sensitive {
+            out.push_str(key);
+            out.push_str("=redacted");
+        } else {
+            out.push_str(query);
+            let _ = value;
+        }
+    }
+
     let mut out = String::with_capacity(url.len());
     for (index, part) in url.split('&').enumerate() {
         if index > 0 {
             out.push('&');
         }
-        if part.starts_with("token=") {
-            out.push_str("token=redacted");
-        } else {
-            out.push_str(part);
-        }
+        redact_part(part, &mut out);
     }
     out
 }
