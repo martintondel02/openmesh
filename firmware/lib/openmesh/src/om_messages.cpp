@@ -592,17 +592,26 @@ bool decodeIdsMap(const uint8_t* cbor, size_t len, uint32_t* ids, uint8_t& count
     size_t pairs = 0;
     if (!r.mapHeader(pairs)) return false;
     count = 0;
+    bool have_ids = false;
     for (size_t i = 0; i < pairs && r.ok(); ++i) {
         const uint8_t* key = nullptr;
         size_t key_len = 0;
         if (!r.readKeySpan(key, key_len)) return false;
         if (keyIs(key, key_len, "ids")) {
+            // A second ids array could otherwise reset neither the destination nor the cumulative
+            // count, writing past the fixed 16-entry output buffer.
+            if (have_ids) return false;
+            have_ids = true;
             size_t items = 0;
             if (!r.arrayHeader(items)) return false;
-            if (items > 16) items = 16;  // protocol caps offers at 16 ids per frame
+            // Reject oversized arrays rather than silently consuming only their first 16 items.
+            if (items > 16) return false;
             for (size_t k = 0; k < items; ++k) {
                 uint32_t id = 0;
                 if (!r.readU32(id)) return false;
+                // Keep the cumulative check at the write as defence in depth for future schema
+                // changes that might again permit multiple arrays.
+                if (count >= 16) return false;
                 ids[count++] = id;
             }
         } else if (keyIs(key, key_len, "count")) {

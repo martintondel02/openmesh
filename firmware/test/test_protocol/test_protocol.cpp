@@ -15,6 +15,7 @@
 
 #include "board.h"
 #include "openmesh/om_companion.h"
+#include "openmesh/om_cbor.h"
 #include "openmesh/om_dedup.h"
 #include "openmesh/om_engine.h"
 #include "openmesh/om_gps.h"
@@ -739,6 +740,73 @@ void test_store_offer_want_cbor() {
     TEST_ASSERT_TRUE(decodeStoreWant(cbor, len2, decoded_want));
     TEST_ASSERT_EQUAL_UINT8(2, decoded_want.count);
     TEST_ASSERT_EQUAL_UINT32(8, decoded_want.ids[1]);
+
+    auto appendIds = [](CborWriter& writer, size_t count, uint32_t base) {
+        writer.key("ids");
+        writer.arrayHeader(count);
+        for (size_t i = 0; i < count; ++i) writer.uint(base + (uint32_t)i);
+    };
+    constexpr uint32_t guard_value = 0xA5A5A5A5u;
+
+    // Regression for duplicate-key remote memory corruption: each array used to be capped
+    // independently while count kept increasing beyond the fixed ids[16] destination.
+    uint8_t duplicate_cbor[kMaxBody];
+    CborWriter duplicate_writer(duplicate_cbor, sizeof(duplicate_cbor));
+    duplicate_writer.mapHeader(2);
+    appendIds(duplicate_writer, 16, 0);
+    appendIds(duplicate_writer, 16, 32);
+    TEST_ASSERT_TRUE(duplicate_writer.ok());
+    const size_t duplicate_len = duplicate_writer.size();
+    struct GuardedOffer {
+        StoreOffer value;
+        uint32_t guard[4];
+    } guarded_offer{};
+    struct GuardedWant {
+        StoreWant value;
+        uint32_t guard[4];
+    } guarded_want{};
+    for (size_t i = 0; i < 4; ++i) {
+        guarded_offer.guard[i] = guard_value;
+        guarded_want.guard[i] = guard_value;
+    }
+    TEST_ASSERT_FALSE(decodeStoreOffer(duplicate_cbor, duplicate_len, guarded_offer.value));
+    TEST_ASSERT_FALSE(decodeStoreWant(duplicate_cbor, duplicate_len, guarded_want.value));
+    for (size_t i = 0; i < 4; ++i) {
+        TEST_ASSERT_EQUAL_UINT32(guard_value, guarded_offer.guard[i]);
+        TEST_ASSERT_EQUAL_UINT32(guard_value, guarded_want.guard[i]);
+    }
+
+    // Reject a single oversized array instead of truncating its read loop; exactly 16 remains valid.
+    uint8_t oversized_cbor[kMaxBody];
+    CborWriter oversized_writer(oversized_cbor, sizeof(oversized_cbor));
+    oversized_writer.mapHeader(1);
+    appendIds(oversized_writer, 17, 100);
+    TEST_ASSERT_TRUE(oversized_writer.ok());
+    TEST_ASSERT_FALSE(decodeStoreWant(oversized_cbor, oversized_writer.size(), guarded_want.value));
+    for (size_t i = 0; i < 4; ++i) TEST_ASSERT_EQUAL_UINT32(guard_value, guarded_want.guard[i]);
+    CborWriter boundary_writer(oversized_cbor, sizeof(oversized_cbor));
+    boundary_writer.mapHeader(1);
+    appendIds(boundary_writer, 16, 100);
+    TEST_ASSERT_TRUE(boundary_writer.ok());
+    StoreWant boundary_want;
+    TEST_ASSERT_TRUE(decodeStoreWant(oversized_cbor, boundary_writer.size(), boundary_want));
+    TEST_ASSERT_EQUAL_UINT8(16, boundary_want.count);
+    TEST_ASSERT_EQUAL_UINT32(115, boundary_want.ids[15]);
+
+    // The same clear-text payload must be rejected at the engine boundary without emitting a Want.
+    auto node = makeNode(0x25, false, false);
+    Frame malicious;
+    malicious.type = FrameType::StoreOffer;
+    malicious.flags = kFlagPriority;
+    malicious.ttl = kDefaultTtl;
+    malicious.src = NodeId(1, 2, 3, 4, 5, 6, 7, 8);
+    malicious.dst = node->id.nodeId();
+    malicious.seq = 900;
+    std::memcpy(malicious.body, duplicate_cbor, duplicate_len);
+    malicious.body_len = (uint16_t)duplicate_len;
+    node->engine->onFrame(malicious, Link::Lora, -60, 5, 2000);
+    TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().malformed);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned)node->engine->outbox().size());
 }
 
 void test_group_message_roundtrip() {
