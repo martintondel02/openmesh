@@ -674,28 +674,10 @@ impl CoreRuntime {
             AckKind::ResourceComplete => "resource_complete",
         };
         if let Some(mut record) = self.store.get_message(ack.msg_id)? {
-            let mut changed = false;
-            match ack.kind {
-                AckKind::Delivered => {
-                    if !record.delivered {
-                        record.delivered = true;
-                        changed = true;
-                    }
-                }
-                AckKind::Read => {
-                    record.read = true;
-                    record.delivered = true;
-                    changed = true;
-                }
-                AckKind::ResourceWindow => {}
-                AckKind::ResourceComplete => {
-                    if let Some(att) = record.attachment.as_mut() {
-                        att.progress = 1.0;
-                        record.delivered = true;
-                        changed = true;
-                    }
-                }
-            }
+            let Some(changed) = apply_ack_to_record(&mut record, from, ack.kind) else {
+                tracing::debug!(msg_id = ack.msg_id, %from, "ignoring ACK for non-matching stored message");
+                return Ok(());
+            };
             if changed {
                 self.store.put_message(&record)?;
                 if let Some(att) = record.attachment.as_ref() {
@@ -1575,6 +1557,17 @@ impl CoreRuntime {
             );
             return Ok(());
         }
+        if record.cancelled {
+            // Cancellation is terminal (WEBSOCKET-API §4.2): a retry must never put a cancelled
+            // message back on air, even when the bridge still holds its attachment bytes.
+            reply_error(
+                reply,
+                id,
+                "bad_request",
+                "the message was cancelled and cannot be retried",
+            );
+            return Ok(());
+        }
         let mut attachment_ref = None;
         let mut attachment_bytes = None;
         if let Some(att) = record.attachment.as_ref() {
@@ -2312,6 +2305,49 @@ impl CoreRuntime {
         });
         *self.snapshot.write().await = snapshot;
     }
+}
+
+/// Apply an authenticated core ACK to its stored message, returning `None` when the row is not
+/// an eligible outgoing message for this peer. Group resource ACKs may come from any member;
+/// direct delivery/read ACKs must come from the direct recipient.
+fn apply_ack_to_record(record: &mut StoredMessage, from: NodeId, kind: AckKind) -> Option<bool> {
+    if !record.outgoing || record.cancelled {
+        return None;
+    }
+    let expected = match record.peer {
+        Some(peer) => peer == from,
+        None => {
+            record.channel_id.is_some()
+                && matches!(kind, AckKind::ResourceWindow | AckKind::ResourceComplete)
+        }
+    };
+    if !expected {
+        return None;
+    }
+
+    let mut changed = false;
+    match kind {
+        AckKind::Delivered => {
+            if !record.delivered {
+                record.delivered = true;
+                changed = true;
+            }
+        }
+        AckKind::Read => {
+            record.read = true;
+            record.delivered = true;
+            changed = true;
+        }
+        AckKind::ResourceWindow => {}
+        AckKind::ResourceComplete => {
+            if let Some(att) = record.attachment.as_mut() {
+                att.progress = 1.0;
+                record.delivered = true;
+                changed = true;
+            }
+        }
+    }
+    Some(changed)
 }
 
 fn round2(v: f64) -> f64 {
@@ -3193,5 +3229,115 @@ mod restart_continuity_tests {
             next.outbound.iter().all(|out| out.frame.seq > seq),
             "restarted frames must use sequence numbers above the restored floor"
         );
+    }
+}
+
+#[cfg(test)]
+mod ack_record_binding_tests {
+    use super::*;
+
+    fn stored_direct(peer: NodeId) -> StoredMessage {
+        StoredMessage {
+            msg_id: 77,
+            peer: Some(peer),
+            channel_id: None,
+            channel_name: None,
+            from: NodeId([9; 8]),
+            to: peer,
+            from_name: None,
+            kind: MessageKind::Text,
+            text: Some("outgoing".into()),
+            sent_at_ms: 1,
+            received_at_ms: 1,
+            outgoing: true,
+            delivered: false,
+            read: false,
+            cancelled: false,
+            reply_to: None,
+            thread: None,
+            attachment: None,
+            position: None,
+            signature_valid: true,
+            sender_key: None,
+            via_store: false,
+        }
+    }
+
+    #[test]
+    fn stored_rows_reject_wrong_peer_incoming_and_cancelled_acks() {
+        let expected = NodeId([1; 8]);
+        let wrong = NodeId([2; 8]);
+
+        let mut wrong_peer = stored_direct(expected);
+        assert_eq!(
+            apply_ack_to_record(&mut wrong_peer, wrong, AckKind::Delivered),
+            None
+        );
+        assert!(!wrong_peer.delivered && !wrong_peer.read);
+
+        let mut incoming = stored_direct(expected);
+        incoming.outgoing = false;
+        assert_eq!(
+            apply_ack_to_record(&mut incoming, expected, AckKind::Read),
+            None
+        );
+        assert!(!incoming.delivered && !incoming.read);
+
+        let mut cancelled = stored_direct(expected);
+        cancelled.cancelled = true;
+        assert_eq!(
+            apply_ack_to_record(&mut cancelled, expected, AckKind::Delivered),
+            None
+        );
+        assert_eq!(
+            apply_ack_to_record(&mut cancelled, expected, AckKind::Read),
+            None
+        );
+        assert!(!cancelled.delivered && !cancelled.read && cancelled.cancelled);
+    }
+
+    #[test]
+    fn legitimate_recipient_transitions_delivered_then_read() {
+        let recipient = NodeId([3; 8]);
+        let mut record = stored_direct(recipient);
+        assert_eq!(
+            apply_ack_to_record(&mut record, recipient, AckKind::Delivered),
+            Some(true)
+        );
+        assert!(record.delivered && !record.read);
+        assert_eq!(
+            apply_ack_to_record(&mut record, recipient, AckKind::Read),
+            Some(true)
+        );
+        assert!(record.delivered && record.read && !record.cancelled);
+    }
+
+    #[test]
+    fn group_rows_accept_resource_acks_but_not_direct_read_receipts() {
+        let member = NodeId([4; 8]);
+        let channel = NodeId([0x81; 8]);
+        let mut record = stored_direct(member);
+        record.peer = None;
+        record.channel_id = Some(channel);
+        record.to = channel;
+        record.attachment = Some(StoredAttachment {
+            id: "att".into(),
+            mime: "application/octet-stream".into(),
+            size: 1,
+            sha256: "00".repeat(32),
+            duration_ms: None,
+            name: None,
+            progress: 0.0,
+        });
+        assert_eq!(
+            apply_ack_to_record(&mut record, member, AckKind::Read),
+            None
+        );
+        assert_eq!(
+            apply_ack_to_record(&mut record, member, AckKind::ResourceComplete),
+            Some(true)
+        );
+        assert!(record.delivered);
+        assert_eq!(record.attachment.as_ref().unwrap().progress, 1.0);
     }
 }

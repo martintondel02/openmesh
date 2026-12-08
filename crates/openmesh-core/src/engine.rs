@@ -34,7 +34,7 @@ use crate::crypto::{ChannelKey, Identity, PublicIdentity, SEAL_OVERHEAD};
 use crate::error::{Error, Result};
 use crate::resource::{
     DEFAULT_CHUNK_BYTES, MAX_CHUNK_BYTES, MAX_RETRIES as MAX_RESOURCE_RETRIES, ResourceReceiver,
-    ResourceSender, ack_bitmap, chunk_count, resource_aad,
+    ResourceSender, ack_bitmap, chunk_count, fresh_random_resource_id, resource_aad,
 };
 use crate::routing::DedupCache;
 use crate::services::{
@@ -165,8 +165,8 @@ pub type LinkId = u16;
 
 /// Key of the completed-resource cache.
 type ResourceKey = (NodeId, u32);
-/// Cache entry for a completed incoming resource: `(completed_at_ms, manifest)`.
-type CompletedResource = (u64, ResourceManifest);
+/// Cache entry: `(completed_at_ms, channel, manifest)`; channel distinguishes identical ids/manifests.
+type CompletedResource = (u64, Option<NodeId>, ResourceManifest);
 
 /// Metadata about the interface a frame arrived on.
 #[derive(Clone, Debug, Default)]
@@ -597,7 +597,6 @@ pub struct Engine {
     msg_counter: u32,
     /// Message-id derivation epoch (see [`MSG_ID_EPOCH`]).
     msg_id_epoch: u32,
-    res_counter: u32,
     peers: HashMap<NodeId, PeerEntry>,
     contacts: HashMap<NodeId, Option<String>>,
     channels: HashMap<NodeId, ChannelEntry>,
@@ -607,6 +606,8 @@ pub struct Engine {
     peer_knows_us: HashSet<NodeId>,
     ack_sent_at: HashMap<(NodeId, u32), u64>,
     pending_msgs: HashMap<u32, PendingMessage>,
+    /// Original direct recipients retained briefly after delivery so read receipts can be bound.
+    ack_recipients: HashMap<u32, (NodeId, u64)>,
     outgoing: HashMap<u32, OutgoingResource>,
     incoming: HashMap<ResourceKey, IncomingResource>,
     completed: HashMap<ResourceKey, CompletedResource>,
@@ -845,7 +846,6 @@ impl Engine {
             seq: 0,
             msg_counter: 0,
             msg_id_epoch: MSG_ID_EPOCH,
-            res_counter: 0,
             peers: HashMap::new(),
             contacts: HashMap::new(),
             channels: HashMap::new(),
@@ -855,6 +855,7 @@ impl Engine {
             peer_knows_us: HashSet::new(),
             ack_sent_at: HashMap::new(),
             pending_msgs: HashMap::new(),
+            ack_recipients: HashMap::new(),
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
             completed: HashMap::new(),
@@ -1488,6 +1489,7 @@ impl Engine {
                         &peer,
                         include_identity,
                     )?;
+                    self.remember_ack_recipient(message.id, peer_id, now_ms);
                     self.pending_msgs.insert(
                         message.id,
                         PendingMessage {
@@ -1711,6 +1713,9 @@ impl Engine {
             };
         }
         let manifest_frame = manifest_frame?;
+        if let Target::Direct(peer) = target {
+            self.remember_ack_recipient(msg_id, peer, now_ms);
+        }
         self.emit_frame(&mut out, manifest_frame, self.send_mode_for(target));
 
         let first = {
@@ -1862,6 +1867,7 @@ impl Engine {
         self.peer_knows_us.clear();
         self.ack_sent_at.clear();
         self.pending_msgs.clear();
+        self.ack_recipients.clear();
         self.outgoing.clear();
         self.incoming.clear();
         self.completed.clear();
@@ -2038,16 +2044,41 @@ impl Engine {
             || self.outgoing.values().any(|resource| resource.msg_id == id)
     }
 
-    fn allocate_res_id(&mut self) -> u32 {
+    fn remember_ack_recipient(&mut self, msg_id: u32, peer: NodeId, now_ms: u64) {
+        self.ack_recipients.insert(msg_id, (peer, now_ms));
+        self.trim_ack_recipients();
+    }
+
+    fn ack_recipient_matches(&self, msg_id: u32, from: NodeId) -> bool {
+        self.ack_recipients
+            .get(&msg_id)
+            .is_some_and(|(peer, _)| *peer == from)
+    }
+
+    fn trim_ack_recipients(&mut self) {
+        while self.ack_recipients.len() > SEEN_MSG_CAPACITY {
+            let oldest = self
+                .ack_recipients
+                .iter()
+                .min_by_key(|entry| entry.1.1)
+                .map(|(msg_id, _)| *msg_id);
+            if let Some(msg_id) = oldest {
+                self.ack_recipients.remove(&msg_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Generate a fresh random non-zero resource id, avoiding every active outgoing transfer.
+    /// Callers supplying an explicit id to [`Engine::send_resource`] get the same active-id check.
+    fn allocate_res_id(&self) -> u32 {
+        self.allocate_res_id_with(fresh_random_resource_id)
+    }
+
+    fn allocate_res_id_with(&self, mut candidate: impl FnMut() -> u32) -> u32 {
         loop {
-            self.res_counter = self.res_counter.wrapping_add(1);
-            let seed = self.identity.seed();
-            let mut hasher = Sha256::new();
-            hasher.update(b"openmesh/v1/res-id");
-            hasher.update(seed);
-            hasher.update(self.res_counter.to_be_bytes());
-            let digest: [u8; 32] = hasher.finalize().into();
-            let id = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            let id = candidate();
             if id != 0 && !self.outgoing.contains_key(&id) {
                 return id;
             }
@@ -2452,7 +2483,7 @@ impl Engine {
         };
         if payload_flags & PAYLOAD_IS_ACK != 0 {
             match cbor_from_bytes::<Ack>(&plaintext) {
-                Ok(ack) => self.handle_ack(frame.src, ack, now_ms, out),
+                Ok(ack) => self.handle_ack(frame.src, msg_ref, ack, now_ms, out),
                 Err(err) => out
                     .events
                     .push(Event::Error(format!("bad ack body: {err}"))),
@@ -2664,7 +2695,7 @@ impl Engine {
     }
 
     fn process_ack(&mut self, frame: &Frame, now_ms: u64, out: &mut Processed) {
-        let Ok((payload_flags, _msg_ref, hint, sealed)) = parse_sealed_body(&frame.body) else {
+        let Ok((payload_flags, msg_ref, hint, sealed)) = parse_sealed_body(&frame.body) else {
             self.stats.dropped_frames += 1;
             return;
         };
@@ -2712,7 +2743,7 @@ impl Engine {
                     "ack accepted"
                 );
                 self.peer_knows_us.insert(frame.src);
-                self.handle_ack(frame.src, ack, now_ms, out);
+                self.handle_ack(frame.src, msg_ref, ack, now_ms, out);
             }
             Err(err) => {
                 tracing::debug!(from = %frame.src, error = %err, "dropped ACK frame: bad body");
@@ -2722,43 +2753,55 @@ impl Engine {
         }
     }
 
-    fn handle_ack(&mut self, from: NodeId, ack: Ack, now_ms: u64, out: &mut Processed) {
+    fn handle_ack(
+        &mut self,
+        from: NodeId,
+        msg_ref: u32,
+        ack: Ack,
+        now_ms: u64,
+        out: &mut Processed,
+    ) {
+        if msg_ref != ack.msg_id {
+            self.stats.dropped_frames += 1;
+            tracing::debug!(from = %from, msg_ref, msg_id = ack.msg_id, "ACK message reference mismatch");
+            return;
+        }
         match ack.kind {
             AckKind::Delivered => {
-                if self.pending_msgs.remove(&ack.msg_id).is_some() {
+                let expected = self
+                    .pending_msgs
+                    .get(&ack.msg_id)
+                    .is_some_and(|pending| pending.peer.node_id == from);
+                if expected {
+                    self.pending_msgs.remove(&ack.msg_id);
                     out.events.push(Event::Ack { from, ack });
                 }
             }
             AckKind::Read => {
-                // Read receipts are user-triggered and may arrive after the delivery ack has
-                // already cleared the pending entry, so surface them unconditionally.
-                self.pending_msgs.remove(&ack.msg_id);
-                out.events.push(Event::Ack { from, ack });
+                // Delivery clears the pending retry entry; the bounded recipient association
+                // retained after delivery still authenticates a later read receipt.
+                if self.ack_recipient_matches(ack.msg_id, from) {
+                    self.pending_msgs.remove(&ack.msg_id);
+                    out.events.push(Event::Ack { from, ack });
+                }
             }
             AckKind::ResourceWindow => {
                 let Some(res_id) = ack.res_id else { return };
                 let (Some(next_expected), Some(bitmap)) = (ack.next_expected, ack.bitmap) else {
                     return;
                 };
-                self.stats.window_acks_rx += 1;
-                tracing::debug!(
-                    from = %from,
-                    res_id,
-                    msg_id = ack.msg_id,
-                    msg_ref = format!("{:#010x}", ack.msg_id),
-                    next_expected,
-                    bitmap = format!("{bitmap:#010x}"),
-                    "resource window ack received"
-                );
                 let pace_interval = self.resource_pace_interval_ms;
                 let (completed, unsent, progress) = {
                     let Some(resource) = self.outgoing.get_mut(&res_id) else {
                         return;
                     };
-                    if let Some(expected) = resource.key.peer() {
-                        if expected.node_id != from {
-                            return;
-                        }
+                    if resource.msg_id != ack.msg_id
+                        || resource
+                            .key
+                            .peer()
+                            .is_some_and(|expected| expected.node_id != from)
+                    {
+                        return;
                     }
                     match resource
                         .sender
@@ -2834,6 +2877,15 @@ impl Engine {
                         Err(_) => return,
                     }
                 };
+                self.stats.window_acks_rx += 1;
+                tracing::debug!(
+                    from = %from,
+                    res_id,
+                    msg_id = ack.msg_id,
+                    next_expected,
+                    bitmap = format!("{bitmap:#010x}"),
+                    "resource window ack applied"
+                );
                 if completed {
                     self.finish_outgoing_resource(res_id, from, out);
                 } else {
@@ -2850,11 +2902,10 @@ impl Engine {
             }
             AckKind::ResourceComplete => {
                 let Some(res_id) = ack.res_id else { return };
-                let known = self
-                    .outgoing
-                    .get(&res_id)
-                    .map(|resource| resource.key.peer().is_none_or(|peer| peer.node_id == from))
-                    .unwrap_or(false);
+                let known = self.outgoing.get(&res_id).is_some_and(|resource| {
+                    resource.msg_id == ack.msg_id
+                        && resource.key.peer().is_none_or(|peer| peer.node_id == from)
+                });
                 if known {
                     self.finish_outgoing_resource(res_id, from, out);
                 }
@@ -3044,10 +3095,24 @@ impl Engine {
         out: &mut Processed,
     ) {
         let id = (peer, manifest.res_id);
+        if msg_ref != manifest.msg_id {
+            self.stats.dropped_frames += 1;
+            out.events
+                .push(Event::Error("resource manifest message mismatch".into()));
+            return;
+        }
         self.mark_seen_ref(msg_ref, now_ms);
-        // Duplicate manifest: answer with the current window / completion ack so a lost ack
-        // does not stall the sender.
-        if self.incoming.contains_key(&id) {
+        // A duplicate id is valid only for the byte-for-byte same manifest. Acking a different
+        // manifest would acknowledge the old transfer and could complete a restarted sender's new
+        // payload without receiving it (resource ids are only 32 bits, so collisions are valid input).
+        if let Some(existing) = self.incoming.get(&id) {
+            if existing.manifest != manifest || existing.channel != channel {
+                self.stats.dropped_frames += 1;
+                out.events.push(Event::Error(
+                    "mismatched duplicate resource manifest".into(),
+                ));
+                return;
+            }
             tracing::debug!(
                 peer = %peer,
                 res_id = manifest.res_id,
@@ -3129,13 +3194,27 @@ impl Engine {
             return;
         }
         let id = (frame.src, res_id);
+        let frame_channel = (frame.dst != self.node_id()).then_some(frame.dst);
         if !self.incoming.contains_key(&id) {
-            // A retransmitted chunk of an already completed resource: repeat the completion ack.
-            if let Some((done, manifest)) = self.completed.get(&id).cloned() {
-                if now_ms.saturating_sub(done) <= RESOURCE_KEEP_MS {
+            // A retransmitted chunk of an already completed resource: repeat the completion ack
+            // only when message reference and channel also bind it to that resource.
+            if let Some((done, completed_channel, manifest)) = self.completed.get(&id).cloned() {
+                if now_ms.saturating_sub(done) < RESOURCE_KEEP_MS {
+                    if manifest.msg_id != msg_ref || completed_channel != frame_channel {
+                        self.stats.dropped_frames += 1;
+                        return;
+                    }
                     self.send_resource_complete_ack(frame.src, &manifest, now_ms, out);
                 }
             }
+            return;
+        }
+        if self.incoming.get(&id).is_some_and(|resource| {
+            resource.manifest.msg_id != msg_ref || resource.channel != frame_channel
+        }) {
+            self.stats.dropped_frames += 1;
+            out.events
+                .push(Event::Error("resource chunk message mismatch".into()));
             return;
         }
         self.mark_seen_ref(msg_ref, now_ms);
@@ -3295,7 +3374,8 @@ impl Engine {
                 return;
             }
         };
-        self.completed.insert(id, (now_ms, manifest.clone()));
+        self.completed
+            .insert(id, (now_ms, channel, manifest.clone()));
         self.send_resource_complete_ack(peer, &manifest, now_ms, out);
         out.events.push(Event::ResourceReceived {
             peer,
@@ -3699,9 +3779,12 @@ impl Engine {
         self.seen_refs
             .retain(|_, seen| now_ms.saturating_sub(*seen) < SEEN_MSG_TTL_MS);
         self.completed
-            .retain(|_, (done, _)| now_ms.saturating_sub(*done) < RESOURCE_KEEP_MS);
+            .retain(|_, (done, _, _)| now_ms.saturating_sub(*done) < RESOURCE_KEEP_MS);
         self.ack_sent_at
             .retain(|_, at| now_ms.saturating_sub(*at) < SEEN_MSG_TTL_MS);
+        self.ack_recipients
+            .retain(|_, (_, at)| now_ms.saturating_sub(*at) < SEEN_MSG_TTL_MS);
+        self.trim_ack_recipients();
         self.store_offer_at
             .retain(|_, at| now_ms.saturating_sub(*at) < STORE_OFFER_INTERVAL_MS.saturating_mul(4));
         if self.seen_msgs.len() > SEEN_MSG_CAPACITY {
@@ -5227,5 +5310,653 @@ mod tests {
             2,
             "the remaining chunks follow"
         );
+    }
+
+    fn test_ack(kind: AckKind, msg_id: u32, res_id: Option<u32>, now_ms: u64) -> Ack {
+        Ack {
+            kind,
+            msg_id,
+            res_id,
+            next_expected: matches!(kind, AckKind::ResourceWindow).then_some(0),
+            bitmap: matches!(kind, AckKind::ResourceWindow).then_some(0),
+            timestamp_ms: now_ms,
+        }
+    }
+
+    fn deliver_test_ack(from: &mut Engine, to: &mut Engine, ack: Ack) -> Processed {
+        let now_ms = ack.timestamp_ms;
+        let processed = from
+            .send_ack(to.node_id(), ack, now_ms)
+            .expect("build test ack");
+        assert_eq!(processed.outbound.len(), 1);
+        to.on_frame(processed.outbound[0].frame.clone(), None, now_ms)
+    }
+
+    fn test_ack_count(processed: &Processed, kind: AckKind) -> usize {
+        processed
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Ack { ack, .. } if ack.kind == kind))
+            .count()
+    }
+
+    #[test]
+    fn direct_acks_require_msg_ref_and_original_recipient() {
+        let mut sender = engine(201);
+        let mut recipient = engine(202);
+        let mut third_party = engine(203);
+        sender.add_contact(recipient.public_identity(), None);
+        sender.add_contact(third_party.public_identity(), None);
+        recipient.add_contact(sender.public_identity(), None);
+        third_party.add_contact(sender.public_identity(), None);
+
+        let sent = sender
+            .send_text(Target::Direct(recipient.node_id()), "bind this ack", 0)
+            .expect("send direct message");
+        let msg_id = u32::from_be_bytes(sent.outbound[0].frame.body[1..5].try_into().unwrap());
+
+        let wrong_peer = deliver_test_ack(
+            &mut third_party,
+            &mut sender,
+            test_ack(AckKind::Delivered, msg_id, None, 1),
+        );
+        assert_eq!(test_ack_count(&wrong_peer, AckKind::Delivered), 0);
+        assert!(sender.pending_msgs.contains_key(&msg_id));
+
+        // msg_ref is outside the AEAD payload but is not part of its tag: corrupting it must not
+        // let an otherwise valid ACK bind to a different clear-text reference.
+        let mut mismatched = recipient
+            .send_ack(
+                sender.node_id(),
+                test_ack(AckKind::Delivered, msg_id, None, 2),
+                2,
+            )
+            .expect("build mismatched ack");
+        mismatched.outbound[0].frame.body[1..5].copy_from_slice(&(msg_id ^ 0x80).to_be_bytes());
+        let mismatched = sender.on_frame(mismatched.outbound[0].frame.clone(), None, 2);
+        assert_eq!(test_ack_count(&mismatched, AckKind::Delivered), 0);
+        assert!(sender.pending_msgs.contains_key(&msg_id));
+
+        let delivered = deliver_test_ack(
+            &mut recipient,
+            &mut sender,
+            test_ack(AckKind::Delivered, msg_id, None, 3),
+        );
+        assert_eq!(test_ack_count(&delivered, AckKind::Delivered), 1);
+        assert!(!sender.pending_msgs.contains_key(&msg_id));
+
+        let wrong_read = deliver_test_ack(
+            &mut third_party,
+            &mut sender,
+            test_ack(AckKind::Read, msg_id, None, 4),
+        );
+        assert_eq!(test_ack_count(&wrong_read, AckKind::Read), 0);
+
+        // The intended recipient may still send read after delivered cleared the retry entry.
+        let read = deliver_test_ack(
+            &mut recipient,
+            &mut sender,
+            test_ack(AckKind::Read, msg_id, None, 5),
+        );
+        assert_eq!(test_ack_count(&read, AckKind::Read), 1);
+    }
+
+    #[test]
+    fn resource_id_allocation_skips_active_and_zero_candidates() {
+        let mut sender = engine(207);
+        let recipient = engine(208);
+        sender.add_contact(recipient.public_identity(), None);
+        let active = 0xC011_1DE0;
+        sender
+            .send_resource(
+                Target::Direct(recipient.node_id()),
+                0xC011_0001,
+                active,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[1u8; 200],
+                0,
+            )
+            .expect("start active resource");
+
+        let rejected = sender.send_resource(
+            Target::Direct(recipient.node_id()),
+            0xC011_0002,
+            active,
+            ResourceKind::Attachment,
+            "application/octet-stream",
+            &[2u8; 200],
+            1,
+        );
+        assert!(matches!(rejected, Err(Error::Malformed(_))));
+
+        let fresh = 0xC011_0003;
+        let mut candidates = [active, 0, fresh].into_iter();
+        let allocated = sender
+            .allocate_res_id_with(|| candidates.next().expect("deterministic candidate sequence"));
+        assert_eq!(allocated, fresh);
+        assert!(sender.outgoing.contains_key(&active));
+        assert!(!sender.outgoing.contains_key(&allocated));
+    }
+
+    #[test]
+    fn active_resource_collision_is_not_acknowledged_or_mixed() {
+        let mut original = engine(209);
+        let mut receiver = engine(210);
+        original.add_contact(receiver.public_identity(), None);
+        receiver.add_contact(original.public_identity(), None);
+        let res_id = 0xC011_1000;
+        let original_msg = 0xC011_1001;
+        let colliding_msg = 0xC011_1002;
+        let start = original
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                original_msg,
+                res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[1u8; 200],
+                0,
+            )
+            .expect("start original resource");
+        let original_manifest = start
+            .outbound
+            .iter()
+            .find(|out| out.frame.typ == FrameType::Data)
+            .expect("original manifest")
+            .frame
+            .clone();
+        let original_chunk = start
+            .outbound
+            .iter()
+            .find(|out| out.frame.typ == FrameType::Resource)
+            .expect("original chunk")
+            .frame
+            .clone();
+        let _ = receiver.on_frame(original_manifest, None, 0);
+        let key = (original.node_id(), res_id);
+        let expected_manifest = receiver
+            .incoming
+            .get(&key)
+            .expect("original incoming resource")
+            .manifest
+            .clone();
+
+        // A restarted engine has no active-id entry. Force the 32-bit collision rather than
+        // relying on a probabilistic random-id assertion.
+        let mut collider = engine(209);
+        collider.add_contact(receiver.public_identity(), None);
+        collider.set_sequence_floor(original.last_seq());
+        let collision = collider
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                colliding_msg,
+                res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[2u8; 200],
+                1_000,
+            )
+            .expect("start forced colliding resource");
+        let colliding_manifest = collision
+            .outbound
+            .iter()
+            .find(|out| out.frame.typ == FrameType::Data)
+            .expect("colliding manifest")
+            .frame
+            .clone();
+        let rejected = receiver.on_frame(colliding_manifest, None, 1_000);
+        assert!(
+            rejected
+                .outbound
+                .iter()
+                .all(|out| out.frame.typ != FrameType::Ack),
+            "must not ACK the old window"
+        );
+        assert!(rejected.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "mismatched duplicate resource manifest")
+        }));
+        assert_eq!(
+            receiver
+                .incoming
+                .get(&key)
+                .map(|resource| &resource.manifest),
+            Some(&expected_manifest)
+        );
+
+        let colliding_chunk = collision
+            .outbound
+            .iter()
+            .find(|out| out.frame.typ == FrameType::Resource)
+            .expect("colliding chunk")
+            .frame
+            .clone();
+        let rejected = receiver.on_frame(colliding_chunk, None, 1_001);
+        assert!(
+            rejected
+                .outbound
+                .iter()
+                .all(|out| out.frame.typ != FrameType::Ack)
+        );
+        assert!(rejected.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "resource chunk message mismatch")
+        }));
+        assert_eq!(
+            receiver
+                .incoming
+                .get(&key)
+                .expect("original remains active")
+                .receiver
+                .received(),
+            0,
+            "colliding payload must not enter the original reassembly"
+        );
+
+        let _ = receiver.on_frame(original_chunk, None, 1_002);
+        assert_eq!(
+            receiver
+                .incoming
+                .get(&key)
+                .expect("original remains active")
+                .receiver
+                .received(),
+            1,
+            "the original chunk remains acceptable"
+        );
+    }
+
+    #[test]
+    fn completed_resource_collision_is_rejected_but_exact_duplicate_is_acked() {
+        let sender = engine(214);
+        let mut receiver = engine(215);
+        receiver.add_contact(sender.public_identity(), None);
+        let manifest = ResourceManifest {
+            res_id: 0xC011_2000,
+            msg_id: 0xC011_2001,
+            kind: ResourceKind::Attachment,
+            mime: "application/octet-stream".into(),
+            total_len: (1 + SEAL_OVERHEAD) as u32,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            chunk_count: 1,
+            sha256: [7u8; 32],
+        };
+        let key = (sender.node_id(), manifest.res_id);
+        receiver
+            .completed
+            .insert(key, (1_000, None, manifest.clone()));
+        let transfer_key = TransferKey::Peer(sender.public_identity());
+
+        let mut mismatched = manifest.clone();
+        mismatched.msg_id = 0xC011_2002;
+        let mut rejected = Processed::default();
+        receiver.begin_incoming_resource(
+            sender.node_id(),
+            None,
+            transfer_key.clone(),
+            mismatched.clone(),
+            mismatched.msg_id,
+            1_100,
+            &mut rejected,
+        );
+        assert!(rejected.outbound.is_empty(), "must not ACK old completion");
+        assert!(rejected.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "mismatched duplicate resource manifest")
+        }));
+        assert_eq!(
+            receiver
+                .completed
+                .get(&key)
+                .map(|(_, _, manifest)| manifest),
+            Some(&manifest)
+        );
+
+        let mut duplicate = Processed::default();
+        receiver.begin_incoming_resource(
+            sender.node_id(),
+            None,
+            transfer_key,
+            manifest.clone(),
+            manifest.msg_id,
+            1_101,
+            &mut duplicate,
+        );
+        assert_eq!(duplicate.outbound.len(), 1);
+        assert_eq!(duplicate.outbound[0].frame.typ, FrameType::Ack);
+        assert!(!duplicate.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message.contains("mismatched"))
+        }));
+    }
+
+    #[test]
+    fn duplicate_resource_validation_includes_channel() {
+        let sender = engine(218);
+        let mut receiver = engine(219);
+        receiver.add_contact(sender.public_identity(), None);
+        let channel_a = ChannelKey::from_psk(&[31u8; 32], "channel-a").id();
+        let channel_b = ChannelKey::from_psk(&[32u8; 32], "channel-b").id();
+        let manifest = ResourceManifest {
+            res_id: 0xC011_5000,
+            msg_id: 0xC011_5001,
+            kind: ResourceKind::Attachment,
+            mime: "application/octet-stream".into(),
+            total_len: (1 + SEAL_OVERHEAD) as u32,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            chunk_count: 1,
+            sha256: [8u8; 32],
+        };
+        let key = (sender.node_id(), manifest.res_id);
+        let transfer_a = TransferKey::Channel {
+            id: channel_a,
+            key: ChannelKey::from_psk(&[31u8; 32], "channel-a"),
+        };
+        let transfer_b = TransferKey::Channel {
+            id: channel_b,
+            key: ChannelKey::from_psk(&[32u8; 32], "channel-b"),
+        };
+        let mut accepted = Processed::default();
+        receiver.begin_incoming_resource(
+            sender.node_id(),
+            Some(channel_a),
+            transfer_a,
+            manifest.clone(),
+            manifest.msg_id,
+            1_000,
+            &mut accepted,
+        );
+        assert_eq!(
+            receiver.incoming.get(&key).map(|resource| resource.channel),
+            Some(Some(channel_a))
+        );
+
+        let mut active_collision = Processed::default();
+        receiver.begin_incoming_resource(
+            sender.node_id(),
+            Some(channel_b),
+            transfer_b.clone(),
+            manifest.clone(),
+            manifest.msg_id,
+            1_001,
+            &mut active_collision,
+        );
+        assert!(active_collision.outbound.is_empty());
+        assert!(active_collision.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "mismatched duplicate resource manifest")
+        }));
+        assert_eq!(
+            receiver.incoming.get(&key).map(|resource| resource.channel),
+            Some(Some(channel_a))
+        );
+
+        let chunk = Frame {
+            typ: FrameType::Resource,
+            flags: Flags::from_bits(Flags::ENCRYPTED),
+            ttl: DEFAULT_TTL,
+            src: sender.node_id(),
+            dst: channel_b,
+            seq: 1,
+            body: chunk_body(manifest.msg_id, manifest.res_id, 0, &[0u8; 29]),
+        };
+        let mut wrong_channel_chunk = Processed::default();
+        receiver.process_incoming_chunk(&chunk, 1_002, &mut wrong_channel_chunk);
+        assert_eq!(
+            receiver
+                .incoming
+                .get(&key)
+                .expect("active channel-a resource")
+                .receiver
+                .received(),
+            0
+        );
+
+        let original = receiver
+            .incoming
+            .remove(&key)
+            .expect("move active resource to completed cache");
+        receiver
+            .completed
+            .insert(key, (1_000, Some(channel_a), original.manifest));
+        let mut completed_collision = Processed::default();
+        receiver.begin_incoming_resource(
+            sender.node_id(),
+            Some(channel_b),
+            transfer_b,
+            manifest.clone(),
+            manifest.msg_id,
+            1_003,
+            &mut completed_collision,
+        );
+        assert!(completed_collision.outbound.is_empty());
+        assert!(completed_collision.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "mismatched duplicate resource manifest")
+        }));
+        assert_eq!(
+            receiver.completed.get(&key).map(|(_, channel, _)| *channel),
+            Some(Some(channel_a))
+        );
+    }
+
+    #[test]
+    fn restarted_resource_collision_cannot_complete_a_different_payload() {
+        fn exchange(
+            frames: Vec<Outbound>,
+            sender: &mut Engine,
+            receiver: &mut Engine,
+            now: u64,
+        ) -> (Vec<Event>, Vec<Event>, usize) {
+            let mut received_events = Vec::new();
+            let mut sender_events = Vec::new();
+            let mut ack_frames = 0;
+            for outbound in frames {
+                let processed = receiver.on_frame(outbound.frame, None, now);
+                received_events.extend(processed.events);
+                ack_frames += processed
+                    .outbound
+                    .iter()
+                    .filter(|out| out.frame.typ == FrameType::Ack)
+                    .count();
+                for ack in processed
+                    .outbound
+                    .into_iter()
+                    .filter(|out| out.frame.typ == FrameType::Ack)
+                {
+                    let processed = sender.on_frame(ack.frame, None, now);
+                    sender_events.extend(processed.events);
+                }
+            }
+            (received_events, sender_events, ack_frames)
+        }
+
+        let mut before_restart = engine(216);
+        let mut receiver = engine(217);
+        before_restart.add_contact(receiver.public_identity(), None);
+        receiver.add_contact(before_restart.public_identity(), None);
+        let res_id = 0xC011_4000;
+        let first_msg = 0xC011_4001;
+        let first_payload = vec![1u8; 200];
+        let first = before_restart
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                first_msg,
+                res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &first_payload,
+                0,
+            )
+            .expect("first resource");
+        let (received, sent, acks) =
+            exchange(first.outbound, &mut before_restart, &mut receiver, 0);
+        assert!(received.iter().any(|event| matches!(
+            event,
+            Event::ResourceReceived { data, .. } if *data == first_payload
+        )));
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            Event::ResourceSent { res_id: id, .. } if *id == res_id
+        )));
+        assert!(acks > 0);
+        assert!(!before_restart.outgoing.contains_key(&res_id));
+        let snapshot = before_restart.export_state();
+
+        // Rebuild with the same identity/snapshot, but force the collision explicitly so this test
+        // has no random inequality assertion. Neither a stale manifest ACK nor cached-chunk ACK may
+        // complete the different payload under task-11's msg_id guards.
+        let mut restarted = engine(216);
+        restarted.import_state(snapshot);
+        restarted.set_sequence_floor(before_restart.last_seq());
+        let second_msg = 0xC011_4002;
+        let second_payload = vec![2u8; 200];
+        let collision = restarted
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                second_msg,
+                res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &second_payload,
+                1_000,
+            )
+            .expect("forced collision resource");
+        let (received, sent, acks) =
+            exchange(collision.outbound, &mut restarted, &mut receiver, 1_000);
+        assert_eq!(acks, 0, "mismatched cached resource must not be ACKed");
+        assert!(!received.iter().any(|event| matches!(
+            event,
+            Event::ResourceReceived { data, .. } if *data == second_payload
+        )));
+        assert!(
+            !sent
+                .iter()
+                .any(|event| matches!(event, Event::ResourceSent { .. }))
+        );
+        assert!(restarted.outgoing.contains_key(&res_id));
+
+        // The production allocator obtains this fresh id from OsRng; use an explicit distinct value
+        // here to test delivery deterministically rather than making a probabilistic assertion.
+        let fresh_res_id = 0xC011_4003;
+        let fresh = restarted
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                0xC011_4004,
+                fresh_res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &second_payload,
+                2_000,
+            )
+            .expect("fresh-id resource");
+        let (received, sent, acks) = exchange(fresh.outbound, &mut restarted, &mut receiver, 2_000);
+        assert!(acks > 0);
+        assert!(received.iter().any(|event| matches!(
+            event,
+            Event::ResourceReceived { data, .. } if *data == second_payload
+        )));
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            Event::ResourceSent { res_id: id, .. } if *id == fresh_res_id
+        )));
+        assert!(!restarted.outgoing.contains_key(&fresh_res_id));
+    }
+
+    #[test]
+    fn resource_acks_require_manifest_msg_id_and_sender() {
+        let mut sender = engine(211);
+        let mut recipient = engine(212);
+        let mut third_party = engine(213);
+        sender.add_contact(recipient.public_identity(), None);
+        sender.add_contact(third_party.public_identity(), None);
+        recipient.add_contact(sender.public_identity(), None);
+        third_party.add_contact(sender.public_identity(), None);
+        let msg_id = 0xA11A_0001;
+        let res_id = 0xB22B_0002;
+        sender
+            .send_resource(
+                Target::Direct(recipient.node_id()),
+                msg_id,
+                res_id,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[7u8; 400],
+                0,
+            )
+            .expect("start resource");
+        assert!(sender.outgoing.contains_key(&res_id));
+
+        let stale_window = deliver_test_ack(
+            &mut recipient,
+            &mut sender,
+            test_ack(AckKind::ResourceWindow, msg_id ^ 1, Some(res_id), 1),
+        );
+        assert!(test_ack_count(&stale_window, AckKind::ResourceWindow) == 0);
+        assert_eq!(sender.stats.window_acks_rx, 0);
+        assert!(sender.outgoing.contains_key(&res_id));
+
+        let wrong_peer = deliver_test_ack(
+            &mut third_party,
+            &mut sender,
+            test_ack(AckKind::ResourceComplete, msg_id, Some(res_id), 2),
+        );
+        assert!(
+            !wrong_peer
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceSent { .. }))
+        );
+        assert!(sender.outgoing.contains_key(&res_id));
+
+        let stale_complete = deliver_test_ack(
+            &mut recipient,
+            &mut sender,
+            test_ack(AckKind::ResourceComplete, msg_id ^ 1, Some(res_id), 3),
+        );
+        assert!(
+            !stale_complete
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceSent { .. }))
+        );
+        assert!(sender.outgoing.contains_key(&res_id));
+
+        let complete = deliver_test_ack(
+            &mut recipient,
+            &mut sender,
+            test_ack(AckKind::ResourceComplete, msg_id, Some(res_id), 4),
+        );
+        assert_eq!(
+            complete
+                .events
+                .iter()
+                .filter(
+                    |event| matches!(event, Event::ResourceSent { res_id: id, .. } if *id == res_id)
+                )
+                .count(),
+            1
+        );
+        assert!(!sender.outgoing.contains_key(&res_id));
+    }
+
+    #[test]
+    fn ack_recipients_are_bounded_expire_and_reset() {
+        let peer = engine(221).node_id();
+        let mut e = engine(222);
+        for index in 0..=SEEN_MSG_CAPACITY as u32 {
+            e.remember_ack_recipient(index + 1, peer, u64::from(index));
+        }
+        assert_eq!(e.ack_recipients.len(), SEEN_MSG_CAPACITY);
+        assert!(!e.ack_recipients.contains_key(&1));
+        assert!(
+            e.ack_recipients
+                .contains_key(&(SEEN_MSG_CAPACITY as u32 + 1))
+        );
+
+        let mut expiring = engine(223);
+        expiring.remember_ack_recipient(42, peer, 0);
+        assert!(expiring.ack_recipient_matches(42, peer));
+        expiring.prune_seen(SEEN_MSG_TTL_MS);
+        assert!(!expiring.ack_recipient_matches(42, peer));
+
+        expiring.remember_ack_recipient(43, peer, SEEN_MSG_TTL_MS);
+        expiring.reset_mesh_data();
+        assert!(expiring.ack_recipients.is_empty());
     }
 }

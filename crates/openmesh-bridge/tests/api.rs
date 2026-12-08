@@ -1400,6 +1400,55 @@ async fn cancel_message_rest_and_ws_set_terminal_cancelled_state() {
         assert_eq!(row["cancelled"], true, "row must be cancelled: {row}");
     }
 
+    // Cancellation is terminal: retry must be refused before any engine or transport work.
+    for (id, request_id) in [(rest_id, "r1"), (ws_id, "r2")] {
+        ws.send(Message::Text(
+            json!({"v":1,"type":"retry","id":request_id,"data":{"msg_id":id}}).to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+    let first_refusal = read_until(&mut ws, Duration::from_secs(5), |v| {
+        v["type"] == "error" && v["id"] == "r1"
+    })
+    .await;
+    // The second refusal follows on the same stream.
+    let second_refusal = read_until(&mut ws, Duration::from_secs(5), |v| {
+        v["type"] == "error" && v["id"] == "r2"
+    })
+    .await;
+    let retry_frames = [first_refusal, second_refusal].concat();
+    for (id, request_id) in [(rest_id, "r1"), (ws_id, "r2")] {
+        let error = retry_frames
+            .iter()
+            .find(|v| v["type"] == "error" && v["id"] == request_id)
+            .unwrap_or_else(|| panic!("retry {request_id} must be refused: {retry_frames:?}"));
+        assert_eq!(
+            error["data"]["code"], "bad_request",
+            "cancelled retry must be a bad_request: {error}"
+        );
+        assert!(
+            retry_frames.iter().all(|v| {
+                !(v["type"] == "send_result" && v["data"]["msg_id"].as_u64() == Some(u64::from(id)))
+                    && !(v["type"] == "message"
+                        && v["data"]["msg_id"].as_u64() == Some(u64::from(id)))
+            }),
+            "a cancelled retry must not re-emit the message: {retry_frames:?}"
+        );
+        let record = test
+            .bridge
+            .shared
+            .store
+            .get_message(id)
+            .expect("store read")
+            .expect("cancelled row");
+        assert!(record.cancelled, "row {id} must stay cancelled");
+        assert!(
+            !record.delivered,
+            "cancelled row {id} must not become delivered"
+        );
+    }
+
     test.bridge.shutdown().await;
 }
 

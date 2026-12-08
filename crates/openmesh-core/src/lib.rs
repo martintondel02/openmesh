@@ -49,6 +49,7 @@ pub use public_channel::{
     public_channel, public_channel_id,
 };
 pub use regulatory::{OVERRIDE_WARNING, RegulatoryOverride, RegulatoryOverrideError};
+pub use resource::fresh_random_resource_id;
 pub use services::{
     Ack, AckKind, Announce, AppMessage, AttachmentRef, MessageKind, NodeClass, Position,
     ResourceKind, ResourceManifest, Telemetry,

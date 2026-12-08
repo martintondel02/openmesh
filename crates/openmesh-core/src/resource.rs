@@ -9,6 +9,8 @@
 //! This module is transport-free and time-free: the engine supplies `now_ms` and turns the
 //! returned indices into `Resource` frames.
 
+use rand_core::{OsRng, RngCore};
+
 use crate::error::{Error, Result};
 use crate::fragment::Reassembler;
 
@@ -25,6 +27,14 @@ pub const MAX_CHUNK_BYTES: u16 = 207;
 pub const CHUNK_HEADER_LEN: usize = 11;
 /// Domain separator for resource blob AEAD associated data.
 pub const RESOURCE_AAD_PREFIX: &[u8] = b"openmesh/v1/resource";
+
+/// Generate a random resource id from the operating system CSPRNG (PROTOCOL.md §9.1).
+///
+/// This has no identity or snapshot input, so reconstructing a node with the same persisted state
+/// does not restart a deterministic id sequence. Callers must still skip zero and active local ids.
+pub fn fresh_random_resource_id() -> u32 {
+    OsRng.next_u32()
+}
 
 /// Associated data for a resource's sealed blob (PROTOCOL.md §9.1, 25 bytes).
 ///

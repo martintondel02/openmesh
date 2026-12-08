@@ -21,7 +21,7 @@ uniffi::setup_scaffolding!();
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine as _;
@@ -421,7 +421,6 @@ pub struct OpenMeshNode {
     config: Mutex<FfiConfig>,
     node_id_hex: String,
     public_identity: Vec<u8>,
-    next_res_id: AtomicU32,
     last_now_ms: AtomicU64,
     /// Outgoing resource id → message id, for `AttachmentSent`.
     outgoing_resources: Mutex<HashMap<u32, u32>>,
@@ -468,14 +467,11 @@ impl OpenMeshNode {
         let node_id_hex = public_identity.node_id.to_hex();
         let engine_config = engine_config_for(&config)?;
         let engine = Engine::new(identity, engine_config);
-        let seed_counter =
-            u32::from_be_bytes([seed_bytes[0], seed_bytes[1], seed_bytes[2], seed_bytes[3]]) | 1;
         Ok(Arc::new(Self {
             engine: Mutex::new(engine),
             config: Mutex::new(config),
             node_id_hex,
             public_identity: public_identity.to_bytes().to_vec(),
-            next_res_id: AtomicU32::new(seed_counter.wrapping_mul(0x85EB_CA6B)),
             last_now_ms: AtomicU64::new(0),
             outgoing_resources: Mutex::new(HashMap::new()),
             incoming_attachments: Mutex::new(HashMap::new()),
@@ -823,8 +819,8 @@ impl OpenMeshNode {
         let now_ms = to_u64(now_ms, "nowMs")?;
         self.note_now(now_ms);
         let target = parse_target(&target)?;
-        // Allocate through the engine so the persisted counter/epoch (StateJson) prevents id reuse
-        // across app restarts and lets in-flight resources keep their ids reserved.
+        // Allocate through the engine so the persisted counter/epoch (StateJson) prevents message-id
+        // reuse across app restarts. Resource ids instead come from the CSPRNG on every call.
         let msg_id = {
             let mut engine = self.lock_engine()?;
             engine.allocate_message_id()
@@ -1115,9 +1111,20 @@ impl OpenMeshNode {
     }
 
     fn next_res_id(&self) -> u32 {
+        self.next_res_id_with(openmesh_core::fresh_random_resource_id)
+    }
+
+    fn next_res_id_with(&self, mut candidate: impl FnMut() -> u32) -> u32 {
         loop {
-            let id = self.next_res_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
+            let id = candidate();
+            if id == 0 {
+                continue;
+            }
+            let outgoing = self
+                .outgoing_resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !outgoing.contains_key(&id) {
                 return id;
             }
         }
@@ -2148,6 +2155,28 @@ mod tests {
             )
             .expect("post-restart attachment");
         assert_ne!(first_id, after_restart.msg_id.expect("msg id"));
+    }
+
+    #[test]
+    fn ffi_resource_id_candidates_skip_active_and_zero() {
+        let node = node("resource-collision", 63);
+        let active = 0xC011_3000;
+        node.outgoing_resources
+            .lock()
+            .expect("outgoing resources")
+            .insert(active, 123);
+        let fresh = 0xC011_3001;
+        let mut candidates = [active, 0, fresh].into_iter();
+        let allocated =
+            node.next_res_id_with(|| candidates.next().expect("deterministic candidate sequence"));
+        assert_eq!(allocated, fresh);
+        assert_eq!(
+            node.outgoing_resources
+                .lock()
+                .expect("outgoing resources")
+                .get(&active),
+            Some(&123)
+        );
     }
 
     #[test]
