@@ -5,6 +5,56 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased] — hardening branch `audit/fixes-2026-12`
+
+Post-v0.7.1 audit and hardening. **No wire-format change**: OMP/1 golden vectors are byte-identical
+and no protocol/API route is removed. Awaiting human review, merge and a version bump. Full detail:
+[`DEBUG_REPORT.md`](DEBUG_REPORT.md).
+
+### Security
+- OBB/1: reject open-mode auth downgrades, enforce node pins and undecodable tokens fail closed.
+- HTTP: bound concurrent connections, request-read time and pre-auth body sizes.
+- Gateway connectors: a disabled connector can no longer inject or be tested.
+- Remote MCP over HTTP: process-wide write budget (not resettable per request/session) and capped
+  SSE streams.
+- Attachments: active content (HTML/SVG/XHTML/unknown) is served with
+  `Content-Disposition: attachment`; media stays inline.
+- Backbone/MCP/CLI output: consistent token/secret redaction, including nested setup payloads.
+- Identity seed: an unreadable seed is preserved and reported instead of being rotated.
+- Installer: web-bundle install/uninstall refuses unsafe paths, marks ownership, stages and swaps
+  with rollback; uninstall only removes owned bundles.
+- Docker: control API binds loopback by default; image command is explicit.
+- `dev-env.sh` no longer overwrites the global Cargo config.
+
+### Fixed
+- Core: ACKs bound to message and peer; fresh CSPRNG resource ids (bridge and FFI); empty resource
+  manifests rejected; duplicate manifest validation covers channel+content; partial incoming
+  resources expire and are capped; per-group store frame cap; store offers rotate through all
+  envelopes and are no longer suppressed by another sender's seen id; serial SLIP reassembly cap.
+- Bridge: attachments validated (MIME, ownership, payload integrity) and oversized sends rejected
+  before queueing; atomic config writes with serialized mutations; OBB handshake slots released
+  after handshake; OBB sessions cancelled on idle/stalled writer; backbone per-IP limiter bounded.
+- CLI: TLS/wss fail closed before credentials are written; URL credentials redacted; delivery
+  confirmation no longer reports success early (attachments wait for payload completion).
+- Web: live channel-join snapshots handled safely; static help requests never receive the bridge
+  token.
+- Firmware: CBOR length overflow rejected; StoreOffer/StoreWant id arrays bounded; duty/battery
+  gates applied to companion-app TX.
+- WASM codecs: encoder output freed with its original allocation layout.
+- Docs: channel-text replay exception, 32/6 retry caps and factory-reset behaviour reconciled.
+
+### Added — contracts proposed for the remaining gaps
+- [ADR 0014](docs/adr/0014-identity-seed-encryption-at-rest.md): identity seed encryption at rest.
+- [ADR 0015](docs/adr/0015-composite-storage-keys.md): composite `(sender, msg_id)` storage keys and
+  ambiguous-id API policy.
+- [ADR 0016](docs/adr/0016-obb-2-trust-model.md): OBB/2 mutual authentication without new deps.
+- [ADR 0017](docs/adr/0017-android-firmware-data-safety.md): Android/firmware data safety, durable
+  sequence persistence and fail-closed RNG.
+
+### CI
+- Added `cargo-audit`, Docker build + container smoke test, sanitized (ASan/UBSan) firmware host
+  tests, and installer-safety regression to the local gate script.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed — dependency maintenance (no functional or wire changes)

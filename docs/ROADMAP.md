@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v0.7.1** · last updated **2026-11-26**
+**Status:** living document · current release **v0.7.1** · last updated **2026-12-08**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -45,10 +45,13 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.7.0](https://github.com/martintondel02/openmesh/releases/tag/v0.7.0) | 2026-11-26 | **Remote operations** | Opt-in MCP over HTTP (read-only default), signed webhook gateways both ways, multiple backbone links |
 | [v0.7.1](https://github.com/martintondel02/openmesh/releases/tag/v0.7.1) | 2026-11-26 | **Dependency maintenance** | Tailwind 4, `@types/node` 26, Dependabot policy; zero open dependency PRs |
 
-**Today:** 291 Rust tests · 288 web tests · 77 Android tests · 51 firmware host cases (3,639
-assertions) · golden vectors byte-identical since v0.5. Everything above is released, verified and
-documented; Android and web artifacts are built by CI on every tag, and device QA covers the radio
-override and media paths.
+**Today:** v0.7.1 is the current release. On the unreleased hardening branch
+(`audit/fixes-2026-12`): **410 Rust tests** · **400 web tests** · **77 Android tests** · **53
+firmware host cases (3,789 assertions)** · golden vectors byte-identical since v0.5. The branch
+fixes the post-release audit findings in [`DEBUG_REPORT.md`](../DEBUG_REPORT.md) and proposes
+[ADRs 0014–0017](adr/) for the remaining at-rest, storage, backbone-identity and client-durability
+gaps; it has no wire change and is awaiting human review, merge and a version bump. Android and web
+artifacts are built by CI on every tag, and device QA covers the radio override and media paths.
 
 ---
 
@@ -217,11 +220,16 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | **Cache quotas on repeaters** | Flash wear / storage exhaustion | Opt-in per-site cache, LRU, hard quotas, size telemetry; never cache private pages silently |
 | **Mirrored internet content** | Copyright, privacy, stale content | Opt-in mirroring, provenance labels, sanitization, no silent rehosting |
 | **Remote code in pages** | XSS/escape risk | Declarative-only default; WASM apps signed, sandboxed, capability-scoped, clearly labelled |
-| **OBB/2 TLS + identity** | Backbone trust model | Dedicated design + external review in v1.0; TLS 1.3 + per-peer keys, migration note |
+| **OBB/2 mutual authentication** | Backbone trust model | [ADR 0016](adr/0016-obb-2-trust-model.md): per-peer Ed25519/X25519 authenticated + encrypted sessions (no new deps), opt-in until v1.0, external review gate |
+| **Identity seed at rest** | Bridge and Android store the seed plaintext today | [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md): versioned encrypted envelope + operator key file / Android Keystore, identity-preserving migration |
+| **msg_id-only storage and API** | Cross-sender overwrite; ambiguous message commands | [ADR 0015](adr/0015-composite-storage-keys.md): composite `(sender, msg_id)` schema v2 with resumable migration and 409 for ambiguity |
+| **Client data safety and durability** | Android cache/logging/atomicity; firmware sequence/RNG/store | [ADR 0017](adr/0017-android-firmware-data-safety.md): sender-scoped keys, redaction, Keystore, atomic writes, wear-leveled sequence slots, fail-closed RNG |
 | **Deferred Rust majors** | Dependency drift over time | Dependabot groups minor/patch; majors get a dedicated crypto/wire/FFI migration task |
 | **Single-maintainer bus factor** | Delivery risk | Contracts, docs, CI gates, release automation, open source |
 
 **Decisions we need to make soon**
+0. Accept/reject hardening ADRs [0014](adr/0014-identity-seed-encryption-at-rest.md)–[0017](adr/0017-android-firmware-data-safety.md)
+   and the v0.7.2 hardening release.
 1. OMPage schema details (components, actions, feeds) and renderer parity policy.
 2. Bundle size caps and cache quota defaults per board class.
 3. Mirroring policy (what may be fetched/rehosted, labelling, takedown path).
