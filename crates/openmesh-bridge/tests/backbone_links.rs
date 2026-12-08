@@ -437,6 +437,58 @@ async fn restart_restores_enabled_links() {
     server_b.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_link_upserts_do_not_lose_each_other() {
+    let server_dir = TempDir::new().unwrap();
+    let (server, token) = start_backbone_server(server_dir.path()).await;
+    let port = backbone_port(server.addr).await;
+
+    let client_dir = TempDir::new().unwrap();
+    let client = start_bridge(client_dir.path(), |_| {}).await;
+    let client_addr = client.addr;
+
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        let name = format!("link-{index}");
+        let url = connection_url(port, &token, &name);
+        handles.push(tokio::spawn(async move {
+            let (status, body) = put(
+                client_addr,
+                &format!("/api/backbone/links/{name}"),
+                json!({ "url": url, "enabled": false }),
+            )
+            .await;
+            assert_eq!(status, 200, "PUT {name}: {body}");
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("task");
+    }
+
+    let listed = get(client_addr, "/api/backbone/links").await;
+    let names: Vec<String> = listed
+        .as_array()
+        .expect("links array")
+        .iter()
+        .map(|link| link["name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        names.len(),
+        8,
+        "concurrent link upserts lost entries: {listed}"
+    );
+    let stored =
+        std::fs::read_to_string(client_dir.path().join("backbone-links.json")).expect("links file");
+    for index in 0..8 {
+        assert!(
+            stored.contains(&format!("\"link-{index}\"")),
+            "missing link-{index}: {stored}"
+        );
+    }
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn legacy_join_imports_and_restores_the_default_link() {
     let server_dir = TempDir::new().unwrap();

@@ -739,6 +739,8 @@ pub struct BackboneManager {
     envelopes: Arc<AtomicUsize>,
     totals: Arc<Totals>,
     inner: Mutex<Inner>,
+    /// Serializes clone→persist→publish for config/link mutations.
+    mutation: tokio::sync::Mutex<()>,
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     link: AtomicU16,
     link_stats: std::sync::Mutex<Option<Arc<LinkStats>>>,
@@ -791,6 +793,7 @@ impl BackboneManager {
                 prev_tick: None,
                 rate: HashMap::new(),
             }),
+            mutation: tokio::sync::Mutex::new(()),
             tasks: std::sync::Mutex::new(Vec::new()),
             link: AtomicU16::new(0),
             link_stats: std::sync::Mutex::new(None),
@@ -958,20 +961,10 @@ impl BackboneManager {
     }
 
     fn persist_config(&self, config: &BackboneConfig) -> Result<(), String> {
-        if let Some(parent) = self.config_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("creating data dir: {e}"))?;
-        }
         let body =
             serde_json::to_vec_pretty(config).map_err(|e| format!("serializing config: {e}"))?;
-        std::fs::write(&self.config_path, body)
-            .map_err(|e| format!("writing {}: {e}", self.config_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&self.config_path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        crate::fsutil::write_private_atomic(&self.config_path, &body)
+            .map_err(|e| format!("writing {}: {e}", self.config_path.display()))
     }
 
     // --- engine plumbing ------------------------------------------------------------------
@@ -1286,20 +1279,10 @@ impl BackboneManager {
     }
 
     fn persist_links(&self, file: &LinksFile) -> Result<(), String> {
-        if let Some(parent) = self.links_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("creating data dir: {e}"))?;
-        }
         let body = serde_json::to_vec_pretty(file)
             .map_err(|e| format!("serializing backbone links: {e}"))?;
-        std::fs::write(&self.links_path, body)
-            .map_err(|e| format!("writing {}: {e}", self.links_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&self.links_path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        crate::fsutil::write_private_atomic(&self.links_path, &body)
+            .map_err(|e| format!("writing {}: {e}", self.links_path.display()))
     }
 
     async fn install_links(self: &Arc<Self>, file: LinksFile) {
@@ -1442,6 +1425,7 @@ impl BackboneManager {
             url: url.trim().to_string(),
             enabled,
         };
+        let _mutation = self.mutation.lock().await;
         let mut configs = {
             let inner = self.inner.lock().await;
             inner.link_configs.clone()
@@ -1472,6 +1456,7 @@ impl BackboneManager {
 
     /// `DELETE /api/backbone/links/{name}` — remove a persisted link and stop its loop.
     pub async fn delete_link(self: &Arc<Self>, name: &str) -> Result<bool, String> {
+        let _mutation = self.mutation.lock().await;
         let mut configs = {
             let inner = self.inner.lock().await;
             inner.link_configs.clone()
@@ -1816,17 +1801,23 @@ impl BackboneManager {
 
     /// `POST /api/backbone/token/rotate`: returns the new token once.
     pub async fn rotate_token(&self) -> Result<Option<String>, String> {
+        let _mutation = self.mutation.lock().await;
         if !self.is_configured() {
             return Ok(None);
         }
         let token = wire::generate_token();
+        // Persist first, publish second: if the write fails the old token must stay valid in
+        // memory instead of locking the operator out against an unchanged file.
         let mut config = {
-            let mut inner = self.inner.lock().await;
-            inner.config.token = token.clone();
+            let inner = self.inner.lock().await;
             inner.config.clone()
         };
         config.token = token.clone();
         self.persist_config(&config)?;
+        {
+            let mut inner = self.inner.lock().await;
+            inner.config.token = token.clone();
+        }
         tracing::info!("backbone token rotated (old token invalid for new handshakes)");
         Ok(Some(token))
     }

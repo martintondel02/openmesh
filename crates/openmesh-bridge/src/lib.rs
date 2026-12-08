@@ -19,6 +19,7 @@
 pub mod activity;
 pub mod attachments;
 pub mod demo;
+mod fsutil;
 pub mod gateway;
 pub mod help;
 pub mod http;

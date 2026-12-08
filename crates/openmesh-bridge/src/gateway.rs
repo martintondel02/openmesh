@@ -477,6 +477,8 @@ pub struct GatewayManager {
     activity: Arc<ActivityLog>,
     client: reqwest::Client,
     inner: Mutex<Inner>,
+    /// Serializes clone→persist→publish so concurrent PUT/DELETE cannot lose each other's change.
+    mutation: tokio::sync::Mutex<()>,
     tx: tokio::sync::mpsc::Sender<GatewayMessage>,
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     enqueued: AtomicU64,
@@ -521,6 +523,7 @@ impl GatewayManager {
                 status: HashMap::new(),
                 inbound_rate: HashMap::new(),
             }),
+            mutation: tokio::sync::Mutex::new(()),
             tx,
             worker: std::sync::Mutex::new(None),
             enqueued: AtomicU64::new(0),
@@ -607,6 +610,7 @@ impl GatewayManager {
             return Err("connector id in the body must match the URL".to_string());
         }
         validate_connector(&mut connector, true)?;
+        let _mutation = self.mutation.lock().await;
         let mut file = {
             let inner = self.inner.lock().await;
             inner.config.clone()
@@ -631,6 +635,7 @@ impl GatewayManager {
 
     /// `DELETE /api/gateways/{id}` — remove one connector; `false` when it did not exist.
     pub async fn delete(&self, id: &str) -> Result<bool, String> {
+        let _mutation = self.mutation.lock().await;
         let mut file = {
             let inner = self.inner.lock().await;
             inner.config.clone()
@@ -1119,17 +1124,9 @@ fn load_config(path: &Path) -> GatewaysFile {
 }
 
 fn persist_config(path: &Path, file: &GatewaysFile) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("creating data dir: {e}"))?;
-    }
     let body = serde_json::to_vec_pretty(file).map_err(|e| format!("serializing gateways: {e}"))?;
-    std::fs::write(path, body).map_err(|e| format!("writing {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::fsutil::write_private_atomic(path, &body)
+        .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -1356,6 +1353,52 @@ mod tests {
         let view = manager.upsert("bad", &unknown_env).await.unwrap();
         assert_eq!(view["outbound"]["secret_set"], true);
         remove_env("OPENMESH_TEST_GW_UNSET");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_connector_upserts_do_not_lose_each_other() {
+        const ENV: &str = "OPENMESH_TEST_GW_CONCURRENT";
+        set_env(ENV, "conc-secret");
+        let dir = TempDir::new().unwrap();
+        let manager = manager(&dir, GatewaysFile::default());
+        let connector = |id: &str| {
+            json!({
+                "id": id,
+                "outbound": {
+                    "url": "https://gateway.example/hook",
+                    "secret_env": ENV
+                }
+            })
+        };
+        // Concurrent writes for different connectors must all survive both in memory and on disk.
+        let mut handles = Vec::new();
+        for index in 0..10 {
+            let id = format!("conn-{index}");
+            let body = connector(&id);
+            let manager = manager.clone();
+            handles.push(tokio::spawn(async move {
+                manager.upsert(&id, &body).await.expect("upsert");
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("task");
+        }
+        let stored = std::fs::read_to_string(&manager.config_path).expect("config written");
+        let file: GatewaysFile = serde_json::from_str(&stored).expect("valid JSON");
+        let mut ids: Vec<String> = file
+            .connectors
+            .iter()
+            .map(|connector| connector.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            (0..10)
+                .map(|index| format!("conn-{index}"))
+                .collect::<Vec<_>>(),
+            "concurrent upserts lost connectors: {stored}"
+        );
+        remove_env(ENV);
     }
 
     /// Minimal mock webhook server: reads one request per connection and answers with `status`.
