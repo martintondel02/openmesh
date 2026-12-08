@@ -1813,6 +1813,90 @@ void test_duty_override_policy() {
     fair.configure(kRegionUs915, 0);
     TEST_ASSERT_TRUE(fair.enabled());
     TEST_ASSERT_TRUE(fair.blocksAllTx());
+
+    // Companion-originated traffic must obey duty=0 without touching queued/airtime counters.
+    {
+        EngineConfig config = defaultEngineConfig(0x91, false, false, false);
+        config.duty_override_pct = 0;
+        auto node = makeNodeWithConfig(0x91, config);
+        Frame frame = makeStoredCandidate(node->id, NodeId(1, 2, 3, 4, 5, 6, 7, 8),
+                                          0x12345678, 1);
+        uint8_t encoded[kMtu];
+        const size_t len = frame.encode(encoded, sizeof(encoded));
+        TEST_ASSERT_TRUE(len > 0);
+        TEST_ASSERT_FALSE(node->engine->originateFromApp(encoded, len, 2000));
+        TEST_ASSERT_EQUAL_UINT32(0, (unsigned)node->engine->outbox().size());
+        TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().budget_drops);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().app_tx_airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().app_tx_frames);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().tx_frames);
+    }
+
+    // Exhaust the real engine bucket through the app path. The accepted count proves exactly one
+    // charge per frame; rejected traffic must not increment either airtime counter.
+    {
+        EngineConfig config = defaultEngineConfig(0x92, false, false, false);
+        config.profile = &kLongSlow;
+        auto node = makeNodeWithConfig(0x92, config);
+        uint8_t encoded[kMtu];
+        size_t len = 0;
+        uint32_t accepted = 0;
+        bool rejected = false;
+        for (uint32_t seq = 1; seq <= 64; ++seq) {
+            Frame frame = makeStoredCandidate(node->id, NodeId(1, 2, 3, 4, 5, 6, 7, 8),
+                                              0x10203040, seq);
+            frame.body_len = kMaxBody;  // exercise the 240-byte MTU and exhaust deterministically
+            len = frame.encode(encoded, sizeof(encoded));
+            TEST_ASSERT_TRUE(len > 0);
+            if (!node->engine->originateFromApp(encoded, len, 2000)) {
+                rejected = true;
+                break;
+            }
+            ++accepted;
+            node->engine->outbox().clear();
+        }
+        const uint32_t per_frame = loraAirtimeMs(kLongSlow, len);
+        const uint32_t expected_accepted = 360000u / per_frame;
+        TEST_ASSERT_TRUE(rejected);
+        TEST_ASSERT_EQUAL_UINT32(expected_accepted, accepted);
+        TEST_ASSERT_EQUAL_UINT32(accepted, node->engine->stats().app_tx_frames);
+        TEST_ASSERT_EQUAL_UINT32(accepted, node->engine->stats().tx_frames);
+        TEST_ASSERT_EQUAL_UINT32(accepted * per_frame, node->engine->stats().airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(accepted * per_frame, node->engine->stats().app_tx_airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().budget_drops);
+        TEST_ASSERT_EQUAL_UINT32(0, (unsigned)node->engine->outbox().size());
+    }
+
+    // Critical battery blocks app Data but retains the existing signed-announce exception. The
+    // accepted announce must consume exactly one frame's duty/airtime, not bypass the budget.
+    {
+        auto node = makeNode(0x93, false, false);
+        BatteryReading critical;
+        critical.valid = true;
+        critical.battery_mv = kCriticalBatteryMv - 1;
+        node->engine->setBattery(critical, 2000);
+        Frame data = makeStoredCandidate(node->id, NodeId(1, 2, 3, 4, 5, 6, 7, 8),
+                                         0x55667788, 1);
+        uint8_t encoded[kMtu];
+        size_t len = data.encode(encoded, sizeof(encoded));
+        TEST_ASSERT_FALSE(node->engine->originateFromApp(encoded, len, 2001));
+        TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().dropped);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().budget_drops);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->stats().app_tx_frames);
+
+        len = encodeAppAnnounceFrame(*node, 2, encoded, sizeof(encoded));
+        TEST_ASSERT_TRUE(len > 0);
+        TEST_ASSERT_TRUE(node->engine->originateFromApp(encoded, len, 2001));
+        TEST_ASSERT_EQUAL_UINT32(1, (unsigned)node->engine->outbox().size());
+        TEST_ASSERT_TRUE(node->engine->outbox().at(0).frame.type == FrameType::Announce);
+        const uint32_t expected_airtime = loraAirtimeMs(*node->engine->config().profile, len);
+        TEST_ASSERT_EQUAL_UINT32(expected_airtime, node->engine->stats().airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(expected_airtime, node->engine->stats().app_tx_airtime_ms);
+        TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().app_tx_frames);
+        TEST_ASSERT_EQUAL_UINT32(1, node->engine->stats().tx_frames);
+    }
 }
 
 void test_frequency_override_and_config() {

@@ -907,11 +907,10 @@ bool Engine::buildStoreWant(const NodeId& to, const StoreWant& want, uint64_t no
 bool Engine::originateFromApp(const uint8_t* frame_bytes, size_t len, uint64_t now_ms) {
     Frame frame;
     if (!decodeFrame(frame_bytes, len, frame).ok()) return false;
-    ++stats_.app_tx_frames;
-    if (isAckFrame(frame)) ++stats_.app_ack_tx_frames;
-    stats_.app_tx_airtime_ms += loraAirtimeMs(*config_.profile, len);
-    if (frame.type == FrameType::Resource) {
-        resource_active_until_ms_ = now_ms + kResourceActiveWindowMs;
+    if (power_.critical && frame.type != FrameType::Announce) {
+        // Match queueTx: critical battery permits announces only.
+        ++stats_.dropped;
+        return false;
     }
     // App-forwarded frames outrank relay copies: when the outbox is full, evict the oldest relay
     // copy to make room instead of dropping the app's frame (its window ACKs must keep flowing).
@@ -930,9 +929,17 @@ bool Engine::originateFromApp(const uint8_t* frame_bytes, size_t len, uint64_t n
             return false;
         }
     }
+    // This path intentionally does not call queueTx: consume the duty budget exactly once here.
+    if (!transmitBudgetOk(len, now_ms)) return false;
     if (!outbox_.push(frame, true, NodeId::zero(), /*relay=*/false, /*app=*/true)) {
         ++stats_.dropped;
         return false;
+    }
+    ++stats_.app_tx_frames;
+    if (isAckFrame(frame)) ++stats_.app_ack_tx_frames;
+    stats_.app_tx_airtime_ms += loraAirtimeMs(*config_.profile, len);
+    if (frame.type == FrameType::Resource) {
+        resource_active_until_ms_ = now_ms + kResourceActiveWindowMs;
     }
     dedup_.checkAndInsert(frame.src, frame.seq, now_ms);
     ++stats_.tx_frames;
