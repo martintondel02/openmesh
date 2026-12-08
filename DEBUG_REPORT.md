@@ -315,15 +315,21 @@ These were the next-highest-impact items from §3 and are also committed:
 | `bridge: bound the per-IP handshake rate-limit map` | Cap at 4096 entries with expired-window reclamation. |
 | `bridge: force active-content attachments to download` | HTML/SVG/XHTML/unknown types get `Content-Disposition: attachment`; media stays inline. |
 | `docs: reconcile protocol replay, retry and reset contracts` | Documents the channel-text replay exception, 32/6 retry caps, and the real factory-reset API (no `--reset-identity`). |
+| `ci: audit dependencies, smoke-test the Docker image and sanitize firmware tests` | CI now runs `cargo-audit`, builds the runtime image and waits for its healthcheck, and runs the firmware host suite under ASan/UBSan; the installer-safety suite is in `check.sh`. |
+| `docs: propose hardening ADRs and record the unreleased branch` | ADR 0014–0017 (seed at rest, composite storage keys, OBB/2 trust model, Android/firmware data safety) as proposed contracts for the remaining code work. |
+| `bridge: encrypt the identity seed at rest` | Versioned XChaCha20-Poly1305 envelope with an operator key file (systemd credential/Docker secret), identity-preserving v1 migration, fail-closed on missing/wrong key or tampering. |
+| `android: wrap channel invite URLs (PSK material) at rest` | Channel invite URLs (which embed the PSK) are Keystore-wrapped with an `enc:v1:` prefix; legacy plaintext rows are read and re-wrapped. The identity seed was already Keystore-wrapped (ADR correction). |
+| `bridge: remove TCP head-of-line blocking and bound peers` | Fan-out copies senders under the lock and uses `try_send` outside it; peers capped at 64, socket writes bounded, halves stop on shutdown. |
 | `bridge: share the MCP write budget and cap event streams` | Process-wide 30 writes/minute across all remote-MCP sessions (not resettable by a new session) plus an 8-stream SSE cap with RAII slots. |
 | `bridge: cap raw serial SLIP reassembly buffer` | The 64 KiB cap now applies to the raw fallback decoder too; overflow drops the partial frame and resynchronises. |
 | `bridge: cancel OBB sessions on idle or a stalled writer` | Bounded session writes, a stop signal shared by both halves, idle watchdog cancellation, and abort of a writer that will not finish. |
 
 Still open from §3 (not attempted): identity seed encryption at rest, composite `(src, msg_id)`
 bridge storage and the msg_id-only API ambiguity policy, OBB server authentication (needs OBB/2),
-Android data-safety items, legacy TCP head-of-line backpressure (SLIP cap is fixed), firmware
-sequence persistence/RNG-fallback/atomic storage, gateway HMAC replay window, and store-offer
-`(src,msg_ref)` wire tuples.
+the rest of the Android data-safety batch (message cache keys, reset race, transport drops), the
+composite storage-key migration (ADR 0015), OBB/2 (ADR 0016), firmware sequence persistence/RNG
+fallback/atomic storage (ADR 0017), the gateway HMAC replay window, and store-offer `(src,msg_ref)`
+wire tuples.
 
 Resolved by the follow-up passes (previously in §3): active-content serving policy, installer
 web-directory ownership checks, Docker API loopback default, `dev-env.sh` config clobbering,
