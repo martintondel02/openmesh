@@ -31,6 +31,10 @@ use serde_json::Value;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum body for non-attachment endpoints.
 const MAX_JSON_BODY: usize = 1024 * 1024;
+/// Maximum concurrent HTTP/WS connections handled at once (loopback API; generous but bounded).
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Deadline for receiving a complete request head and body.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Everything a connection needs.
 pub struct HttpState {
@@ -147,13 +151,27 @@ enum ReadError {
 /// Serve HTTP/WS on an already-bound listener until shutdown.
 pub async fn serve(listener: TcpListener, state: Arc<HttpState>) -> anyhow::Result<()> {
     let mut shutdown = state.shutdown.clone();
+    let limiter = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
+                let Ok(permit) = limiter.clone().try_acquire_owned() else {
+                    // Too many in-flight connections: refuse instead of queueing unbounded tasks.
+                    tokio::spawn(async move {
+                        let mut stream = stream;
+                        let _ = write_response(
+                            &mut stream,
+                            HttpResponse::error(503, "internal"),
+                        )
+                        .await;
+                    });
+                    continue;
+                };
                 let state = state.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_connection(stream, peer, state).await {
                         tracing::debug!(%peer, error = %e, "http connection error");
                     }
@@ -171,12 +189,22 @@ async fn handle_connection(
     state: Arc<HttpState>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let request = match read_request(
-        &mut stream,
-        MAX_HEADER_BYTES + MAX_ATTACHMENT_BYTES + MAX_JSON_BODY,
+    let read = tokio::time::timeout(
+        REQUEST_READ_TIMEOUT,
+        read_request(
+            &mut stream,
+            MAX_HEADER_BYTES + MAX_ATTACHMENT_BYTES + MAX_JSON_BODY,
+        ),
     )
-    .await
-    {
+    .await;
+    let request = match read {
+        Ok(request) => request,
+        Err(_) => {
+            tracing::debug!(%peer, "closing a request that did not complete in time");
+            return write_response(&mut stream, HttpResponse::error(400, "bad_request")).await;
+        }
+    };
+    let request = match request {
         Ok(Some(request)) => request,
         Ok(None) => return Ok(()),
         Err(ReadError::TooLarge) => {
@@ -1262,6 +1290,9 @@ async fn read_request(
             let mut parsed = httparse::Request::new(&mut header_objs);
             match parsed.parse(&buf) {
                 Ok(httparse::Status::Complete(consumed)) => {
+                    if consumed > MAX_HEADER_BYTES {
+                        return Err(ReadError::TooLarge);
+                    }
                     let method = parsed.method.unwrap_or("GET").to_string();
                     let target = parsed.path.unwrap_or("/").to_string();
                     let mut headers = HashMap::new();
@@ -1275,7 +1306,17 @@ async fn read_request(
                         .get("content-length")
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(0);
-                    if content_length > max_total || consumed + content_length > max_total {
+                    // Reject oversized bodies before buffering them: only the attachment upload
+                    // route may carry more than the JSON limit.
+                    let body_cap = if target.split('?').next() == Some("/api/attachments") {
+                        MAX_ATTACHMENT_BYTES
+                    } else {
+                        MAX_JSON_BODY
+                    };
+                    if content_length > body_cap
+                        || content_length > max_total
+                        || consumed + content_length > max_total
+                    {
                         return Err(ReadError::TooLarge);
                     }
                     head = Some(RequestHead {
@@ -1538,6 +1579,84 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
         assert!(response.contains("bad_request"), "{response}");
         assert_eq!(attachment_count, 0);
+    }
+
+    async fn start_api_only_bridge() -> crate::Bridge {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        // Keep the tempdir alive by leaking it for this test process; the bridge owns no handle
+        // to it and the test binary is short-lived.
+        std::mem::forget(dir);
+        crate::Bridge::start(crate::BridgeOptions {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            token: Some("integration-test-token".to_string()),
+            token_file: data_dir.join("bridge-token"),
+            db_path: data_dir.join("openmesh.redb"),
+            identity_seed_path: data_dir.join("identity.key"),
+            data_dir,
+            api_only: true,
+            ..crate::BridgeOptions::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn raw_request(addr: SocketAddr, head: Vec<u8>) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&head).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await;
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[tokio::test]
+    async fn oversized_header_block_is_rejected_before_buffering() {
+        let bridge = start_api_only_bridge().await;
+        let mut head = Vec::from(b"GET /api/status HTTP/1.1\r\nHost: x\r\nX-Pad: ".as_slice());
+        head.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES + 1024));
+        head.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        let response = raw_request(bridge.addr, head).await;
+        bridge.shutdown().await;
+        assert!(
+            response.starts_with("HTTP/1.1 413 "),
+            "a header block above the cap must be a 413: {response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_non_attachment_body_is_rejected_from_headers() {
+        let bridge = start_api_only_bridge().await;
+        // Declare a body far above the JSON limit and send none: the server must answer 413
+        // immediately rather than waiting to buffer it.
+        let response = raw_request(
+            bridge.addr,
+            b"POST /api/config HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer integration-test-token\r\nContent-Type: application/json\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        // Attachment uploads get a larger cap; just above it must fail the same way.
+        let upload = raw_request(
+            bridge.addr,
+            format!(
+                "POST /api/attachments HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer integration-test-token\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_ATTACHMENT_BYTES + 1
+            )
+            .into_bytes(),
+        )
+        .await;
+        bridge.shutdown().await;
+        assert!(
+            response.starts_with("HTTP/1.1 413 "),
+            "oversized JSON body must be a 413: {response}"
+        );
+        assert!(
+            upload.starts_with("HTTP/1.1 413 "),
+            "oversized upload body must be a 413: {upload}"
+        );
     }
 
     #[test]
