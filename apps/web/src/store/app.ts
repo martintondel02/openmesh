@@ -15,6 +15,7 @@ import type {
   ChannelsEventData,
   ChatGroupMessage,
   ChatMessage,
+  ConfigChannel,
   ConfigData,
   ConnectionState,
   Contact,
@@ -1572,8 +1573,24 @@ export const useAppStore = create<AppState>()((set, get) => ({
 
   joinChannel: async (name, psk) => {
     if (!transport) throw new Error('Not connected to a bridge');
+    const beforeIds = new Set(Object.keys(get().channels));
     const commandId = transport.send('join_channel', { name, psk });
-    const result = await registerCommand<ChannelCreatedData>(commandId);
+    // The live bridge replies to `join_channel` with a correlated `channels` snapshot (task-40),
+    // not with `channel_created`. Older/demo transports may still answer `channel_created`.
+    const reply = await registerCommand<ChannelsEventData | ChannelCreatedData>(commandId);
+    if ('channel_id' in reply && typeof reply.channel_id === 'string' && reply.channel_id) {
+      const legacy = reply as ChannelCreatedData;
+      set({ lastCreatedChannel: legacy });
+      applyChannelCreated(set, get, legacy);
+      return legacy;
+    }
+    const list = (reply as ChannelsEventData)?.channels ?? [];
+    const result = selectJoinedChannel(beforeIds, list, name);
+    if (!result) {
+      throw new Error(
+        'The bridge did not confirm which channel was joined. Refresh the channel list and try again.',
+      );
+    }
     set({ lastCreatedChannel: result });
     applyChannelCreated(set, get, result);
     return result;
@@ -2934,6 +2951,35 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 }));
+
+/**
+ * Pick the channel that a live `join_channel` snapshot confirmed.
+ *
+ * The bridge answers with the full channel list, so the joined row is identified by name:
+ * prefer a channel that appeared after the request, fall back to a single matching existing
+ * channel (idempotent re-join). Ambiguous or missing matches return `null` rather than
+ * guessing an id that would open the wrong thread (or `undefined`, which used to crash).
+ */
+export function selectJoinedChannel(
+  beforeIds: ReadonlySet<string>,
+  channels: ConfigChannel[],
+  name: string,
+): ChannelCreatedData | null {
+  const wanted = name.trim();
+  if (!wanted) return null;
+  const matches = channels.filter(
+    (channel) => channel.name === wanted && typeof channel.channel_id === 'string' && channel.channel_id.length > 0,
+  );
+  const fresh = matches.filter((channel) => !beforeIds.has(channel.channel_id));
+  if (fresh.length > 1) return null;
+  const chosen = fresh[0] ?? (matches.length === 1 ? matches[0] : null);
+  if (!chosen) return null;
+  return {
+    channel_id: chosen.channel_id,
+    name: chosen.name,
+    ...(chosen.public ? { public: true } : {}),
+  };
+}
 
 function applyChannelCreated(set: SetState, get: GetState, data: ChannelCreatedData): void {
   const state = get();

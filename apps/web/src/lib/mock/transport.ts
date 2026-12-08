@@ -838,8 +838,9 @@ export class MockTransport implements MeshTransport {
       this.config = { ...this.config, channels: this.channels };
       this.dataset.channelPsks[channelId] = psk;
     }
-    this.emit('channel_created', { channel_id: channelId, name } satisfies ChannelCreatedData, commandId);
-    this.emit('channels', { channels: this.channels } satisfies ChannelsEventData);
+    // Match the live bridge: `join_channel` answers with the correlated channel snapshot,
+    // not `channel_created` (which is only the create response).
+    this.emit('channels', { channels: this.channels } satisfies ChannelsEventData, commandId);
     this.emit('config', this.config as unknown as Record<string, unknown>);
   }
 
