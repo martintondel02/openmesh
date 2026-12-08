@@ -79,14 +79,23 @@ pub fn load_or_create(path: &Path) -> Result<String> {
 
 /// Load a 32-byte identity seed from `path`, creating one on first run.
 pub fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
-    if let Ok(content) = std::fs::read_to_string(path) {
-        let trimmed = content.trim();
-        if let Ok(bytes) = hex::decode(trimmed) {
-            if let Ok(seed) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                return Ok(seed);
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            let trimmed = content.trim();
+            if let Ok(bytes) = hex::decode(trimmed) {
+                if let Ok(seed) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    return Ok(seed);
+                }
             }
+            anyhow::bail!(
+                "invalid identity seed file {}; refusing to replace an existing identity",
+                path.display()
+            );
         }
-        tracing::warn!(path = %path.display(), "invalid identity seed file, generating a new one");
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading identity seed {}", path.display()));
+        }
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -170,6 +179,25 @@ mod tests {
         let b = load_or_create_seed(&path).unwrap();
         assert_eq!(a, b);
         assert_eq!(a, openmesh_core::Identity::from_seed(&a).seed());
+    }
+
+    #[test]
+    fn invalid_identity_seed_is_preserved_and_reported() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("identity.key");
+        std::fs::write(&path, "not-a-seed\n").unwrap();
+
+        let error = match load_or_create_seed(&path) {
+            Err(error) => error,
+            Ok(_) => panic!("invalid seed must not reset identity"),
+        };
+
+        assert!(error.to_string().contains("invalid identity seed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-a-seed\n");
+
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(load_or_create_seed(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe]);
     }
 
     #[test]
