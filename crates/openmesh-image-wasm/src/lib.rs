@@ -32,15 +32,18 @@ pub fn encode_bytes(
     encode_avif_rgba_with_speed(rgba, width, height, quality, speed)
 }
 
-fn into_c_buffer(mut data: Vec<u8>, out_len: *mut u32) -> *mut u8 {
+fn into_c_buffer(data: Vec<u8>, out_len: *mut u32) -> *mut u8 {
     if data.is_empty() {
         return std::ptr::null_mut();
     }
-    let len = data.len();
+    let Ok(len) = u32::try_from(data.len()) else {
+        return std::ptr::null_mut();
+    };
+    let mut data = data.into_boxed_slice();
     let ptr = data.as_mut_ptr();
     std::mem::forget(data);
     unsafe {
-        *out_len = len as u32;
+        *out_len = len;
     }
     ptr
 }
@@ -72,8 +75,12 @@ pub unsafe extern "C" fn om_image_alloc(len: u32) -> *mut u8 {
 /// `ptr`/`len` must come from this module.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn om_image_free(ptr: *mut u8, len: u32) {
-    if !ptr.is_null() {
-        drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { slice::from_raw_parts_mut(ptr, len as usize) };
+    unsafe {
+        drop(Box::from_raw(slice as *mut [u8]));
     }
 }
 
@@ -161,5 +168,20 @@ mod tests {
     fn encode_bytes_rejects_bad_buffers() {
         assert!(encode_bytes(&[], 0, 4, 40, 8).is_err());
         assert!(encode_bytes(&[0; 8], 2, 2, 40, 8).is_err());
+    }
+
+    #[test]
+    fn c_buffer_uses_the_same_allocation_layout_when_freed() {
+        let mut encoded = Vec::with_capacity(64);
+        encoded.extend_from_slice(b"avif payload");
+        assert!(encoded.capacity() > encoded.len());
+
+        let mut out_len = 0u32;
+        let ptr = into_c_buffer(encoded, &mut out_len);
+        assert!(!ptr.is_null());
+        assert_eq!(out_len as usize, b"avif payload".len());
+        let bytes = unsafe { slice::from_raw_parts(ptr, out_len as usize) }.to_vec();
+        assert_eq!(bytes, b"avif payload");
+        unsafe { om_image_free(ptr, out_len) };
     }
 }
