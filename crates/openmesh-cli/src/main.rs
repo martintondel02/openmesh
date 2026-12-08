@@ -828,7 +828,10 @@ impl WsClient {
             )
         };
         let (stream, _response) = connect_async(&url).await.with_context(|| {
-            format!("connecting to bridge at {url} (is openmesh-bridge running?)")
+            format!(
+                "connecting to bridge at {} (is openmesh-bridge running?)",
+                redact_url_credentials(&url)
+            )
         })?;
         Ok(Self { stream, next_id: 1 })
     }
@@ -938,8 +941,28 @@ fn default_token_path() -> std::path::PathBuf {
     }
 }
 
+/// Display-safe URL: keep scheme/host/path, drop query and fragment.
+///
+/// Connection strings and WebSocket URLs carry bearer tokens in their query (`?token=...`), so
+/// this is the only form that may appear in errors and logs.
+fn redact_url_credentials(url: &str) -> String {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .to_string()
+}
+
 /// Parse `ws://host:port/api/ws` into `host:port` for the REST helper.
 fn ws_authority(ws: &str) -> Result<String> {
+    if ws.starts_with("wss://") || ws.starts_with("https://") {
+        // The raw HTTP helpers have no TLS; refuse rather than write a token in plaintext.
+        bail!(
+            "attachment upload does not support TLS ({ws}); use a loopback ws:// bridge, \
+             or reach a remote bridge through an SSH tunnel/VPN"
+        );
+    }
     let rest = ws
         .strip_prefix("ws://")
         .or_else(|| ws.strip_prefix("http://"))
@@ -999,6 +1022,71 @@ async fn http_post_attachment(cli: &Cli, mime: &str, filename: &str, data: &[u8]
     Ok(value)
 }
 
+/// Terminal outcome of a send after one bridge event.
+#[derive(Debug, PartialEq, Eq)]
+enum SendCompletion {
+    /// The message/attachment is fully accepted (payload included).
+    Complete,
+    /// The user cancelled the message before it completed.
+    Cancelled,
+    /// Progress/ack event that must not end the wait.
+    Interim,
+}
+
+/// Classify one event while waiting for send confirmation.
+///
+/// Text messages complete on a delivery/read ack (or a delivered `message_update`). Attachments
+/// only complete on `resource_complete` or a `message_update` that is delivered *and* reports
+/// `attachment.progress == 1.0`: the per-window acks and the announcement's delivery ack arrive
+/// while chunks are still in flight.
+fn classify_send_event(
+    typ: &str,
+    data: &Value,
+    msg_id: u64,
+    is_attachment: bool,
+) -> SendCompletion {
+    if data.get("msg_id").and_then(|v| v.as_u64()) != Some(msg_id) {
+        return SendCompletion::Interim;
+    }
+    match typ {
+        "message_update" if data.get("cancelled").and_then(|v| v.as_bool()) == Some(true) => {
+            SendCompletion::Cancelled
+        }
+        "ack" => {
+            let kind = data.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let terminal = if is_attachment {
+                kind == "resource_complete"
+            } else {
+                matches!(kind, "delivered" | "read")
+            };
+            if terminal {
+                SendCompletion::Complete
+            } else {
+                SendCompletion::Interim
+            }
+        }
+        "message_update" => {
+            let delivered = data.get("delivered").and_then(|v| v.as_bool()) == Some(true);
+            if is_attachment {
+                let progress = data
+                    .get("attachment")
+                    .and_then(|attachment| attachment.get("progress"))
+                    .and_then(|progress| progress.as_f64());
+                if delivered && progress.is_some_and(|progress| progress >= 1.0) {
+                    SendCompletion::Complete
+                } else {
+                    SendCompletion::Interim
+                }
+            } else if delivered {
+                SendCompletion::Complete
+            } else {
+                SendCompletion::Interim
+            }
+        }
+        _ => SendCompletion::Interim,
+    }
+}
+
 async fn ws_send(
     cli: &Cli,
     to: &str,
@@ -1008,6 +1096,7 @@ async fn ws_send(
     timeout_s: u64,
 ) -> Result<u8> {
     let mut ws = WsClient::connect(cli).await?;
+    let is_attachment = attachment.is_some();
     let mut attachment_id = None;
     if let Some((mime, data)) = attachment {
         let filename = "attachment.bin";
@@ -1071,30 +1160,27 @@ async fn ws_send(
         };
         let typ = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let data = value.get("data").cloned().unwrap_or(Value::Null);
-        let same_msg = data.get("msg_id").and_then(|v| v.as_u64()) == Some(msg_id);
-        match typ {
-            "ack" if same_msg => {
+        match classify_send_event(typ, &data, msg_id, is_attachment) {
+            SendCompletion::Cancelled => {
+                bail!("message {msg_id} was cancelled before it completed");
+            }
+            SendCompletion::Complete => {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&data)?);
+                } else if is_attachment {
+                    println!("delivered msg {msg_id} (attachment fully acknowledged)");
                 } else {
                     println!(
-                        "ack: {} for msg {msg_id}",
-                        data.get("kind").and_then(|v| v.as_str()).unwrap_or("")
+                        "delivered msg {msg_id} ({})",
+                        data.get("kind")
+                            .or_else(|| data.get("type"))
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("ack")
                     );
                 }
                 return Ok(0);
             }
-            "message_update"
-                if same_msg && data.get("delivered").and_then(|v| v.as_bool()) == Some(true) =>
-            {
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&data)?);
-                } else {
-                    println!("delivered msg {msg_id} (resource/resource-ack confirmation)");
-                }
-                return Ok(0);
-            }
-            _ => {}
+            SendCompletion::Interim => {}
         }
     }
 }
@@ -2074,15 +2160,19 @@ async fn config_command(cli: &Cli, command: &ConfigCommand) -> Result<u8> {
 // ---------------------------------------------------------------------------------------------
 
 /// Resolve the REST API base URL, deriving it from `--ws` when `--api` is not given.
+///
+/// The scheme is preserved: a `wss://`/`https://` target stays secure and is rejected by
+/// [`http_json`] (this CLI has no TLS stack) instead of being silently downgraded to plaintext.
 fn api_base(cli: &Cli) -> String {
     if let Some(api) = &cli.api {
         return api.trim_end_matches('/').to_string();
     }
     if let Some(ws) = &cli.ws {
-        let rest = ws
-            .strip_prefix("ws://")
-            .or_else(|| ws.strip_prefix("wss://"))
-            .unwrap_or(ws);
+        if let Some(rest) = ws.strip_prefix("wss://") {
+            let authority = rest.split('/').next().unwrap_or(rest);
+            return format!("https://{authority}");
+        }
+        let rest = ws.strip_prefix("ws://").unwrap_or(ws);
         if let Some((authority, _)) = rest.split_once('/') {
             return format!("http://{authority}");
         }
@@ -2098,10 +2188,15 @@ async fn http_json(
     token: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let rest = base
-        .strip_prefix("http://")
-        .or_else(|| base.strip_prefix("https://"))
-        .unwrap_or(base);
+    if base.starts_with("https://") || base.starts_with("wss://") {
+        // Refuse before connecting or writing the Authorization header: silently sending a
+        // bearer token over plaintext after a secure URL would be a downgrade, not a fallback.
+        bail!(
+            "the REST API helper does not support TLS ({base}); use a loopback http:// bridge, \
+             or reach a remote bridge through an SSH tunnel/VPN"
+        );
+    }
+    let rest = base.strip_prefix("http://").unwrap_or(base);
     let (authority, prefix) = rest.split_once('/').unwrap_or((rest, ""));
     let mut stream = TcpStream::connect(authority)
         .await
@@ -2555,12 +2650,7 @@ fn short_text(text: &str, max: usize) -> String {
 
 /// Display-safe URL: keep scheme/host/path, drop query and fragment (they may carry keys).
 fn redact_webhook_url(url: &str) -> String {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment)
-        .to_string()
+    redact_url_credentials(url)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3182,5 +3272,208 @@ mod tests {
         assert!(rendered.contains("duty=10%"));
         assert!(rendered.contains("WARNING"));
         assert!(rendered.contains("Regulatory override active"));
+    }
+
+    #[tokio::test]
+    async fn tls_api_urls_fail_closed_before_writing_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let error = http_json(
+            "GET",
+            &format!("https://{addr}"),
+            "/api/health",
+            "MARKER_TOKEN",
+            None,
+        )
+        .await
+        .expect_err("https base must be rejected");
+        assert!(
+            error.to_string().contains("does not support TLS"),
+            "unexpected error: {error}"
+        );
+        // Nothing may have connected: no Authorization header can have left the process.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "a TLS URL must not open a plaintext connection"
+        );
+
+        // Deriving REST from `--ws wss://` keeps the secure scheme (no silent downgrade).
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--ws",
+            &format!("wss://{addr}/api/ws"),
+            "nodes",
+        ]);
+        assert_eq!(api_base(&cli), format!("https://{addr}"));
+        assert!(ws_authority(&format!("wss://{addr}/api/ws")).is_err());
+        // Plain loopback HTTP remains accepted.
+        assert_eq!(
+            api_base(&Cli::parse_from(["openmesh-cli", "nodes"])),
+            "http://127.0.0.1:8787"
+        );
+    }
+
+    #[test]
+    fn attachment_send_waits_for_payload_completion() {
+        let msg_id = 42u64;
+        // Interim events while the resource is still transferring.
+        for data in [
+            json!({"msg_id": msg_id, "kind": "resource_window", "res_id": 7}),
+            json!({"msg_id": msg_id, "kind": "delivered"}),
+            json!({"msg_id": msg_id, "delivered": true, "attachment": {"progress": 0.5}}),
+            json!({"msg_id": msg_id, "delivered": true, "attachment": null}),
+            json!({"msg_id": msg_id, "delivered": false, "attachment": {"progress": 1.0}}),
+        ] {
+            assert_eq!(
+                classify_send_event("ack", &data, msg_id, true),
+                SendCompletion::Interim,
+                "must not finish on interim event {data}"
+            );
+        }
+        assert_eq!(
+            classify_send_event(
+                "message_update",
+                &json!({"msg_id": msg_id, "delivered": true, "attachment": {"progress": 0.5}}),
+                msg_id,
+                true
+            ),
+            SendCompletion::Interim
+        );
+
+        // Terminal events: resource_complete ack, or delivered with progress 1.0.
+        assert_eq!(
+            classify_send_event(
+                "ack",
+                &json!({"msg_id": msg_id, "kind": "resource_complete", "res_id": 7}),
+                msg_id,
+                true
+            ),
+            SendCompletion::Complete
+        );
+        assert_eq!(
+            classify_send_event(
+                "message_update",
+                &json!({"msg_id": msg_id, "delivered": true, "attachment": {"progress": 1.0}}),
+                msg_id,
+                true
+            ),
+            SendCompletion::Complete
+        );
+        assert_eq!(
+            classify_send_event(
+                "message_update",
+                &json!({"msg_id": msg_id, "cancelled": true, "delivered": false}),
+                msg_id,
+                true
+            ),
+            SendCompletion::Cancelled
+        );
+        // Unrelated ids never terminate the wait.
+        assert_eq!(
+            classify_send_event(
+                "ack",
+                &json!({"msg_id": 7, "kind": "delivered"}),
+                msg_id,
+                true
+            ),
+            SendCompletion::Interim
+        );
+    }
+
+    #[test]
+    fn text_send_completes_on_delivery_ack() {
+        assert_eq!(
+            classify_send_event("ack", &json!({"msg_id": 5, "kind": "delivered"}), 5, false),
+            SendCompletion::Complete
+        );
+        assert_eq!(
+            classify_send_event("ack", &json!({"msg_id": 5, "kind": "read"}), 5, false),
+            SendCompletion::Complete
+        );
+        assert_eq!(
+            classify_send_event(
+                "ack",
+                &json!({"msg_id": 5, "kind": "resource_window"}),
+                5,
+                false
+            ),
+            SendCompletion::Interim
+        );
+        assert_eq!(
+            classify_send_event(
+                "message_update",
+                &json!({"msg_id": 5, "delivered": true}),
+                5,
+                false
+            ),
+            SendCompletion::Complete
+        );
+        assert_eq!(
+            classify_send_event("ack", &json!({"msg_id": 5, "kind": "delivered"}), 5, true),
+            SendCompletion::Interim,
+            "an attachment must not finish on the announcement delivery ack"
+        );
+    }
+
+    #[test]
+    fn display_urls_never_include_query_credentials() {
+        assert_eq!(
+            redact_url_credentials("ws://127.0.0.1:8787/api/ws?token=secret"),
+            "ws://127.0.0.1:8787/api/ws"
+        );
+        assert_eq!(
+            redact_url_credentials("openmesh://backbone?host=x&token=secret#frag"),
+            "openmesh://backbone"
+        );
+        assert_eq!(
+            redact_webhook_url("https://gateway.example/hook?api_key=secret"),
+            "https://gateway.example/hook"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_ws_connect_never_discloses_the_bridge_token() {
+        // Appended token (the normal `--token` path).
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--ws",
+            "ws://127.0.0.1:1/api/ws",
+            "--token",
+            "MARKER_APPENDED_TOKEN",
+            "nodes",
+        ]);
+        let error = match WsClient::connect(&cli).await {
+            Ok(_) => panic!("connecting to port 1 must fail"),
+            Err(error) => error,
+        };
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("MARKER_APPENDED_TOKEN"),
+            "error chain disclosed the token: {chain}"
+        );
+
+        // Token supplied directly in `--ws` (must be redacted even though we do not append it).
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--ws",
+            "ws://127.0.0.1:1/api/ws?token=MARKER_INLINE_TOKEN",
+            "--token",
+            "OTHER_TOKEN",
+            "nodes",
+        ]);
+        let error = match WsClient::connect(&cli).await {
+            Ok(_) => panic!("connecting to port 1 must fail"),
+            Err(error) => error,
+        };
+        let chain = format!("{error:#}");
+        assert!(
+            !chain.contains("MARKER_INLINE_TOKEN"),
+            "error chain disclosed the inline token: {chain}"
+        );
     }
 }
