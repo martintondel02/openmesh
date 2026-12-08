@@ -43,6 +43,12 @@ use crate::transport::{Inbound, LinkStats, TransportFrame, TransportHandle, make
 /// windows are reclaimed first so real peers are not locked out.
 const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
 
+/// Bound a single session write so a peer that never reads cannot block the writer forever.
+#[cfg(not(test))]
+const SESSION_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(test)]
+const SESSION_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
 pub use wire::{
     AuthMode, ConnectionString, ControlMsg, WireError, WireMessage, format_connection_string,
     parse_connection_string, qr_svg,
@@ -2128,26 +2134,59 @@ pub(crate) async fn run_session(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let last_seen = Arc::new(AtomicU64::new(util::now_ms()));
+    // One explicit stop signal breaks both halves (idle timeout, teardown, shutdown) instead of
+    // relying on the peer to answer a Close control message.
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let writer_stop = stop_tx.subscribe();
+    let writer_stop_tx = stop_tx.clone();
     let writer = tokio::spawn(async move {
         let mut outbound_rx = outbound_rx;
-        while let Some(message) = outbound_rx.recv().await {
-            match message {
+        let mut writer_stop = writer_stop;
+        loop {
+            let message = tokio::select! {
+                _ = writer_stop.changed() => break,
+                message = outbound_rx.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+            };
+            let written = match message {
                 PeerOut::Frame(bytes) => {
-                    if wire::write_frame(&mut write_half, &bytes).await.is_err() {
-                        break;
+                    match tokio::time::timeout(
+                        SESSION_WRITE_TIMEOUT,
+                        wire::write_frame(&mut write_half, &bytes),
+                    )
+                    .await
+                    {
+                        Ok(result) => result.is_ok(),
+                        Err(_) => false,
                     }
                 }
                 PeerOut::Control(msg) => {
-                    if wire::write_control(&mut write_half, &msg).await.is_err() {
-                        break;
+                    match tokio::time::timeout(
+                        SESSION_WRITE_TIMEOUT,
+                        wire::write_control(&mut write_half, &msg),
+                    )
+                    .await
+                    {
+                        Ok(result) => result.is_ok(),
+                        Err(_) => false,
                     }
                 }
                 PeerOut::Close(reason) => {
-                    let _ =
-                        wire::write_control(&mut write_half, &ControlMsg::Close { reason }).await;
+                    let _ = tokio::time::timeout(
+                        SESSION_WRITE_TIMEOUT,
+                        wire::write_control(&mut write_half, &ControlMsg::Close { reason }),
+                    )
+                    .await;
                     let _ = write_half.shutdown().await;
                     break;
                 }
+            };
+            if !written {
+                // A failed/timed-out write must also cancel the reader half.
+                let _ = writer_stop_tx.send(true);
+                break;
             }
         }
         let _ = write_half.shutdown().await;
@@ -2157,6 +2196,7 @@ pub(crate) async fn run_session(
     let ping_peer = peer.clone();
     let ping_last_seen = last_seen.clone();
     let ping_shutdown = shutdown.clone();
+    let ping_stop = stop_tx.clone();
     let ping = tokio::spawn(async move {
         let mut ping_shutdown = ping_shutdown;
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
@@ -2169,6 +2209,7 @@ pub(crate) async fn run_session(
                 _ = ping_shutdown.changed() => break,
                 _ = ticker.tick() => {
                     if util::now_ms().saturating_sub(ping_last_seen.load(Ordering::Relaxed)) > 90_000 {
+                        let _ = ping_stop.send(true);
                         ping_peer.close("idle timeout");
                         break;
                     }
@@ -2190,6 +2231,12 @@ pub(crate) async fn run_session(
         tokio::select! {
             _ = shutdown.changed() => {
                 peer.close("bridge shutting down");
+                break;
+            }
+            _ = stop_rx.changed() => {
+                // Idle timeout or another half failed; cancelling the read future closes the loop
+                // even when the peer ignores Close and keeps the socket open.
+                peer.close("session stopped");
                 break;
             }
             message = wire::read_message(&mut reader) => {
@@ -2237,7 +2284,15 @@ pub(crate) async fn run_session(
     manager.remove_peer(peer.node_id, peer.session).await;
     peer.close("session closed");
     ping.abort();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), writer).await;
+    let _ = stop_tx.send(true);
+    let mut writer = writer;
+    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer)
+        .await
+        .is_err()
+    {
+        // A writer stuck on a full socket buffer must not outlive the session.
+        writer.abort();
+    }
     tracing::debug!(peer = %peer.node_id, direction = peer.direction.as_str(), "backbone session closed");
 }
 
@@ -2385,6 +2440,71 @@ mod tests {
                 .allow_handshake_from(IpAddr::from([10, 0, 0, 0]))
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn silent_peer_write_timeout_ends_the_session() {
+        let manager = rate_limiter_manager();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        // A peer that completes TCP setup and then never reads.
+        let client = tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            drop(stream);
+        });
+        let (stream, remote) = listener.accept().await.expect("accept");
+        let (read_half, write_half) = stream.into_split();
+        let (peer, outbound_rx) = manager
+            .make_peer(
+                NodeId::new([0x33; 8]),
+                "slow".to_string(),
+                PeerDirection::Inbound,
+                None,
+                remote.to_string(),
+                "token".to_string(),
+                "app".to_string(),
+            )
+            .await;
+        manager.publish_peer(peer.clone()).await;
+        assert_eq!(manager.peer_total().await, 1);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let session = tokio::spawn(run_session(
+            manager.clone(),
+            peer.clone(),
+            read_half,
+            write_half,
+            outbound_rx,
+            30,
+            shutdown_rx,
+        ));
+
+        // Flood with valid-size frames until the peer's kernel buffers fill; the writer then
+        // blocks on a peer that never reads and must time out and cancel the reader too.
+        let flooder = {
+            let peer = peer.clone();
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                for _ in 0..2000 {
+                    for _ in 0..256 {
+                        peer.send_frame(vec![0u8; 4000]);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    if manager.peer_total().await == 0 {
+                        break;
+                    }
+                }
+            })
+        };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), session)
+            .await
+            .expect("a non-reading peer must not keep the session alive");
+        assert!(ended.is_ok(), "session task should finish cleanly");
+        assert_eq!(manager.peer_total().await, 0, "peer must be removed");
+        flooder.abort();
+        client.abort();
     }
 
     #[test]
