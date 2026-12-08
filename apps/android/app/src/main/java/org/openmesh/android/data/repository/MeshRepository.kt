@@ -460,7 +460,9 @@ class MeshRepository(
             val known = engine.channels().map { it.channelIdHex }.toSet()
             for (row in dao.channels()) {
                 if (row.id in known) continue
-                val invite = row.inviteUrl?.let { runCatching { QrInvite.parse(it) }.getOrNull() } ?: continue
+                val storedInvite = row.inviteUrl ?: continue
+                val plainInvite = identityStore.unwrapSecret(storedInvite) ?: continue
+                val invite = runCatching { QrInvite.parse(plainInvite) }.getOrNull() ?: continue
                 if (invite.kind != QrInvite.Kind.CHANNEL || invite.pskBase64.isEmpty()) continue
                 engine.joinChannel(invite.name, invite.pskBase64)
             }
@@ -1115,7 +1117,11 @@ class MeshRepository(
                 )
             }
             MeshLog.i("public mesh ensured id=$id name=${PublicMesh.NAME}")
-            scope.launch { dao.upsertChannel(ChannelEntity(id, PublicMesh.NAME, true, invite.inviteUrl)) }
+            scope.launch {
+                dao.upsertChannel(
+                    ChannelEntity(id, PublicMesh.NAME, true, identityStore.wrapSecret(invite.inviteUrl)),
+                )
+            }
             persistEngineState(force = true)
         }.onFailure {
             // Already-present channel can still fail on some engines; at least keep it pinned/public.
@@ -2022,7 +2028,14 @@ class MeshRepository(
                     _channels.value = _channels.value + channel
                 }
                 scope.launch {
-                    dao.upsertChannel(ChannelEntity(channelId, invite.name, channel.pskSet, joined.getOrNull()?.inviteUrl))
+                    dao.upsertChannel(
+                        ChannelEntity(
+                            channelId,
+                            invite.name,
+                            channel.pskSet,
+                            identityStore.wrapSecret(joined.getOrNull()?.inviteUrl),
+                        ),
+                    )
                 }
             }
         }
@@ -2043,7 +2056,11 @@ class MeshRepository(
                 isPublic = PublicMesh.isPublicChannel(invite.channelIdHex, invite.name),
             )
             _channels.value = _channels.value.filterNot { it.id == channel.id } + channel
-            scope.launch { dao.upsertChannel(ChannelEntity(channel.id, channel.name, true, invite.inviteUrl)) }
+            scope.launch {
+                dao.upsertChannel(
+                    ChannelEntity(channel.id, channel.name, true, identityStore.wrapSecret(invite.inviteUrl)),
+                )
+            }
             persistEngineState(force = true)
         }
         return result
@@ -2059,7 +2076,11 @@ class MeshRepository(
                 isPublic = PublicMesh.isPublicChannel(invite.channelIdHex, invite.name),
             )
             _channels.value = _channels.value.filterNot { it.id == channel.id } + channel
-            scope.launch { dao.upsertChannel(ChannelEntity(channel.id, channel.name, true, invite.inviteUrl)) }
+            scope.launch {
+                dao.upsertChannel(
+                    ChannelEntity(channel.id, channel.name, true, identityStore.wrapSecret(invite.inviteUrl)),
+                )
+            }
             persistEngineState(force = true)
         }
         return result

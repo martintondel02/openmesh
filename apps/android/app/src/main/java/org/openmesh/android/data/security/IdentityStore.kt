@@ -35,6 +35,23 @@ class IdentityStore(context: Context) {
         prefs.setIdentityCiphertext("")
     }
 
+    /**
+     * Wrap a small secret (for example a channel invite URL, which embeds the PSK) with the same
+     * Keystore key used for the identity seed. Stored values carry an `enc:v1:` prefix so legacy
+     * plaintext rows can be read and migrated on their next write.
+     */
+    suspend fun wrapSecret(plain: String?): String? {
+        if (plain == null) return null
+        return SecretAtRest.encode(encrypt(plain.toByteArray(Charsets.UTF_8)))
+    }
+
+    /** Unwrap a secret, returning legacy plaintext values unchanged (never throws). */
+    suspend fun unwrapSecret(stored: String?): String? {
+        if (stored == null) return null
+        if (!SecretAtRest.isWrapped(stored)) return stored
+        return decrypt(SecretAtRest.payload(stored))?.toString(Charsets.UTF_8)
+    }
+
     /** Exports the wrapped identity for an explicit backup (still requires the device Keystore). */
     suspend fun exportWrapped(prefs: AppPreferences): String? = prefs.current().identityCiphertext
 
@@ -83,6 +100,15 @@ class IdentityStore(context: Context) {
         private const val IV_BYTES = 12
         private const val TAG_BITS = 128
     }
+}
+
+/** Pure framing helpers for secrets at rest (unit-testable without the Android Keystore). */
+internal object SecretAtRest {
+    private const val PREFIX = "enc:v1:"
+
+    fun encode(base64Ciphertext: String): String = PREFIX + base64Ciphertext
+    fun isWrapped(stored: String): Boolean = stored.startsWith(PREFIX)
+    fun payload(stored: String): String = stored.removePrefix(PREFIX)
 }
 
 class IdentityException(message: String) : Exception(message)

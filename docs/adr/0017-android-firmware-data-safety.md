@@ -1,6 +1,7 @@
 # ADR 0017 — Android and firmware data safety, durability and RNG policy
 
-* **Status:** proposed (Android parts implementable now; firmware durability needs hardware QA)
+* **Status:** proposed — Android PSK wrapping implemented on `audit/fixes-2026-12` (CI-verified;
+  no JDK 21 on the dev host); rest of the Android batch and firmware durability pending
 * **Date:** 2026-12-08
 * **Decision record:** implementation contract for the Android app and the firmware storage/RNG
   layers; referenced from [COMPANION-API.md](../architecture/COMPANION-API.md),
