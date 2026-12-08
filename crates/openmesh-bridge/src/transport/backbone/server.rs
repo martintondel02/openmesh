@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use super::wire::{self, ServerHandshakeParams};
-use super::{BackboneManager, PeerDirection, WireError};
+use super::{BackboneManager, PeerDirection, PendingHandshakeGuard, WireError};
 
 /// Accept inbound backbone connections until the listener generation is stopped.
 pub async fn accept_loop(
@@ -38,14 +38,20 @@ pub async fn accept_loop(
         };
         let manager = manager.clone();
         tokio::spawn(async move {
-            let _guard = guard;
-            handle_incoming(manager, stream, addr).await;
+            // The guard is moved into handle_incoming and released as soon as the handshake
+            // finishes, so established sessions do not occupy pending-handshake slots.
+            handle_incoming(manager, stream, addr, guard).await;
         });
     }
     tracing::debug!("backbone accept loop stopped");
 }
 
-async fn handle_incoming(manager: Arc<BackboneManager>, mut stream: TcpStream, addr: SocketAddr) {
+async fn handle_incoming(
+    manager: Arc<BackboneManager>,
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    guard: PendingHandshakeGuard,
+) {
     let config = manager.handshake_config().await;
     let peers_connected = manager.peer_total().await;
     let session = manager.new_session_id().await;
@@ -75,6 +81,9 @@ async fn handle_incoming(manager: Arc<BackboneManager>, mut stream: TcpStream, a
             return;
         }
     };
+    // Handshake complete: free the pending slot before this connection may live for hours as a
+    // normal session (otherwise healthy peers exhaust the pending budget).
+    drop(guard);
 
     // Re-check capacity after the handshake (concurrent handshakes may have filled the table).
     if manager.peer_total().await >= config.max_peers {

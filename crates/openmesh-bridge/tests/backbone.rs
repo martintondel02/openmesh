@@ -531,6 +531,65 @@ async fn handshake_success_bad_token_and_auth_failure_count() {
     bridge.shutdown().await;
 }
 
+/// Dial from a specific loopback source address (the per-IP handshake limiter is 10/min, so a
+/// pending-slot test must not reuse 127.0.0.1 for every handshake).
+async fn dial_from(
+    port: u16,
+    local: [u8; 4],
+    node_id: [u8; 8],
+    token: Option<&str>,
+) -> Result<TcpStream, String> {
+    let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    socket
+        .bind(SocketAddr::from((local, 0)))
+        .map_err(|e| e.to_string())?;
+    let mut stream = socket
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let params = ClientHandshakeParams {
+        node_id: openmesh_core::NodeId::new(node_id),
+        app: "test-app",
+        caps: 0,
+        token: token.map(token_key),
+        timeout: Duration::from_secs(5),
+    };
+    wire::client_handshake(&mut stream, &params)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+#[tokio::test]
+async fn established_peers_do_not_exhaust_the_pending_handshake_budget() {
+    let dir = TempDir::new().unwrap();
+    let token = wire::generate_token();
+    let bridge = start_backbone_server(dir.path(), &token, 0).await;
+    let port = backbone_port(bridge.addr).await;
+
+    // Keep 30 completed handshakes alive. Before the guard was released after the handshake,
+    // these sessions still occupied the 30 pending slots and a 31st handshake was refused.
+    let mut sessions = Vec::new();
+    for index in 0u8..30 {
+        let mut node_id = [0x40u8; 8];
+        node_id[0] = index;
+        node_id[7] = 0xA5;
+        let local = [127, 0, 0, index + 2];
+        sessions.push(
+            dial_from(port, local, node_id, Some(&token))
+                .await
+                .expect("healthy handshake must succeed"),
+        );
+    }
+    let extra = match dial_from(port, [127, 0, 0, 100], [0x7F; 8], Some(&token)).await {
+        Ok(stream) => stream,
+        Err(error) => panic!("31st handshake must be accepted, got: {error}"),
+    };
+    drop(extra);
+    drop(sessions);
+    bridge.shutdown().await;
+}
+
 #[tokio::test]
 async fn open_mode_allowlist_and_max_peers() {
     let dir = TempDir::new().unwrap();
