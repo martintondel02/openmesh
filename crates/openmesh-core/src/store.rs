@@ -31,6 +31,14 @@ pub struct StoredEnvelope {
     pub expires_at_ms: u64,
 }
 
+/// Maximum frames retained for one logical envelope.
+///
+/// A resource is at most [`crate::engine::MAX_RESOURCE_BYTES`] sealed bytes split into ≥180-byte
+/// chunks (plus its manifest), so a legitimate message needs far fewer frames than this. The cap
+/// stops a peer from growing one `(dst, msg_ref)` group without bound: chunk frames are not
+/// individually authenticated by relays.
+pub const MAX_FRAMES_PER_GROUP: usize = 2048;
+
 /// Bounded queue with per-`(dst, msg_ref)` grouping and TTL eviction.
 #[derive(Debug)]
 pub struct StoreQueue {
@@ -79,6 +87,15 @@ impl StoreQueue {
         if is_new_group && self.group_count() >= self.capacity {
             return false;
         }
+        if self
+            .entries
+            .iter()
+            .filter(|e| e.dst == envelope.dst && e.msg_id == envelope.msg_id)
+            .count()
+            >= MAX_FRAMES_PER_GROUP
+        {
+            return false;
+        }
         if self.entries.iter().any(|e| {
             e.dst == envelope.dst
                 && e.msg_id == envelope.msg_id
@@ -106,6 +123,14 @@ impl StoreQueue {
             .iter()
             .any(|e| (e.dst, e.msg_id) == key && e.src == envelope.src && e.seq == envelope.seq)
         {
+            return false;
+        }
+        let group_frames = self
+            .entries
+            .iter()
+            .filter(|e| (e.dst, e.msg_id) == key)
+            .count();
+        if group_frames >= MAX_FRAMES_PER_GROUP {
             return false;
         }
         let group_stored_at = self
@@ -281,6 +306,23 @@ mod tests {
         assert!(!q.push_evicting(envelope(dst, 6, 103), 0));
         assert!(q.push_evicting(envelope(dst, 6, 104), 0));
         assert_eq!(q.frames_for(dst, &[6]).len(), 2);
+    }
+
+    #[test]
+    fn one_group_cannot_grow_without_bound() {
+        let dst = NodeId::new([3; 8]);
+        let mut q = StoreQueue::new(4, 60_000);
+        let mut accepted = 0;
+        for seq in 0..(MAX_FRAMES_PER_GROUP as u32 + 500) {
+            if q.push_evicting(envelope(dst, 9, seq), u64::from(seq)) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_FRAMES_PER_GROUP);
+        assert_eq!(q.len(), MAX_FRAMES_PER_GROUP);
+        assert!(!q.push_evicting(envelope(dst, 9, 0xFFFF_FFFF), 0));
+        // Other groups still fit within the configured envelope capacity.
+        assert!(q.push_evicting(envelope(dst, 10, 1), 0));
     }
 
     #[test]

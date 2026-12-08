@@ -3016,11 +3016,10 @@ impl Engine {
             return;
         };
         let offered = offer.ids.clone();
-        let wanted: Vec<u32> = offered
-            .iter()
-            .copied()
-            .filter(|id| !self.seen_refs.contains_key(id))
-            .collect();
+        // Offers carry only clear-text ids, not the sender. Filtering by the global `seen_refs`
+        // map would suppress a different sender's envelope that happens to share an id, so ask
+        // for every offered id and let the application-level `(src, msg_id)` dedup drop replays.
+        let wanted: Vec<u32> = offered.clone();
         out.events.push(Event::StoreOffer {
             from: frame.src,
             ids: offered,
@@ -6074,6 +6073,40 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::ResourceProgress { .. }))
         );
+    }
+
+    #[test]
+    fn store_offers_are_not_suppressed_by_another_senders_message_id() {
+        let mut receiver = engine(230);
+        let relay = engine(231);
+        receiver.add_contact(relay.public_identity(), None);
+        // A message with id 77 from some other sender has been seen already.
+        receiver.mark_seen_ref(77, 0);
+
+        let offer = StoreOffer {
+            ids: vec![77],
+            count: 1,
+        };
+        let frame = Frame {
+            typ: FrameType::StoreOffer,
+            flags: Flags::from_bits(Flags::PRIORITY),
+            ttl: DEFAULT_TTL,
+            src: relay.node_id(),
+            dst: receiver.node_id(),
+            seq: 1,
+            body: cbor_bytes(&offer),
+        };
+        let mut out = Processed::default();
+        receiver.process_store_offer(&frame, &mut out);
+        let want_frame = out
+            .outbound
+            .iter()
+            .find(|outbound| outbound.frame.typ == FrameType::StoreWant)
+            .expect("a want must be emitted even though this id was seen from another sender")
+            .frame
+            .clone();
+        let want: StoreWant = cbor_from_bytes(&want_frame.body).expect("want decodes");
+        assert!(want.ids.contains(&77));
     }
 
     #[test]
