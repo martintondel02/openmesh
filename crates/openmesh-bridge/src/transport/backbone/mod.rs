@@ -36,6 +36,13 @@ use crate::json::event_json;
 use crate::runtime::{ClientCommand, CommandKind, EngineInput, broadcast_event};
 use crate::transport::{Inbound, LinkStats, TransportFrame, TransportHandle, make_link_stats};
 
+/// Upper bound on per-remote-IP handshake rate-limit entries (unique source addresses).
+///
+/// Without a cap, spoofed/rotating source IPs grow this map forever: entries are only pruned when
+/// the same IP returns. Once full, addresses that are not already tracked are refused; expired
+/// windows are reclaimed first so real peers are not locked out.
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+
 pub use wire::{
     AuthMode, ConnectionString, ControlMsg, WireError, WireMessage, format_connection_string,
     parse_connection_string, qr_svg,
@@ -2000,6 +2007,21 @@ impl BackboneManager {
         let mut inner = self.inner.lock().await;
         let now = Instant::now();
         let window = std::time::Duration::from_secs(60);
+        if !inner.rate.contains_key(&ip) && inner.rate.len() >= MAX_RATE_LIMIT_ENTRIES {
+            // Reclaim windows whose timestamps have all expired before refusing the new address.
+            inner.rate.retain(|_, queue| {
+                while queue
+                    .front()
+                    .is_some_and(|at| now.duration_since(*at) > window)
+                {
+                    queue.pop_front();
+                }
+                !queue.is_empty()
+            });
+            if inner.rate.len() >= MAX_RATE_LIMIT_ENTRIES {
+                return false;
+            }
+        }
         let entry = inner.rate.entry(ip).or_default();
         while entry
             .front()
@@ -2310,6 +2332,60 @@ pub fn systemd_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rate_limiter_manager() -> Arc<BackboneManager> {
+        let (events, _events_rx) = broadcast::channel(1);
+        let (commands, _commands_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        BackboneManager::new(
+            PathBuf::from("/tmp/openmesh-backbone-limiter-test"),
+            NodeId::new([1; 8]),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            PathBuf::from("openmesh-bridge"),
+            None,
+            None,
+            events,
+            commands,
+            shutdown,
+            Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    #[tokio::test]
+    async fn handshake_rate_limiter_map_is_bounded() {
+        let manager = rate_limiter_manager();
+        for index in 0..MAX_RATE_LIMIT_ENTRIES {
+            let value = index as u32;
+            // 10.<hi>.<mid>.<lo> forms MAX_RATE_LIMIT_ENTRIES distinct addresses.
+            let ip = IpAddr::from([
+                10,
+                ((value >> 16) & 0xff) as u8,
+                ((value >> 8) & 0xff) as u8,
+                (value & 0xff) as u8,
+            ]);
+            assert!(
+                manager.allow_handshake_from(ip).await,
+                "tracked address {index} ({ip}) must be allowed"
+            );
+        }
+        assert_eq!(
+            manager.inner.lock().await.rate.len(),
+            MAX_RATE_LIMIT_ENTRIES,
+            "the limiter map must not exceed its cap"
+        );
+        // A new address is refused while the map is full and nothing has expired.
+        assert!(
+            !manager
+                .allow_handshake_from(IpAddr::from([192, 0, 2, 1]))
+                .await
+        );
+        // Already-tracked addresses keep their budget.
+        assert!(
+            manager
+                .allow_handshake_from(IpAddr::from([10, 0, 0, 0]))
+                .await
+        );
+    }
 
     #[test]
     fn config_defaults_and_clamping() {
