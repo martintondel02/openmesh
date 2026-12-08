@@ -624,6 +624,9 @@ pub struct Engine {
     seen_refs: HashMap<u32, u64>,
     store: StoreQueue,
     store_offer_at: HashMap<NodeId, u64>,
+    /// Per-peer rotation cursor so store offers eventually cover every envelope, not just the
+    /// first [`MAX_STORE_OFFER_IDS`] in insertion order.
+    store_offer_cursor: HashMap<NodeId, usize>,
     last_announce_ms: u64,
     orig_window_start_ms: u64,
     orig_count: u32,
@@ -875,6 +878,7 @@ impl Engine {
             seen_refs: HashMap::new(),
             store: StoreQueue::new(capacity, ttl),
             store_offer_at: HashMap::new(),
+            store_offer_cursor: HashMap::new(),
             // `u64::MAX` means "never announced": the first tick emits the startup announce.
             last_announce_ms: u64::MAX,
             orig_window_start_ms: 0,
@@ -1887,6 +1891,7 @@ impl Engine {
         self.seen_refs.clear();
         self.store = StoreQueue::new(capacity, ttl);
         self.store_offer_at.clear();
+        self.store_offer_cursor.clear();
         self.stats.known_nodes = 0;
         self.stats.channels = 0;
         self.stats.stored_envelopes = 0;
@@ -2971,6 +2976,24 @@ impl Engine {
         self.store.push_evicting(envelope, now_ms);
     }
 
+    /// Up to [`MAX_STORE_OFFER_IDS`] ids for `peer`, rotating across envelopes so a backlog larger
+    /// than one frame is delivered over successive offers instead of the same prefix forever.
+    fn rotated_store_offer_ids(&mut self, peer: NodeId) -> Vec<u32> {
+        let ids = self.store.ids_for(peer);
+        if ids.is_empty() {
+            return ids;
+        }
+        let start = self.store_offer_cursor.get(&peer).copied().unwrap_or(0) % ids.len();
+        let take = MAX_STORE_OFFER_IDS.min(ids.len());
+        let mut out = Vec::with_capacity(take);
+        for offset in 0..take {
+            out.push(ids[(start + offset) % ids.len()]);
+        }
+        self.store_offer_cursor
+            .insert(peer, (start + take) % ids.len());
+        out
+    }
+
     fn maybe_offer_store(&mut self, peer: NodeId, now_ms: u64, out: &mut Processed) {
         if !matches!(self.config.role, Role::Relay(_)) {
             return;
@@ -2978,7 +3001,7 @@ impl Engine {
         if self.config.caps & crate::services::caps::STORE == 0 {
             return;
         }
-        let ids = self.store.ids_for_limited(peer, MAX_STORE_OFFER_IDS);
+        let ids = self.rotated_store_offer_ids(peer);
         if ids.is_empty() {
             return;
         }
@@ -3808,6 +3831,8 @@ impl Engine {
                 || peer.info.is_contact
                 || now_ms.saturating_sub(peer.info.last_seen_ms) < PEER_EXPIRY_MS
         });
+        self.store_offer_cursor
+            .retain(|id, _| self.peers.contains_key(id) || self.contacts.contains_key(id));
     }
 
     fn prune_seen(&mut self, now_ms: u64) {
@@ -6072,6 +6097,54 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| matches!(event, Event::ResourceProgress { .. }))
+        );
+    }
+
+    #[test]
+    fn store_offers_rotate_through_all_envelopes() {
+        let mut config = EngineConfig::client("relay");
+        config.role = Role::Relay(RelayConfig {
+            store_capacity: 64,
+            store_ttl_ms: 600_000,
+            max_frames_per_min: 120,
+        });
+        config.caps |= crate::services::caps::STORE;
+        let mut relay = engine_from_seed(&[240u8; 32], config);
+        let peer = NodeId::new([7; 8]);
+        let total = MAX_STORE_OFFER_IDS as u32 + 4;
+        for msg_id in 0..total {
+            let stored = StoredEnvelope {
+                msg_id,
+                dst: peer,
+                src: NodeId::new([9; 8]),
+                frame_type: 1,
+                flags: 1,
+                seq: msg_id,
+                body: vec![1, 2, 3],
+                stored_at_ms: 0,
+                expires_at_ms: 0,
+            };
+            assert!(relay.store.push_evicting(stored, 0));
+        }
+
+        let mut offered = HashSet::new();
+        let mut now = 0u64;
+        for _ in 0..3 {
+            now += STORE_OFFER_INTERVAL_MS + 1;
+            let mut out = Processed::default();
+            relay.maybe_offer_store(peer, now, &mut out);
+            for outbound in &out.outbound {
+                if outbound.frame.typ == FrameType::StoreOffer {
+                    let offer: StoreOffer =
+                        cbor_from_bytes(&outbound.frame.body).expect("offer decodes");
+                    offered.extend(offer.ids);
+                }
+            }
+        }
+        assert_eq!(
+            offered.len(),
+            total as usize,
+            "successive offers must cover every retained envelope"
         );
     }
 
