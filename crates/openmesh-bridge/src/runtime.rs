@@ -983,6 +983,21 @@ impl CoreRuntime {
         let _ = reply.send(Arc::from(response_json(typ, id, Some(data))));
     }
 
+    /// A fresh non-zero resource id that is not already in flight on this bridge.
+    fn fresh_resource_id(&self) -> u32 {
+        loop {
+            let id = openmesh_core::fresh_random_resource_id();
+            if id != 0 && !self.outgoing_resources.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Largest attachment payload that can become one resource transfer on the active profile.
+    fn attachment_limit(&self) -> usize {
+        util::max_attachment_bytes(self.config.profile(), self.config.region())
+    }
+
     fn new_msg_id(&self) -> u32 {
         loop {
             let id = rand::random::<u32>();
@@ -1065,12 +1080,27 @@ impl CoreRuntime {
                 reply_error(reply, id, "not_found", "attachment payload missing on disk");
                 return Ok(());
             };
+            let limit = self.attachment_limit();
+            if bytes.len() > limit {
+                // Reject before any frame, row or progress state exists: an upload can be tiny
+                // enough for the HTTP store but too large to ever transfer on this radio profile.
+                reply_error(
+                    reply,
+                    id,
+                    "too_large",
+                    &format!(
+                        "attachment is {} bytes; this radio profile allows at most {limit}",
+                        bytes.len()
+                    ),
+                );
+                return Ok(());
+            }
             let sha = hex::decode(&meta.sha256)?;
             let sha: [u8; 32] = sha.as_slice().try_into().unwrap_or([0u8; 32]);
             let chunk_bytes = 180u16;
             let chunk_count = meta.size.div_ceil(chunk_bytes as u64).min(u16::MAX as u64) as u16;
             let attachment = openmesh_core::AttachmentRef {
-                res_id: rand::random::<u32>(),
+                res_id: self.fresh_resource_id(),
                 mime: meta.mime.clone(),
                 size: meta.size as u32,
                 sha256: sha,
@@ -1215,12 +1245,27 @@ impl CoreRuntime {
                 reply_error(reply, id, "not_found", "attachment payload missing on disk");
                 return Ok(());
             };
+            let limit = self.attachment_limit();
+            if bytes.len() > limit {
+                // Reject before any frame, row or progress state exists: an upload can be tiny
+                // enough for the HTTP store but too large to ever transfer on this radio profile.
+                reply_error(
+                    reply,
+                    id,
+                    "too_large",
+                    &format!(
+                        "attachment is {} bytes; this radio profile allows at most {limit}",
+                        bytes.len()
+                    ),
+                );
+                return Ok(());
+            }
             let sha = hex::decode(&meta.sha256)?;
             let sha: [u8; 32] = sha.as_slice().try_into().unwrap_or([0u8; 32]);
             let chunk_bytes = 180u16;
             let chunk_count = meta.size.div_ceil(chunk_bytes as u64).min(u16::MAX as u64) as u16;
             attachment_ref = Some(openmesh_core::AttachmentRef {
-                res_id: rand::random::<u32>(),
+                res_id: self.fresh_resource_id(),
                 mime: meta.mime.clone(),
                 size: meta.size as u32,
                 sha256: sha,
@@ -1579,7 +1624,7 @@ impl CoreRuntime {
                     let chunk_count =
                         meta.size.div_ceil(chunk_bytes as u64).min(u16::MAX as u64) as u16;
                     attachment_ref = Some(openmesh_core::AttachmentRef {
-                        res_id: rand::random::<u32>(),
+                        res_id: self.fresh_resource_id(),
                         mime: meta.mime.clone(),
                         size: meta.size as u32,
                         sha256: sha,

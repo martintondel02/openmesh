@@ -1238,6 +1238,126 @@ async fn sse_stream_pushes_events() {
 }
 
 #[tokio::test]
+async fn oversized_attachment_is_rejected_before_queueing() {
+    let test = start_bridge().await;
+    let mut ws = ws_connect(test.addr, TEST_TOKEN).await;
+    assert_eq!(
+        next_json(&mut ws, Duration::from_secs(5))
+            .await
+            .expect("hello")["type"],
+        "hello"
+    );
+
+    // Uploads accept up to 32 MiB so clients can stage media, but a payload larger than the
+    // active profile's resource cap can never transfer. It must be rejected at send time.
+    let payload = vec![7u8; 200 * 1024];
+    let upload = raw_http(
+        test.addr,
+        "POST",
+        "/api/attachments",
+        Some(TEST_TOKEN),
+        Some("image/jpeg"),
+        &payload,
+    )
+    .await;
+    assert_eq!(upload.status, 200);
+    let attachment_id = upload.json()["id"].as_str().unwrap().to_string();
+
+    let contacts = raw_http(
+        test.addr,
+        "GET",
+        "/api/contacts",
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await
+    .json();
+    let alice_id = contacts["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "alice")
+        .unwrap()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ws.send(Message::Text(
+        json!({"v":1,"type":"send_message","id":"big1","data":{"to":alice_id,"attachment_id":attachment_id}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |v| {
+        v["type"] == "error" && v["id"] == "big1"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|v| v["type"] == "error" && v["id"] == "big1")
+        .expect("oversized attachment must be rejected");
+    assert_eq!(error["data"]["code"], "too_large", "{error}");
+    assert!(
+        frames
+            .iter()
+            .all(|v| v["type"] != "send_result" && v["type"] != "message"),
+        "rejection must not queue a message: {frames:?}"
+    );
+    let history = raw_http(
+        test.addr,
+        "GET",
+        &format!("/api/messages?peer={alice_id}&limit=50"),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await
+    .json();
+    assert!(
+        history["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["attachment"]["id"] != attachment_id),
+        "rejected attachment must not be stored: {history}"
+    );
+
+    // Same guard on the channel path.
+    let channels = raw_http(
+        test.addr,
+        "GET",
+        "/api/channels",
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await
+    .json();
+    let channel_id = channels["channels"].as_array().unwrap().first().unwrap()["channel_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ws.send(Message::Text(
+        json!({"v":1,"type":"send_group_message","id":"big2","data":{"channel_id":channel_id,"attachment_id":attachment_id}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |v| {
+        v["type"] == "error" && v["id"] == "big2"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|v| v["type"] == "error" && v["id"] == "big2")
+        .expect("oversized channel attachment must be rejected");
+    assert_eq!(error["data"]["code"], "too_large", "{error}");
+
+    test.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancel_message_rest_and_ws_set_terminal_cancelled_state() {
     let test = start_bridge().await;
     let mut ws = ws_connect(test.addr, TEST_TOKEN).await;
