@@ -64,6 +64,49 @@ jobs:
       - name: Test
         run: pnpm --dir apps/web test -- --run
 
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit locked dependencies against the RustSec advisory database
+        run: cargo audit
+
+  docker:
+    name: docker-runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build runtime image
+        run: docker build -f packaging/Dockerfile -t openmesh-ci:${{ github.sha }} .
+      - name: Smoke-test the container as a normal deployment
+        run: |
+          set -euo pipefail
+          container=$(docker run -d --name openmesh-ci openmesh-ci:${{ github.sha }})
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          status=starting
+          for _ in $(seq 1 40); do
+            status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")
+            case "$status" in
+              healthy) break ;;
+              unhealthy) docker logs "$container"; exit 1 ;;
+            esac
+            sleep 3
+          done
+          if [ "$status" != "healthy" ]; then
+            docker logs "$container"
+            echo "::error::container did not become healthy" >&2
+            exit 1
+          fi
+          # The panel is served and the API answers from inside the container.
+          docker exec "$container" curl -fsS http://127.0.0.1:8787/ | grep -qi '<div id="root"'
+          docker exec "$container" curl -fsS http://127.0.0.1:8787/api/health >/dev/null
+          echo "container healthy; web bundle and API reachable"
+
   protocol-vectors:
     name: protocol-vectors
     runs-on: ubuntu-latest

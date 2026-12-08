@@ -8,6 +8,7 @@
 # protocol/vectors are replayed when present and reported as SKIP when not yet generated.
 #
 # Usage: firmware/ci/host_tests.sh [--verbose]
+# Env:    OPENMESH_FIRMWARE_SANITIZE=1 builds with ASan+UBSan (needs gcc/clang).
 # Exit:  0 on success (skipped vector files are not failures), 1 on test failure.
 set -euo pipefail
 
@@ -39,6 +40,17 @@ echo "==> compiler: $CXX"
 CXXFLAGS=(-std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -DOM_HOST_TESTS
           -I"$LIB/include" -I"$TEST" -I"$ROOT/firmware/boards")
 CFLAGS=(-std=c99 -O2 -g -I"$LIB/include")
+LDFLAGS=()
+# Optional ASan/UBSan build (CI runs this with gcc/clang; zig's sanitizer runtime is unavailable).
+if [[ "${OPENMESH_FIRMWARE_SANITIZE:-0}" == "1" ]]; then
+  if [[ "$CXX" == *zig* || "$CC" == *zig* ]]; then
+    echo "error: OPENMESH_FIRMWARE_SANITIZE needs gcc or clang, not zig" >&2
+    exit 2
+  fi
+  CXXFLAGS+=(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  CFLAGS+=(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  LDFLAGS+=(-fsanitize=address,undefined)
+fi
 
 sources=()
 for f in "$LIB"/src/*.cpp "$LIB"/src/*.c; do sources+=("$f"); done
@@ -56,7 +68,7 @@ for f in "${sources[@]}"; do
   objects+=("$obj")
 done
 
-$CXX -o "$OUT/test_protocol" "${objects[@]}"
+$CXX -o "$OUT/test_protocol" "${objects[@]}" "${LDFLAGS[@]}"
 echo "==> running firmware protocol tests"
 cd "$ROOT"
 "$OUT/test_protocol"

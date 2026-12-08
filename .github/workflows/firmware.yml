@@ -46,6 +46,18 @@ jobs:
             firmware/.pio/build/${{ matrix.env }}/*.zip
           if-no-files-found: warn
 
+  native-tests-sanitized:
+    name: firmware-native-tests-sanitized
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protocol conformance tests under ASan + UBSan
+        run: firmware/ci/host_tests.sh
+        env:
+          CXX: g++
+          CC: gcc
+          OPENMESH_FIRMWARE_SANITIZE: "1"
+
   native-tests:
     name: firmware-native-tests
     runs-on: ubuntu-latest
