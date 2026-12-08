@@ -25,6 +25,13 @@ pub const MAX_MCP_BODY: usize = 256 * 1024;
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// SSE keep-alive interval (`GET /mcp`).
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Process-wide write-tool budget shared by every HTTP MCP session (writes per rolling minute).
+///
+/// Each POST otherwise creates a fresh dispatcher whose per-process limiter starts at zero, which
+/// let a client reset the documented 30 writes/minute simply by opening another request/session.
+const HTTP_WRITE_LIMIT: usize = 30;
+/// Maximum concurrently open SSE streams for this transport.
+const MAX_ACTIVE_STREAMS: usize = 8;
 
 fn default_path() -> String {
     "/mcp".to_string()
@@ -146,6 +153,23 @@ pub struct McpHttp {
     pub config: McpHttpConfig,
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
+    /// Timestamps of recent write-tool calls across all sessions (rolling minute budget).
+    writes: Mutex<std::collections::VecDeque<Instant>>,
+    /// Number of open SSE streams (bounded independently of session ids).
+    active_streams: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII guard for one open SSE stream; dropping it frees a stream slot.
+pub struct ActiveStream<'a> {
+    http: &'a McpHttp,
+}
+
+impl Drop for ActiveStream<'_> {
+    fn drop(&mut self) {
+        self.http
+            .active_streams
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -173,6 +197,8 @@ impl McpHttp {
             config,
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            writes: Mutex::new(std::collections::VecDeque::new()),
+            active_streams: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -228,6 +254,39 @@ impl McpHttp {
             return Err(SessionError::RateLimited);
         }
         Ok(id)
+    }
+
+    /// Consume one process-wide write-tool slot; `false` when the rolling budget is exhausted.
+    pub(crate) fn allow_write(&self) -> bool {
+        let now = Instant::now();
+        let mut writes = self
+            .writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while writes
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            writes.pop_front();
+        }
+        if writes.len() >= HTTP_WRITE_LIMIT {
+            return false;
+        }
+        writes.push_back(now);
+        true
+    }
+
+    /// Reserve one SSE stream slot; `None` when the transport already has the maximum open.
+    pub(crate) fn try_open_stream(&self) -> Option<ActiveStream<'_>> {
+        let current = self
+            .active_streams
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if current >= MAX_ACTIVE_STREAMS {
+            self.active_streams
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some(ActiveStream { http: self })
     }
 
     fn end_session(&self, id: &str) -> bool {
@@ -540,6 +599,22 @@ async fn handle_post(
                         arguments.insert("confirm".into(), Value::Bool(true));
                     }
                 }
+                if !state.mcp_http.allow_write() {
+                    let body = jsonrpc_error_data(
+                        &request_id,
+                        -32000,
+                        "MCP write budget exhausted (30 writes/minute, shared by all HTTP sessions)",
+                        json!({ "code": "rate_limited", "help_topic": "agents" }),
+                    );
+                    return write_response(
+                        stream,
+                        429,
+                        "application/json",
+                        &session_headers(Some(&session)),
+                        body.to_string().as_bytes(),
+                    )
+                    .await;
+                }
                 audited_tool = Some((tool_name.to_string(), false, None));
             }
         }
@@ -625,6 +700,21 @@ async fn handle_get(
             )
             .await;
         }
+    };
+    let Some(_stream_slot) = state.mcp_http.try_open_stream() else {
+        let body = jsonrpc_error(
+            &Value::Null,
+            -32000,
+            "too many open MCP event streams; close one or retry later",
+        );
+        return write_response(
+            stream,
+            429,
+            "application/json",
+            &[],
+            body.to_string().as_bytes(),
+        )
+        .await;
     };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nMcp-Session-Id: {session}\r\n\r\n"
@@ -728,5 +818,40 @@ mod tests {
         // Ending the session frees the slot.
         assert!(http.end_session(&first));
         assert!(http.touch_session(Some("other")).is_ok());
+    }
+
+    #[test]
+    fn write_budget_is_shared_across_sessions_and_requests() {
+        let http = McpHttp::new(McpHttpConfig {
+            enabled: true,
+            allow_write: true,
+            ..McpHttpConfig::default()
+        });
+        for index in 0..HTTP_WRITE_LIMIT {
+            assert!(http.allow_write(), "write {index} should fit the budget");
+        }
+        assert!(
+            !http.allow_write(),
+            "the 31st write in the rolling minute must be refused"
+        );
+        // A new/dispatcher session cannot reset the process-wide budget.
+        let _ = http.touch_session(None).expect("session");
+        assert!(!http.allow_write());
+    }
+
+    #[test]
+    fn active_event_streams_are_bounded() {
+        let http = McpHttp::new(McpHttpConfig::default());
+        let mut slots = Vec::new();
+        for _ in 0..MAX_ACTIVE_STREAMS {
+            slots.push(http.try_open_stream().expect("stream slot"));
+        }
+        assert!(
+            http.try_open_stream().is_none(),
+            "the SSE cap must be enforced"
+        );
+        // Dropping a stream frees exactly one slot.
+        slots.pop();
+        assert!(http.try_open_stream().is_some());
     }
 }
