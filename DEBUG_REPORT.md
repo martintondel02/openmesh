@@ -295,6 +295,29 @@ Nodes rows not keyboard-activatable.
 
 ---
 
+## 3b. Follow-up fixes (second pass, after the initial report)
+
+These were the next-highest-impact items from §3 and are also committed:
+
+| Commit | Fix |
+| --- | --- |
+| `bridge: stop disabled gateway connectors from injecting or testing` | The connector-level `enabled` flag now gates inbound injection and `/test`, not just `inbound.enabled`. |
+| `bridge: reject attachments larger than the active profile can transfer` | Payloads above `util::max_attachment_bytes` return `too_large` before any frame/row; uses fresh CSPRNG resource ids on direct, channel and retry paths. |
+| `bridge: bound HTTP connections, request reads and pre-auth body sizes` | 256-connection semaphore, 30 s request deadline, complete-header cap, and Content-Length body caps applied before buffering (1 MiB JSON / 32 MiB attachments only). |
+| `packaging: bind the Docker control API to loopback by default` | Image CMD and INSTALL example now use `127.0.0.1:8787`; publishing the API requires an explicit override. |
+| `scripts: stop dev-env.sh from overwriting the global cargo config` | Zig linker shim goes to the gitignored repo-local `.cargo/config.toml`; an existing file is preserved. |
+| `core: bound partial incoming resource state` | Partial incoming transfers expire after idle timeout and are capped at 64 resources / 4 MiB aggregate. |
+| `bridge: release OBB handshake slots after the handshake` | Established sessions no longer occupy the 30 pending-handshake slots (regression fails without the fix). |
+| `core: cap frames per stored envelope and stop cross-sender offer suppression` | Per-group frame cap (2048) prevents unbounded same-group injection; offers are no longer filtered by a global id map. |
+
+Still open from §3 (not attempted): identity seed encryption at rest, composite `(src, msg_id)` bridge
+storage, OBB server authentication, Android data-safety items, installer web-directory ownership
+checks, config-write atomicity, OBB idle/write cancellation, MCP HTTP budget/SSE limits, legacy
+TCP/SLIP backpressure, store-offer rotating cursor, firmware sequence persistence/RNG fallback,
+and the listed spec conflicts.
+
+---
+
 ## 4. Verification — final state
 
 | Check | Command | Result |
