@@ -217,6 +217,42 @@ size_t makeAppMessageText(uint32_t id, const char* text, uint8_t* out, size_t ca
     return encodeAppMessage(msg, out, cap);
 }
 
+void encodeU64CborLength(uint8_t major, uint64_t value, uint8_t out[9]) {
+    out[0] = (uint8_t)((major << 5) | 27);
+    writeU64Be(out + 1, value);
+}
+
+void appendU64CborLength(CborWriter& writer, uint8_t major, uint64_t value) {
+    uint8_t encoded[9];
+    encodeU64CborLength(major, value, encoded);
+    writer.rawItem(encoded, sizeof(encoded));
+}
+
+bool readerRejectsU64Length(uint8_t major, uint64_t value) {
+    uint8_t encoded[9];
+    encodeU64CborLength(major, value, encoded);
+    CborReader reader(encoded, sizeof(encoded));
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+    const bool ok = major == 2 ? reader.readBytes(data, len) : reader.readText(data, len);
+    return !ok && !reader.ok();
+}
+
+bool decodeRawCompanionMessage(CompanionType type, const uint8_t* payload, size_t payload_len) {
+    std::vector<uint8_t> chunk(kCompanionHeaderLen + payload_len + 2);
+    chunk[0] = 'O';
+    chunk[1] = 'M';
+    chunk[2] = (uint8_t)type;
+    chunk[3] = (uint8_t)(payload_len & 0xFF);
+    chunk[4] = (uint8_t)(payload_len >> 8);
+    std::memcpy(chunk.data() + kCompanionHeaderLen, payload, payload_len);
+    const uint16_t crc = crc16CcittFalse(chunk.data() + 2, 3 + payload_len);
+    chunk[kCompanionHeaderLen + payload_len] = (uint8_t)crc;
+    chunk[kCompanionHeaderLen + payload_len + 1] = (uint8_t)(crc >> 8);
+    CompanionMsg decoded;
+    return decodeCompanionChunk(chunk.data(), chunk.size(), decoded);
+}
+
 // Companion Tx payload helper: a signed announce frame owned by `node` (used to exercise the app
 // priority path without touching the radio).
 size_t encodeAppAnnounceFrame(const Node& node, uint32_t seq, uint8_t* out, size_t cap) {
@@ -661,6 +697,60 @@ void test_app_message_cbor_roundtrip() {
     TEST_ASSERT_TRUE(decoded2.has_position);
     TEST_ASSERT_EQUAL_INT(599137000, decoded2.position.lat_e7);
     TEST_ASSERT_EQUAL_INT(45, decoded2.position.alt_m);
+
+    // Hostile lengths must be rejected before u64 -> size_t narrowing or position addition.
+    // UINT64_MAX wrapped the old pos_+len check; 2^32 additionally truncates on 32-bit targets.
+    TEST_ASSERT_TRUE(readerRejectsU64Length(3, UINT64_MAX));
+    TEST_ASSERT_TRUE(readerRejectsU64Length(2, UINT64_MAX));
+    TEST_ASSERT_TRUE(readerRejectsU64Length(3, 1ull << 32));
+    TEST_ASSERT_TRUE(readerRejectsU64Length(2, 1ull << 32));
+    uint8_t oversized_map[9];
+    encodeU64CborLength(5, UINT64_MAX, oversized_map);
+    CborReader map_reader(oversized_map, sizeof(oversized_map));
+    size_t map_pairs = 0;
+    const bool map_count_fits = (uint64_t)SIZE_MAX >= UINT64_MAX;
+    TEST_ASSERT_EQUAL_INT(map_count_fits, map_reader.mapHeader(map_pairs));
+    if (map_count_fits) {
+        TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, map_pairs);
+    } else {
+        TEST_ASSERT_FALSE(map_reader.ok());
+    }
+
+    const uint8_t short_text[] = {0x64, 'a', 'b'};  // declares 4 bytes, provides 2
+    const uint8_t short_bytes[] = {0x44, 0x01, 0x02};
+    const uint8_t partial_head[] = {0x7b, 0x00};    // u64 length missing 7 bytes
+    const uint8_t* span = nullptr;
+    size_t span_len = 0;
+    CborReader text_reader(short_text, sizeof(short_text));
+    TEST_ASSERT_FALSE(text_reader.readText(span, span_len));
+    CborReader bytes_reader(short_bytes, sizeof(short_bytes));
+    TEST_ASSERT_FALSE(bytes_reader.readBytes(span, span_len));
+    CborReader head_reader(partial_head, sizeof(partial_head));
+    TEST_ASSERT_FALSE(head_reader.readText(span, span_len));
+
+    // The identical addition overflow in CborWriter::raw must fail without copying anything.
+    uint8_t tiny[16];
+    CborWriter raw_writer(tiny, sizeof(tiny));
+    TEST_ASSERT_FALSE(raw_writer.bytes(nullptr, SIZE_MAX));
+    TEST_ASSERT_FALSE(raw_writer.ok());
+
+    auto appAcceptsTextLength = [&](uint64_t text_len) {
+        CborWriter writer(cbor, sizeof(cbor));
+        writer.mapHeader(4);
+        writer.key("id");
+        writer.uint(1);
+        writer.key("kind");
+        writer.text("text");
+        writer.key("sent_at_ms");
+        writer.uint(1);
+        writer.key("text");
+        appendU64CborLength(writer, 3, text_len);
+        AppMessage malformed;
+        return decodeAppMessage(cbor, writer.size(), malformed);
+    };
+    // OMP AppMessage text reaches the same reader after decryption in production.
+    TEST_ASSERT_FALSE(appAcceptsTextLength(UINT64_MAX));
+    TEST_ASSERT_FALSE(appAcceptsTextLength(1ull << 32));
 }
 
 void test_ack_cbor_roundtrip() {
@@ -1059,6 +1149,35 @@ void test_companion_chunk_roundtrip() {
     TEST_ASSERT_TRUE(decodeCompanionChunk(chunk, len3, decoded_stats));
     TEST_ASSERT_EQUAL_UINT8(1, decoded_stats.entry_count);
     TEST_ASSERT_EQUAL_STRING("123456789", decoded_stats.entries[0].value);
+
+    // Build CRC-valid companion chunks around malformed CBOR so these exercise the real parser,
+    // not a checksum rejection. Hello text used to accept UINT64_MAX and read past the slice.
+    uint8_t malformed_payload[64];
+    auto acceptsHelloTextLength = [&](uint64_t text_len) {
+        CborWriter writer(malformed_payload, sizeof(malformed_payload));
+        writer.mapHeader(1);
+        writer.key("app_version");
+        appendU64CborLength(writer, 3, text_len);
+        return decodeRawCompanionMessage(CompanionType::Hello, malformed_payload, writer.size());
+    };
+    TEST_ASSERT_FALSE(acceptsHelloTextLength(UINT64_MAX));
+    TEST_ASSERT_FALSE(acceptsHelloTextLength(1ull << 32));
+
+    // Tx byte strings use the sibling readBytes path.
+    CborWriter bytes_writer(malformed_payload, sizeof(malformed_payload));
+    bytes_writer.mapHeader(1);
+    bytes_writer.key("frame");
+    appendU64CborLength(bytes_writer, 2, UINT64_MAX);
+    TEST_ASSERT_FALSE(decodeRawCompanionMessage(CompanionType::Tx, malformed_payload,
+                                                bytes_writer.size()));
+
+    const uint8_t truncated_text[] = {0x62, 'x'};  // declares 2 bytes, provides 1
+    CborWriter truncated_writer(malformed_payload, sizeof(malformed_payload));
+    truncated_writer.mapHeader(1);
+    truncated_writer.key("app_version");
+    truncated_writer.rawItem(truncated_text, sizeof(truncated_text));
+    TEST_ASSERT_FALSE(decodeRawCompanionMessage(CompanionType::Hello, malformed_payload,
+                                                truncated_writer.size()));
 }
 
 void test_companion_slip_escaping() {

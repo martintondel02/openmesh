@@ -15,7 +15,7 @@ void CborWriter::reset(uint8_t* buffer, size_t capacity) {
 }
 
 bool CborWriter::raw(const void* data, size_t n) {
-    if (!ok_ || len_ + n > cap_) {
+    if (!ok_ || len_ > cap_ || n > cap_ - len_) {
         ok_ = false;
         return false;
     }
@@ -108,7 +108,7 @@ bool CborReader::readHead(uint8_t& major, uint64_t& value) {
             return false;
     }
     if (extra > 0) {
-        if (pos_ + extra > len_) {
+        if (extra > len_ - pos_) {
             ok_ = false;
             return false;
         }
@@ -133,6 +133,10 @@ bool CborReader::readLength(uint8_t major, size_t& len) {
         ok_ = false;
         return false;
     }
+    if (v > (uint64_t)SIZE_MAX) {
+        ok_ = false;
+        return false;
+    }
     len = (size_t)v;
     return true;
 }
@@ -153,7 +157,9 @@ bool CborReader::readText(const uint8_t*& text, size_t& len) {
         ok_ = false;
         return false;
     }
-    if (pos_ + (size_t)v > len_) {
+    // Compare before narrowing or adding: a hostile u64 length must not wrap on either 32- or
+    // 64-bit size_t and then expose bytes outside the supplied input slice.
+    if (v > (uint64_t)SIZE_MAX || v > (uint64_t)(len_ - pos_)) {
         ok_ = false;
         return false;
     }
@@ -188,7 +194,7 @@ bool CborReader::readBytes(const uint8_t*& data, size_t& len) {
         ok_ = false;
         return false;
     }
-    if (pos_ + (size_t)v > len_) {
+    if (v > (uint64_t)SIZE_MAX || v > (uint64_t)(len_ - pos_)) {
         ok_ = false;
         return false;
     }
