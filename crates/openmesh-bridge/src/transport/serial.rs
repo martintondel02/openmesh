@@ -139,6 +139,16 @@ impl SlipDecoder {
                     if !self.synced {
                         continue;
                     }
+                    if self.buf.len() >= MAX_SLIP_BUFFER {
+                        // A raw SLIP stream with no delimiter must not grow memory without bound.
+                        tracing::warn!(
+                            limit = MAX_SLIP_BUFFER,
+                            "raw SLIP frame exceeded the buffer cap; resynchronising"
+                        );
+                        self.buf.clear();
+                        self.synced = false;
+                        continue;
+                    }
                     self.buf.push(other);
                 }
             }
@@ -910,6 +920,24 @@ mod tests {
     }
 
     // --- existing raw-frame SLIP tests -------------------------------------------------------
+
+    #[test]
+    fn raw_slip_buffer_is_bounded_and_recovers() {
+        let mut decoder = SlipDecoder::new();
+        // Sync on a delimiter first, then stream bytes without one.
+        decoder.push(&[SLIP_END]);
+        let flood = vec![0x42u8; MAX_SLIP_BUFFER + 1024];
+        assert!(decoder.push(&flood).is_empty());
+        assert_eq!(
+            decoder.buf.len(),
+            0,
+            "overflowing partial frame must be dropped"
+        );
+        // A following valid frame resynchronises and decodes normally.
+        let payload = vec![1u8, 2, 3];
+        let frames = decoder.push(&slip_encode(&payload));
+        assert_eq!(frames, vec![payload]);
+    }
 
     #[test]
     fn slip_roundtrip_escapes_special_bytes() {
