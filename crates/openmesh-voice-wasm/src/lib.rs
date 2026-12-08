@@ -33,15 +33,18 @@ pub fn decode_bytes(tier: u32, payload: &[u8]) -> Result<Vec<u8>, VoiceError> {
     decode(tier, payload)
 }
 
-fn into_c_buffer(mut data: Vec<u8>, out_len: *mut u32) -> *mut u8 {
+fn into_c_buffer(data: Vec<u8>, out_len: *mut u32) -> *mut u8 {
     if data.is_empty() {
         return std::ptr::null_mut();
     }
-    let len = data.len();
+    let Ok(len) = u32::try_from(data.len()) else {
+        return std::ptr::null_mut();
+    };
+    let mut data = data.into_boxed_slice();
     let ptr = data.as_mut_ptr();
     std::mem::forget(data);
     unsafe {
-        *out_len = len as u32;
+        *out_len = len;
     }
     ptr
 }
@@ -184,5 +187,20 @@ mod tests {
         let ptr = unsafe { om_voice_encode(2, pcm.as_ptr(), pcm.len() as u32, &mut out_len) };
         assert!(ptr.is_null());
         assert_eq!(out_len, 0);
+    }
+
+    #[test]
+    fn c_buffer_uses_the_same_allocation_layout_when_freed() {
+        let mut encoded = Vec::with_capacity(64);
+        encoded.extend_from_slice(b"voice payload");
+        assert!(encoded.capacity() > encoded.len());
+
+        let mut out_len = 0u32;
+        let ptr = into_c_buffer(encoded, &mut out_len);
+        assert!(!ptr.is_null());
+        assert_eq!(out_len as usize, b"voice payload".len());
+        let bytes = unsafe { slice::from_raw_parts(ptr, out_len as usize) }.to_vec();
+        assert_eq!(bytes, b"voice payload");
+        unsafe { om_voice_free(ptr, out_len) };
     }
 }
