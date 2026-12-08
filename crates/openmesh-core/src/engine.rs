@@ -3057,13 +3057,23 @@ impl Engine {
             self.send_window_ack(id, now_ms, out);
             return;
         }
-        if let Some((done, previous)) = self.completed.get(&id).cloned() {
-            if now_ms.saturating_sub(done) <= RESOURCE_KEEP_MS {
+        if let Some((done, previous_channel, previous)) = self.completed.get(&id).cloned() {
+            if now_ms.saturating_sub(done) < RESOURCE_KEEP_MS {
+                if previous != manifest || previous_channel != channel {
+                    self.stats.dropped_frames += 1;
+                    out.events.push(Event::Error(
+                        "mismatched duplicate resource manifest".into(),
+                    ));
+                    return;
+                }
                 self.send_resource_complete_ack(peer, &previous, now_ms, out);
+                return;
             }
-            return;
+            self.completed.remove(&id);
         }
-        if manifest.total_len > MAX_RESOURCE_BYTES
+        // Even empty plaintext needs the payload flag, nonce prefix and authentication tag.
+        if manifest.total_len < (1 + SEAL_OVERHEAD) as u32
+            || manifest.total_len > MAX_RESOURCE_BYTES
             || manifest.chunk_bytes == 0
             || manifest.chunk_bytes > MAX_CHUNK_BYTES
             || manifest.chunk_count
@@ -3800,6 +3810,47 @@ mod tests {
         let mut bad = body.clone();
         bad[0] = 1;
         assert!(parse_chunk_body(&bad).is_err());
+    }
+
+    #[test]
+    fn empty_resource_manifest_is_rejected_without_panicking() {
+        let sender = Identity::from_seed(&[10u8; 32]);
+        let mut recipient = engine(11);
+        recipient.add_contact(sender.public(), None);
+        let manifest = ResourceManifest {
+            res_id: 7,
+            msg_id: 9,
+            kind: ResourceKind::Attachment,
+            mime: "application/octet-stream".into(),
+            total_len: 0,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
+            chunk_count: 0,
+            sha256: Sha256::digest([]).into(),
+        };
+        let mut frame = Frame {
+            typ: FrameType::Data,
+            flags: Flags::from_bits(Flags::ENCRYPTED),
+            ttl: DEFAULT_TTL,
+            src: sender.node_id(),
+            dst: recipient.node_id(),
+            seq: 1,
+            body: Vec::new(),
+        };
+        let sealed = sender
+            .seal(
+                &recipient.public_identity(),
+                &frame.aad(),
+                &cbor_bytes(&manifest),
+            )
+            .unwrap();
+        frame.body = sealed_body(PAYLOAD_IS_MANIFEST, manifest.msg_id, None, &sealed);
+
+        let processed = recipient.on_frame(frame, None, 0);
+
+        assert_eq!(recipient.stats().dropped_frames, 1);
+        assert!(processed.events.iter().any(|event| {
+            matches!(event, Event::Error(message) if message == "invalid resource manifest")
+        }));
     }
 
     #[test]
