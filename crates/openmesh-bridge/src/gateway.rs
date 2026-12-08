@@ -662,6 +662,10 @@ impl GatewayManager {
         let Some(connector) = connector else {
             return Err("gateway not found".to_string());
         };
+        if !connector.enabled {
+            // A disabled connector must not send test traffic even with valid credentials.
+            return Err("gateway is disabled".to_string());
+        }
         let Some(outbound) = connector.outbound.clone() else {
             return Err("gateway has no outbound configuration".to_string());
         };
@@ -716,6 +720,14 @@ impl GatewayManager {
                 body: json!({ "error": "not_found" }),
             };
         };
+        if !connector.enabled {
+            // Disabling the connector must stop inbound injection even when the inbound
+            // sub-mode still says enabled (e.g. operator paused the integration).
+            return InboundOutcome {
+                status: 404,
+                body: json!({ "error": "gateway_disabled" }),
+            };
+        }
         let Some(inbound) = connector.inbound.clone().filter(|inbound| inbound.enabled) else {
             return InboundOutcome {
                 status: 404,

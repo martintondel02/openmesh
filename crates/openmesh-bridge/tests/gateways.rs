@@ -695,6 +695,29 @@ async fn inbound_disabled_unknown_and_over_length_statuses_do_not_inject() {
     assert_eq!(unknown.status, 404);
     assert!(channel_messages(&bridge, &channel).await.is_empty());
 
+    // Connector-level disable blocks inbound injection and test sends, even when the inbound
+    // sub-mode still says enabled (the operator paused the whole integration).
+    let mut paused = connector.clone();
+    paused["enabled"] = json!(false);
+    paused["inbound"]["enabled"] = json!(true);
+    let (status, _) = api_send(&bridge, "PUT", "/api/gateways/sms", paused).await;
+    assert_eq!(status, 200);
+    let paused_inbound =
+        post_inbound(&bridge, "sms", "small-secret", json!({ "text": "hi" })).await;
+    assert_eq!(paused_inbound.status, 404, "{:?}", paused_inbound.body);
+    assert_eq!(paused_inbound.body["error"], "gateway_disabled");
+    let (test_status, test_body) =
+        api_send(&bridge, "POST", "/api/gateways/sms/test", json!({})).await;
+    assert_eq!(test_status, 400, "{test_body:?}");
+    assert!(
+        test_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("disabled"),
+        "test must name the disabled state: {test_body:?}"
+    );
+    assert!(channel_messages(&bridge, &channel).await.is_empty());
+
     let mut enabled = connector;
     enabled["inbound"]["enabled"] = json!(true);
     let (status, _) = api_send(&bridge, "PUT", "/api/gateways/sms", enabled).await;
