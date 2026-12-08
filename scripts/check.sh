@@ -28,6 +28,9 @@ if [ -d apps/web/node_modules ]; then
   pnpm --dir apps/web test -- --run
 fi
 
+echo "==> installer safety"
+sh scripts/test-install-safety.sh
+
 echo "==> docs, help corpus, OpenAPI coverage"
 python3 scripts/check_docs.py
 python3 scripts/check_help.py

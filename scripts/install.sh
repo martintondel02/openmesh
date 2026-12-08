@@ -53,6 +53,8 @@ om_data_dir=""
 om_config_dir=""
 om_service_dir=""
 om_unit_name="openmesh-backbone.service"
+# Written into an installed web bundle so upgrades/uninstalls only ever delete our own files.
+om_web_marker=".openmesh-web-bundle"
 
 # --------------------------------------------------------------------------- output
 om_say() { printf '%s\n' "$*"; }
@@ -548,6 +550,67 @@ om_unpack_web_asset() {
     om_web_root="$om_tmp/unpacked-web/dist"
 }
 
+# --------------------------------------------------------------------------- web bundle safety
+# Remove one trailing slash layer without changing semantics (used only for comparisons).
+om_trim_slashes() {
+    om_trim=$1
+    while [ "${om_trim%/}" != "$om_trim" ] && [ "$om_trim" != "/" ]; do
+        om_trim=${om_trim%/}
+    done
+    printf '%s' "$om_trim"
+}
+
+# Return 0 when it is unsafe to replace/delete this directory as a web bundle.
+om_web_target_is_unsafe() {
+    om_target=$1
+    [ -n "$om_target" ] || return 0
+    case "$om_target" in
+        /*) ;;
+        *) return 0 ;;  # relative paths depend on the caller's CWD
+    esac
+    om_norm=$(om_trim_slashes "$om_target")
+    case "$om_norm" in
+        ""|"/"|"."|"..") return 0 ;;
+    esac
+    if [ -n "${HOME:-}" ]; then
+        om_home_norm=$(om_trim_slashes "$HOME")
+        [ "$om_norm" != "$om_home_norm" ] || return 0
+        # Refuse ancestors of HOME (e.g. /home for /home/user).
+        case "$om_home_norm" in
+            "$om_norm"/*) return 0 ;;
+        esac
+    fi
+    for om_other in "$om_data_dir" "$om_config_dir" "$om_bin_dir" "$om_doc_dir"; do
+        [ -n "$om_other" ] || continue
+        om_other_norm=$(om_trim_slashes "$om_other")
+        [ "$om_norm" != "$om_other_norm" ] || return 0
+        # Refuse ancestors of any other managed directory.
+        case "$om_other_norm" in
+            "$om_norm"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Return 0 when `dir` is an OpenMesh web bundle we may replace or remove.
+om_web_bundle_owned() {
+    om_bundle_dir=$1
+    [ -f "$om_bundle_dir/$om_web_marker" ] && return 0
+    # Legacy installs (before the marker existed) are recognised by their SPA shape.
+    [ -f "$om_bundle_dir/index.html" ] && [ -d "$om_bundle_dir/assets" ] && return 0
+    return 1
+}
+
+# Fail early (including --dry-run) when the configured web directory is unsafe.
+om_validate_web_dir() {
+    if om_web_target_is_unsafe "$om_web_dir"; then
+        om_die "refusing to install the web bundle into '$om_web_dir': choose a dedicated directory (for example OPENMESH_WEB_DIR=\$HOME/.local/share/openmesh/web)"
+    fi
+    if [ -e "$om_web_dir" ] && [ "$om_dry_run" = 0 ] && ! om_web_bundle_owned "$om_web_dir"; then
+        om_die "refusing to replace '$om_web_dir': it exists but is not an OpenMesh web bundle (no $om_web_marker marker, no index.html/assets). Remove it yourself or set OPENMESH_WEB_DIR."
+    fi
+}
+
 # --------------------------------------------------------------------------- install actions
 om_make_dir() {
     om_dir=$1
@@ -579,20 +642,34 @@ om_install_web() {
     if [ "$om_install_web" = 0 ]; then
         return 0
     fi
+    om_validate_web_dir
     om_info "installing web control panel to $om_web_dir"
-    if [ "$om_dry_run" = 0 ]; then
-        if [ -d "$om_web_dir" ]; then
-            rm -rf "$om_web_dir"
-        fi
+    if [ "$om_dry_run" = 1 ]; then
+        om_say "[dry-run] would stage and swap the web app into $om_web_dir"
+        return 0
     fi
-    om_make_dir "$om_web_dir" 0755
-    if [ "$om_dry_run" = 0 ]; then
-        cp -R "$om_web_root/." "$om_web_dir/"
-        chmod -R u=rwX,go=rX "$om_web_dir"
-        om_say "  installed web app in $om_web_dir"
-    else
-        om_say "[dry-run] would copy the web app to $om_web_dir"
+    om_stage="$om_web_dir.new-$$"
+    om_run mkdir -p "$(dirname "$om_web_dir")"
+    om_run rm -rf "$om_stage"
+    om_run mkdir -p "$om_stage"
+    om_run cp -R "$om_web_root/." "$om_stage/"
+    om_run chmod -R u=rwX,go=rX "$om_stage"
+    om_run touch "$om_stage/$om_web_marker"
+    # Move an existing bundle aside (never delete it before the new copy is complete), then
+    # atomically rename the staged bundle into place and only then drop the old one.
+    om_backup=""
+    if [ -e "$om_web_dir" ] || [ -L "$om_web_dir" ]; then
+        om_backup="$om_web_dir.old-$$"
+        om_run rm -rf "$om_backup"
+        om_run mv "$om_web_dir" "$om_backup"
     fi
+    if ! om_run mv "$om_stage" "$om_web_dir"; then
+        # Restore the previous bundle if the swap failed.
+        [ -z "$om_backup" ] || om_run mv "$om_backup" "$om_web_dir"
+        om_die "could not move the staged web bundle into $om_web_dir"
+    fi
+    [ -z "$om_backup" ] || om_run rm -rf "$om_backup"
+    om_say "  installed web app in $om_web_dir"
 }
 
 om_install_docs() {
@@ -834,12 +911,18 @@ om_uninstall() {
         fi
     done
     if [ -d "$om_web_dir" ]; then
-        om_run rm -rf "$om_web_dir"
-        om_removed=$((om_removed + 1))
-        if [ "$om_dry_run" = 1 ]; then
-            om_say "  would remove $om_web_dir"
+        if om_web_target_is_unsafe "$om_web_dir"; then
+            om_warn "not removing '$om_web_dir': unsafe path (refusing recursive delete)"
+        elif ! om_web_bundle_owned "$om_web_dir"; then
+            om_warn "not removing '$om_web_dir': not recognised as an OpenMesh web bundle"
         else
-            om_say "  removed $om_web_dir"
+            om_run rm -rf "$om_web_dir"
+            om_removed=$((om_removed + 1))
+            if [ "$om_dry_run" = 1 ]; then
+                om_say "  would remove $om_web_dir"
+            else
+                om_say "  removed $om_web_dir"
+            fi
         fi
     fi
     for om_doc in LICENSE NOTICE README.md; do
@@ -902,6 +985,9 @@ om_main() {
 
     om_detect_platform
     om_resolve_paths
+    if [ "$om_install_web" = 1 ]; then
+        om_validate_web_dir
+    fi
     om_check_tools
 
     if [ "$om_system" = 1 ] && [ -z "$om_system_root" ]; then
@@ -935,5 +1021,10 @@ om_main() {
     om_install_service
     om_print_summary
 }
+
+# Sourcing hook for the offline installer-safety tests (does not run the installer).
+if [ "${OPENMESH_INSTALL_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 om_main "$@"
