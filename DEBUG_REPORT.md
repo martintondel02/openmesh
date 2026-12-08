@@ -309,12 +309,25 @@ These were the next-highest-impact items from §3 and are also committed:
 | `core: bound partial incoming resource state` | Partial incoming transfers expire after idle timeout and are capped at 64 resources / 4 MiB aggregate. |
 | `bridge: release OBB handshake slots after the handshake` | Established sessions no longer occupy the 30 pending-handshake slots (regression fails without the fix). |
 | `core: cap frames per stored envelope and stop cross-sender offer suppression` | Per-group frame cap (2048) prevents unbounded same-group injection; offers are no longer filtered by a global id map. |
+| `scripts: make web-bundle install/uninstall deletion-safe` | Refuses root/relative/HOME/ancestor targets, marks bundles, stages+swaps with rollback, and only uninstalls owned safe dirs; offline regression wired into `check.sh`. |
+| `bridge: persist config atomically and serialize config mutations` | Same-dir temp + fsync + rename (0600) for backbone/links/gateway config, mutation mutex across clone→persist→publish, and token rotation persists before publishing. |
+| `core: rotate store offers across all retained envelopes` | Per-peer cursor so backlogs over 16 ids are eventually offered. |
+| `bridge: bound the per-IP handshake rate-limit map` | Cap at 4096 entries with expired-window reclamation. |
+| `bridge: force active-content attachments to download` | HTML/SVG/XHTML/unknown types get `Content-Disposition: attachment`; media stays inline. |
+| `docs: reconcile protocol replay, retry and reset contracts` | Documents the channel-text replay exception, 32/6 retry caps, and the real factory-reset API (no `--reset-identity`). |
 
-Still open from §3 (not attempted): identity seed encryption at rest, composite `(src, msg_id)` bridge
-storage, OBB server authentication, Android data-safety items, installer web-directory ownership
-checks, config-write atomicity, OBB idle/write cancellation, MCP HTTP budget/SSE limits, legacy
-TCP/SLIP backpressure, store-offer rotating cursor, firmware sequence persistence/RNG fallback,
-and the listed spec conflicts.
+Still open from §3 (not attempted): identity seed encryption at rest, composite `(src, msg_id)`
+bridge storage and the msg_id-only API ambiguity policy, OBB server authentication (needs OBB/2),
+Android data-safety items, OBB idle/write cancellation, MCP HTTP budget/SSE limits, legacy
+TCP/SLIP backpressure, firmware sequence persistence/RNG-fallback/atomic storage, gateway HMAC
+replay window, and store-offer `(src,msg_ref)` wire tuples.
+
+Resolved by the follow-up passes (previously in §3): active-content serving policy, installer
+web-directory ownership checks, Docker API loopback default, `dev-env.sh` config clobbering,
+disabled-gateway enforcement, oversize-attachment false success, unbounded HTTP buffering/tasks,
+unbounded partial resource state, same-group store growth, cross-sender offer suppression,
+store-offer starvation, backbone per-IP limiter growth, OBB pending-handshake exhaustion, and the
+channel-replay/retry-count/`--reset-identity` documentation conflicts.
 
 ---
 
