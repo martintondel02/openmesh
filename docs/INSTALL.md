@@ -593,6 +593,43 @@ Wire compatibility: v0.2.0 keeps the v1 bridge API and OMP/1 wire format; backbo
 additive. Back up `~/.openmesh/identity.key` (or `/var/lib/openmesh/identity.key`) before any
 upgrade: it is the node identity, and losing it changes the node id.
 
+### 8.1 Encrypting the identity seed at rest (optional, recommended)
+
+By default the bridge stores the 32-byte identity seed as plaintext hex in `identity.key` (mode
+0600). To seal it with XChaCha20-Poly1305, point `OPENMESH_IDENTITY_KEY_FILE` at a key file
+containing **32 raw bytes or 64 hex characters**; the seed is then re-encrypted in place on the
+next start (the identity itself does not change). Without the key the encrypted seed is
+unreadable and the bridge refuses to start rather than generating a new identity — keep a backup
+of the key file in the same place you back up the seed.
+
+Create a key and keep it outside the data directory:
+
+```bash
+# 64 hex characters (32 bytes)
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/openmesh/identity.key
+sudo chmod 0600 /etc/openmesh/identity.key
+```
+
+systemd user service drop-in (`~/.config/systemd/user/openmesh-backbone.service.d/identity.conf`):
+
+```ini
+[Service]
+LoadCredential=identity-key:/etc/openmesh/identity.key
+Environment=OPENMESH_IDENTITY_KEY_FILE=%d/identity-key
+```
+
+system service drop-in (`/etc/systemd/system/openmesh-backbone.service.d/identity.conf`): same
+contents; `%d` resolves to the service's credentials directory at runtime.
+
+Docker: mount the key as a secret and set the environment variable to its path, for example
+`--mount type=bind,src=/etc/openmesh/identity.key,dst=/run/secrets/identity-key,ro` with
+`-e OPENMESH_IDENTITY_KEY_FILE=/run/secrets/identity-key`.
+
+The firmware already seals its seed with an MCU-unique-id-derived key (protection against casual
+flash extraction; see `firmware/README.md` "Key storage"). Android wraps the seed with an Android
+Keystore key. See [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md) for the full threat
+model: this protects seeds at rest (stolen disk/backup/image), not a compromised live host.
+
 ---
 
 ## 9. Uninstalling

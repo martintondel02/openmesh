@@ -1,6 +1,6 @@
 # ADR 0014 — Identity seed encryption at rest
 
-* **Status:** proposed (hardening branch `audit/fixes-2026-12`, not released)
+* **Status:** proposed — bridge envelope implemented on `audit/fixes-2026-12`; Android wrapper pending; awaiting owner acceptance
 * **Date:** 2026-12-08
 * **Decision record:** MADR-style; implementation contract for
   [PROTOCOL.md §"Key storage"](../architecture/PROTOCOL.md), [ARCHITECTURE.md](../architecture/ARCHITECTURE.md)
