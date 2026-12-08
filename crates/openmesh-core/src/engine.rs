@@ -150,6 +150,15 @@ pub const RESOURCE_ACK_DELAY_MS: u64 = 5_000;
 pub const RESOURCE_ACK_EVERY: u16 = 8;
 /// Maximum lifetime of an outgoing resource before it is abandoned.
 pub const RESOURCE_TRANSFER_TIMEOUT_MS: u64 = 2 * RESOURCE_KEEP_MS;
+/// Maximum number of partial incoming resources retained at once.
+///
+/// Partially received resources are unbounded remote state otherwise: a peer can announce many
+/// transfers and never finish them, each reserving up to [`MAX_RESOURCE_BYTES`].
+pub const MAX_INCOMING_RESOURCES: usize = 64;
+/// Maximum aggregate sealed bytes across all partial incoming resources.
+pub const MAX_INCOMING_BYTES: u64 = 4 * 1024 * 1024;
+/// Idle deadline after which a partial incoming transfer is dropped (no chunk/ack activity).
+pub const INCOMING_RESOURCE_IDLE_MS: u64 = RESOURCE_TRANSFER_TIMEOUT_MS;
 
 /// `payload_flags` bit 0: the body carries the sender's 72-byte public identity.
 pub const PAYLOAD_IDENTITY_INCLUDED: u8 = 0x01;
@@ -725,6 +734,9 @@ struct IncomingResource {
     key: TransferKey,
     dirty: bool,
     last_ack_ms: u64,
+    /// Last chunk/ack activity; a partial transfer idle past [`INCOMING_RESOURCE_IDLE_MS`] is
+    /// dropped so abandoned transfers cannot accumulate forever.
+    last_activity_ms: u64,
     progress_reported: u16,
     chunks_since_ack: u16,
 }
@@ -1933,6 +1945,7 @@ impl Engine {
         // Public Mesh chat text in the same tick.
         self.tick_channel_repeats(now_ms, &mut out);
         self.tick_outgoing_resources(now_ms, &mut out);
+        self.prune_incoming(now_ms);
         self.tick_incoming_resources(now_ms, &mut out);
 
         self.store.prune(now_ms);
@@ -3149,6 +3162,22 @@ impl Engine {
                 .push(Event::Error("invalid resource manifest".into()));
             return;
         }
+        // Bound partial-transfer state before allocating a receiver (expiry first, then caps).
+        self.prune_incoming(now_ms);
+        let active = self.incoming.len();
+        let active_bytes: u64 = self
+            .incoming
+            .values()
+            .map(|resource| u64::from(resource.manifest.total_len))
+            .sum();
+        if active >= MAX_INCOMING_RESOURCES
+            || active_bytes.saturating_add(u64::from(manifest.total_len)) > MAX_INCOMING_BYTES
+        {
+            self.stats.dropped_frames += 1;
+            out.events
+                .push(Event::Error("incoming resource limit reached".into()));
+            return;
+        }
         let Ok(receiver) = ResourceReceiver::new(
             manifest.res_id,
             manifest.total_len,
@@ -3169,6 +3198,7 @@ impl Engine {
                 key,
                 dirty: false,
                 last_ack_ms: now_ms,
+                last_activity_ms: now_ms,
                 progress_reported: 0,
                 chunks_since_ack: 0,
             },
@@ -3224,6 +3254,7 @@ impl Engine {
             match resource.receiver.insert_chunk(index, slice) {
                 Ok(true) => {
                     resource.dirty = true;
+                    resource.last_activity_ms = now_ms;
                     resource.chunks_since_ack += 1;
                     let complete = resource.receiver.is_complete();
                     let hole = index > expected_before;
@@ -3691,6 +3722,13 @@ impl Engine {
             acked_count: resource.sender.acked_count(),
             retries: resource.sender.retries,
         })
+    }
+
+    /// Drop partial incoming transfers that stopped making progress.
+    fn prune_incoming(&mut self, now_ms: u64) {
+        let idle = INCOMING_RESOURCE_IDLE_MS;
+        self.incoming
+            .retain(|_, resource| now_ms.saturating_sub(resource.last_activity_ms) < idle);
     }
 
     fn tick_incoming_resources(&mut self, now_ms: u64, out: &mut Processed) {
@@ -5958,5 +5996,127 @@ mod tests {
         expiring.remember_ack_recipient(43, peer, SEEN_MSG_TTL_MS);
         expiring.reset_mesh_data();
         assert!(expiring.ack_recipients.is_empty());
+    }
+
+    fn manifest_frame(frame: &Frame) -> bool {
+        frame.typ == FrameType::Data
+            && frame
+                .body
+                .first()
+                .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
+    }
+
+    #[test]
+    fn partial_incoming_resource_expires_and_can_restart() {
+        let mut sender = engine(220);
+        let mut receiver = engine(221);
+        sender.add_contact(receiver.public_identity(), None);
+        receiver.add_contact(sender.public_identity(), None);
+
+        let sent = sender
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                1,
+                77,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[1u8; 400],
+                0,
+            )
+            .expect("send");
+        let manifest = sent
+            .outbound
+            .iter()
+            .find(|outbound| manifest_frame(&outbound.frame))
+            .expect("manifest")
+            .frame
+            .clone();
+
+        receiver.on_frame(manifest.clone(), None, 0);
+        assert_eq!(
+            receiver.incoming.len(),
+            1,
+            "manifest opens a partial transfer"
+        );
+
+        // No chunks: after the idle deadline the abandoned transfer must be dropped.
+        receiver.tick(INCOMING_RESOURCE_IDLE_MS + 1);
+        assert!(
+            receiver.incoming.is_empty(),
+            "an idle partial resource must not be retained forever"
+        );
+
+        // After expiry a new transfer must start normally (state is not stuck on the stale id).
+        let later = INCOMING_RESOURCE_IDLE_MS + 2;
+        let sent_again = sender
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                2,
+                78,
+                ResourceKind::Attachment,
+                "application/octet-stream",
+                &[3u8; 400],
+                later,
+            )
+            .expect("send again");
+        let manifest_again = sent_again
+            .outbound
+            .iter()
+            .find(|outbound| manifest_frame(&outbound.frame))
+            .expect("second manifest")
+            .frame
+            .clone();
+        let processed = receiver.on_frame(manifest_again, None, later);
+        assert_eq!(receiver.incoming.len(), 1);
+        assert!(
+            processed
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceProgress { .. }))
+        );
+    }
+
+    #[test]
+    fn incoming_partial_resource_count_is_bounded() {
+        let mut sender = engine(222);
+        let mut receiver = engine(223);
+        sender.add_contact(receiver.public_identity(), None);
+        receiver.add_contact(sender.public_identity(), None);
+
+        let manifests: Vec<Frame> = (1..=MAX_INCOMING_RESOURCES as u32 + 4)
+            .map(|index| {
+                let sent = sender
+                    .send_resource(
+                        Target::Direct(receiver.node_id()),
+                        index,
+                        index * 7 + 1,
+                        ResourceKind::Attachment,
+                        "application/octet-stream",
+                        &[2u8; 200],
+                        u64::from(index),
+                    )
+                    .expect("send");
+                sent.outbound
+                    .iter()
+                    .find(|outbound| manifest_frame(&outbound.frame))
+                    .expect("manifest")
+                    .frame
+                    .clone()
+            })
+            .collect();
+
+        let mut rejected = 0;
+        for manifest in &manifests {
+            let before = receiver.stats().dropped_frames;
+            receiver.on_frame(manifest.clone(), None, 0);
+            if receiver.stats().dropped_frames > before {
+                rejected += 1;
+            }
+        }
+        assert_eq!(receiver.incoming.len(), MAX_INCOMING_RESOURCES);
+        assert!(
+            rejected >= 4,
+            "manifests above the partial-transfer cap must be dropped"
+        );
     }
 }
