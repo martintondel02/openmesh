@@ -426,7 +426,17 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
         ("GET", _) if path.starts_with("/api/attachments/") => {
             let id = &path["/api/attachments/".len()..];
             match state.shared.attachments.read(id).await {
-                Ok(Some((meta, bytes))) => HttpResponse::bytes(200, meta.mime, bytes),
+                Ok(Some((meta, bytes))) => {
+                    let mut response = HttpResponse::bytes(200, meta.mime.clone(), bytes);
+                    if !crate::attachments::safe_inline_mime(&meta.mime) {
+                        // Active content (HTML/SVG/scripts/unknown) must never be rendered from
+                        // the bridge origin; the web UI fetches to a Blob and is unaffected.
+                        response
+                            .extra_headers
+                            .push(("Content-Disposition".to_string(), "attachment".to_string()));
+                    }
+                    response
+                }
                 Ok(None) => HttpResponse::error(404, "not_found"),
                 Err(e) => internal_error(e),
             }

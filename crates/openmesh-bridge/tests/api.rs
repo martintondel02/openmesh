@@ -1238,6 +1238,77 @@ async fn sse_stream_pushes_events() {
 }
 
 #[tokio::test]
+async fn active_content_attachments_are_forced_to_download() {
+    let test = start_bridge().await;
+    let upload = |mime: &'static str, body: &'static [u8]| {
+        let addr = test.addr;
+        async move {
+            raw_http(
+                addr,
+                "POST",
+                "/api/attachments",
+                Some(TEST_TOKEN),
+                Some(mime),
+                body,
+            )
+            .await
+        }
+    };
+
+    for (mime, body) in [
+        ("text/html", b"<script>alert(1)</script>".as_slice()),
+        (
+            "image/svg+xml",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice(),
+        ),
+        ("application/xhtml+xml", b"<html/>".as_slice()),
+    ] {
+        let uploaded = upload(mime, body).await;
+        assert_eq!(uploaded.status, 200, "{mime}: {}", uploaded.json());
+        let id = uploaded.json()["id"].as_str().unwrap().to_string();
+        let download = raw_http(
+            test.addr,
+            "GET",
+            &format!("/api/attachments/{id}"),
+            Some(TEST_TOKEN),
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(download.status, 200);
+        assert_eq!(
+            download.header("content-disposition"),
+            Some("attachment"),
+            "active content ({mime}) must download, not render inline"
+        );
+    }
+
+    // Media types stay inline for the image/audio viewers.
+    for mime in ["image/png", "image/webp", "audio/ogg; codecs=opus"] {
+        let uploaded = upload(mime, b"bytes").await;
+        assert_eq!(uploaded.status, 200, "{mime}: {}", uploaded.json());
+        let id = uploaded.json()["id"].as_str().unwrap().to_string();
+        let download = raw_http(
+            test.addr,
+            "GET",
+            &format!("/api/attachments/{id}"),
+            Some(TEST_TOKEN),
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(download.status, 200);
+        assert_eq!(
+            download.header("content-disposition"),
+            None,
+            "media type {mime} should remain inline"
+        );
+    }
+
+    test.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn oversized_attachment_is_rejected_before_queueing() {
     let test = start_bridge().await;
     let mut ws = ws_connect(test.addr, TEST_TOKEN).await;

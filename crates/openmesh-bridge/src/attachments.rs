@@ -57,6 +57,27 @@ pub(crate) fn validate_mime(mime: &str) -> Result<String> {
     Ok(mime.to_string())
 }
 
+/// Whether a stored attachment may be rendered inline by a browser.
+///
+/// Images (except SVG, which can execute script when navigated directly), audio, video and PDF
+/// are displayable; everything else (HTML, XML, SVG, scripts, unknown types) is forced to download
+/// so a remote peer cannot get active content rendered from the bridge origin.
+pub(crate) fn safe_inline_mime(mime: &str) -> bool {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    if essence == "image/svg+xml" || essence == "application/xhtml+xml" {
+        return false;
+    }
+    essence.starts_with("image/")
+        || essence.starts_with("audio/")
+        || essence.starts_with("video/")
+        || essence == "application/pdf"
+}
+
 fn is_token(value: &str) -> bool {
     !value.is_empty()
         && value.bytes().all(|byte| {
