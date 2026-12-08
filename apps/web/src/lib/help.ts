@@ -406,8 +406,12 @@ export async function loadHelpIndex(options: HelpFetchOptions = {}): Promise<Hel
       // Offline help is a feature: fall through to the bundled corpus.
     }
   }
+  // The bundled copy is served by the static app host, not the bridge. Never attach the
+  // bridge bearer token: on a split origin that would hand full control of the node to a
+  // different server, and demo/offline loads do not need any credential.
+  const staticOptions: HelpFetchOptions = { ...options, token: null };
   try {
-    const result = await requestJsonOrText(`${bundledHelpBaseUrl(options.bundleBaseUrl)}index.json`, options);
+    const result = await requestJsonOrText(`${bundledHelpBaseUrl(options.bundleBaseUrl)}index.json`, staticOptions);
     return normalizeHelpIndex(result.body);
   } catch {
     return fallbackHelpIndex();
@@ -428,8 +432,10 @@ export async function loadHelpTopic(
       // fall through
     }
   }
+  // Bundled markdown comes from the static app host: no bridge token (see loadHelpIndex).
+  const staticOptions: HelpFetchOptions = { ...options, token: null };
   try {
-    const result = await requestJsonOrText(`${bundledHelpBaseUrl(options.bundleBaseUrl)}${encodeURIComponent(meta.slug)}.md`, options);
+    const result = await requestJsonOrText(`${bundledHelpBaseUrl(options.bundleBaseUrl)}${encodeURIComponent(meta.slug)}.md`, staticOptions);
     const body = result.kind === 'json' ? result.body : result.body;
     return normalizeHelpTopic(body, meta);
   } catch {

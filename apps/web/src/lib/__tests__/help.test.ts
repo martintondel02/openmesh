@@ -197,4 +197,49 @@ describe('help loaders', () => {
     const fallback = await loadHelpIndex({ mode: 'live', apiBaseUrl: 'http://127.0.0.1:8787', fetchImpl: failing, bundleBaseUrl: '/' });
     expect(fallback.topics.length).toBeGreaterThan(0);
   });
+
+  it('never sends the bridge token to the static/bundled help host', async () => {
+    const headersByUrl: Array<{ url: string; authorization: string | null }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      headersByUrl.push({ url, authorization: headers.Authorization ?? null });
+      if (url.endsWith('/api/help')) return new Response('nope', { status: 500 });
+      if (url.endsWith('index.json')) return jsonResponse({ version: 1, topics: [topic] });
+      return new Response(`# ${topic.title}\n\nBundled body`, {
+        status: 200,
+        headers: { 'Content-Type': 'text/markdown' },
+      });
+    }) as typeof fetch;
+
+    // Live mode: the API call is authenticated, but the fallback must not be.
+    const index = await loadHelpIndex({
+      mode: 'live',
+      apiBaseUrl: 'http://127.0.0.1:8787',
+      token: 'FULL_CONTROL_TOKEN',
+      fetchImpl,
+      bundleBaseUrl: '/',
+    });
+    expect(index.topics[0]?.slug).toBe(topic.slug);
+    await loadHelpTopic(topic, {
+      mode: 'live',
+      apiBaseUrl: 'http://127.0.0.1:8787',
+      token: 'FULL_CONTROL_TOKEN',
+      fetchImpl,
+      bundleBaseUrl: '/',
+    });
+    const apiCalls = headersByUrl.filter((call) => call.url.includes('/api/help'));
+    const staticCalls = headersByUrl.filter((call) => !call.url.includes('/api/help'));
+    expect(apiCalls.length).toBeGreaterThan(0);
+    expect(apiCalls.every((call) => call.authorization === 'Bearer FULL_CONTROL_TOKEN')).toBe(true);
+    expect(staticCalls.length).toBeGreaterThan(0);
+    expect(staticCalls.every((call) => call.authorization === null)).toBe(true);
+
+    // Demo/static loads must not attach a saved token either.
+    headersByUrl.length = 0;
+    await loadHelpIndex({ mode: 'demo', token: 'FULL_CONTROL_TOKEN', fetchImpl, bundleBaseUrl: '/' });
+    await loadHelpTopic(topic, { mode: 'demo', token: 'FULL_CONTROL_TOKEN', fetchImpl, bundleBaseUrl: '/' });
+    expect(headersByUrl.length).toBeGreaterThan(0);
+    expect(headersByUrl.every((call) => call.authorization === null)).toBe(true);
+  });
 });
