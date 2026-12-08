@@ -43,8 +43,10 @@ Every WebSocket message (both directions) is a JSON object with:
 * `hello.node.public_key` is the bridge node's own 72-byte public identity (base64) or `null` if
   the bridge does not expose it. When null, clients cannot render their own contact QR and must
   degrade gracefully (v1 bridge behaviour).
-* Own-identity reset is intentionally not an API operation: it requires restarting the bridge
-  with `--reset-identity` so all derived state is regenerated atomically.
+* Own-identity reset is the confirmed factory reset (`POST /api/admin/reset`, §5.1) with
+  `"new_identity": true`: the bridge wipes derived state, writes the new seed before returning and
+  re-announces, so a restart cannot resurrect the old identity. There is no `--reset-identity`
+  startup flag.
 * `type`: discriminator (see tables).
 * `id`: optional client-generated string; the server echoes it in the response for
   request/response commands. Server-pushed events omit it.

@@ -95,6 +95,13 @@ offset  size  field
 * `seq` is a per-source counter. Senders MUST increment it for every transmitted frame. It is
   used for duplicate suppression and as a nonce component; it MUST NOT be reused within a
   node's lifetime for a given key epoch.
+* **Originator replay copies (narrow exception).** For a single-frame channel `Text` message an
+  originator MAY transmit byte-identical copies of the same frame (same `seq`, same AEAD nonce and
+  ciphertext) as a cheap loss-repair measure for nearby receivers; this is the only permitted
+  reuse of a `seq`. Receivers already deduplicate by `(src, seq)`, so they surface one message.
+  Relays treat later copies as duplicates and do not forward them, so copies improve delivery only
+  on links that heard no earlier copy; they are not a substitute for resource ARQ. All other frame
+  types (direct messages, resources, announces, position/telemetry) MUST use a fresh `seq`.
 
 ### 4.1 Header flags (low nibble of byte 1)
 
@@ -407,8 +414,10 @@ future fields). Senders MUST ensure `chunk_count = ceil(total_len / chunk_bytes)
 * Sender retransmits missing chunks after `RESOURCE_RTO_MS` (default 3 s) with exponential
   backoff capped at `RESOURCE_MAX_RETRY_BACKOFF_MS` (60 s). Give-up is **time-based**: an outgoing
   resource is abandoned only after `RESOURCE_RETRY_BUDGET_MS` (15 min) without acknowledged chunk
-  progress (a hard ceiling of `MAX_RESOURCE_RETRIES` = 32 consecutive retries also applies). Fixed
-  retry counts are not used: under duty-cycle pacing a single window can take tens of seconds of
+  progress (a hard ceiling of `MAX_RESOURCE_RETRIES` = 32 consecutive retries also applies;
+  companion-attached engines use `COMPANION_RESOURCE_RETRY_CAP` = 6 with a shorter budget so a
+  failed media transfer cannot starve chat text). These ceilings are safety guards only, not the
+  primary give-up mechanism: under duty-cycle pacing a single window can take tens of seconds of
   wall time before its ack arrives.
 * Senders MUST pace chunk emission to the radio's legal airtime, not to the host tick rate. The
   core exposes `util::resource_pace_interval_ms(profile, duty_pct, batch)` =
@@ -608,7 +617,7 @@ on receive frame F on link L:
 | `MAX_MSG_RETRIES` | 3 | |
 | `RESOURCE_WINDOW` | 24 | chunks (<=32: one `u32` ack bitmap) |
 | `RESOURCE_RTO_MS` | 3 000 | ×2 backoff |
-| `MAX_RESOURCE_RETRIES` | 6 | |
+| `MAX_RESOURCE_RETRIES` | 32 | 6 when a companion radio is attached (bounded retry budget) |
 | `RESOURCE_KEEP_MS` | 600 000 | after completion |
 | `STORE_OFFER_INTERVAL_MS` | 300 000 | per peer |
 | `STORE_TTL_MS` | 259 200 000 | 72 h |
