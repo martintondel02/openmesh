@@ -24,6 +24,14 @@ pub async fn client_loop(
     let join = &link.target;
     let mut backoff = join.reconnect_min_ms;
     let address = join.connection.authority();
+    if join.connection.token.is_some() && join.token_key.is_none() {
+        // A configured token that does not decode to 32 bytes can never authenticate; treat it
+        // as a configuration error instead of silently connecting in a weaker mode.
+        link.note_error("backbone token is not a valid base64url 32-byte key".to_string());
+        link.mark_disconnected();
+        manager.on_link_loop_exit(&link).await;
+        return;
+    }
     loop {
         if link.stop.load(Ordering::Relaxed) || *shutdown.borrow() {
             break;
@@ -41,7 +49,12 @@ pub async fn client_loop(
                     timeout: Duration::from_secs(10),
                 };
                 match wire::client_handshake(&mut stream, &params).await {
-                    Ok(welcome) => {
+                    Ok(welcome)
+                        if join
+                            .connection
+                            .node
+                            .is_none_or(|expected| expected == welcome.node_id) =>
+                    {
                         backoff = join.reconnect_min_ms;
                         link.mark_connected();
                         let remote = stream
@@ -84,6 +97,24 @@ pub async fn client_loop(
                         )
                         .await;
                         link.mark_disconnected();
+                    }
+                    Ok(welcome) => {
+                        // `node=` in the connection string pins the expected backbone identity.
+                        // Refuse before registering the peer or relaying any frames.
+                        link.note_error(format!(
+                            "backbone identity mismatch: expected {}, got {}",
+                            join.connection
+                                .node
+                                .map(|id| id.to_hex())
+                                .unwrap_or_default(),
+                            welcome.node_id.to_hex()
+                        ));
+                        tracing::warn!(
+                            link = %link.name,
+                            expected = ?join.connection.node,
+                            got = %welcome.node_id,
+                            "backbone identity does not match the configured node pin"
+                        );
                     }
                     Err(WireError::AuthFailed(reason)) => {
                         link.note_error(format!("backbone auth failed: {reason}"));

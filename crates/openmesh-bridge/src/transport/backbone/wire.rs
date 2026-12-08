@@ -657,6 +657,13 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     match auth_mode {
+        AuthMode::Open if params.token.is_some() => {
+            // A server that downgrades a token-configured link to "open" lets any endpoint that
+            // accepts TCP read frame metadata and inject frames. Refuse before sending auth.
+            return Err(WireError::AuthFailed(
+                "server offered unauthenticated open mode while a token is configured".into(),
+            ));
+        }
         AuthMode::Open => {
             write_control(stream, &ControlMsg::Auth { mac: None }).await?;
         }
@@ -684,15 +691,24 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             ping_interval_s,
             max_frame,
             peers_connected,
-        } => Ok(WelcomeInfo {
-            session,
-            node_id: node_id_from_bytes(&node_id)?,
-            name,
-            features,
-            ping_interval_s,
-            max_frame,
-            peers_connected,
-        }),
+        } => {
+            let welcome_id = node_id_from_bytes(&node_id)?;
+            if welcome_id != server_id {
+                // The same connection cannot change identity between challenge and welcome.
+                return Err(WireError::Protocol(
+                    "welcome identity does not match the challenge".into(),
+                ));
+            }
+            Ok(WelcomeInfo {
+                session,
+                node_id: welcome_id,
+                name,
+                features,
+                ping_interval_s,
+                max_frame,
+                peers_connected,
+            })
+        }
         ControlMsg::AuthFailed { reason } => Err(WireError::AuthFailed(reason)),
         ControlMsg::Error { code, message } => Err(WireError::Protocol(format!(
             "server error {code}: {message}"
@@ -1025,5 +1041,107 @@ mod tests {
         assert!(svg.contains("<svg"));
         assert!(svg.contains("<path fill=\"#000000\""));
         assert!(svg.len() > 500);
+    }
+
+    /// Scripted server for `client_handshake` tests: answer hello with a challenge, then a
+    /// welcome (or read the client's auth and stop).
+    async fn run_scripted_server(
+        mut server: tokio::io::DuplexStream,
+        challenge_auth: &'static str,
+        challenge_id: NodeId,
+        welcome_id: NodeId,
+    ) {
+        let _hello = read_message(&mut server).await;
+        write_control(
+            &mut server,
+            &ControlMsg::Challenge {
+                node_id: challenge_id.0.to_vec(),
+                nonce: vec![7u8; 16],
+                auth: challenge_auth.to_string(),
+                server: "scripted".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        // Read the client's auth reply (token mode) before answering.
+        let _auth = read_message(&mut server).await;
+        let _ = write_control(
+            &mut server,
+            &ControlMsg::Welcome {
+                session: 1,
+                node_id: welcome_id.0.to_vec(),
+                name: "scripted".to_string(),
+                features: FEATURES.iter().map(|f| f.to_string()).collect(),
+                ping_interval_s: 30,
+                max_frame: MAX_OBB_MESSAGE as u16,
+                peers_connected: 0,
+            },
+        )
+        .await;
+    }
+
+    fn client_params(token: Option<[u8; 32]>) -> ClientHandshakeParams<'static> {
+        ClientHandshakeParams {
+            node_id: NodeId::new([1; 8]),
+            app: "test-client",
+            caps: 0,
+            token,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_refuses_open_downgrade_when_a_token_is_configured() {
+        let (client, server) = tokio::io::duplex(8 * 1024);
+        let server_id = NodeId::new([2; 8]);
+        let server_task = tokio::spawn(run_scripted_server(server, "open", server_id, server_id));
+        let mut client = client;
+        let error = client_handshake(&mut client, &client_params(Some([9u8; 32])))
+            .await
+            .expect_err("open downgrade must be refused");
+        assert!(
+            matches!(&error, WireError::AuthFailed(reason) if reason.contains("open")),
+            "unexpected error: {error:?}"
+        );
+        // Close our half so the scripted server's pending read sees EOF instead of blocking.
+        drop(client);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_accepts_open_mode_only_without_a_token() {
+        let (client, server) = tokio::io::duplex(8 * 1024);
+        let server_id = NodeId::new([3; 8]);
+        let server_task = tokio::spawn(run_scripted_server(server, "open", server_id, server_id));
+        let mut client = client;
+        let welcome = client_handshake(&mut client, &client_params(None))
+            .await
+            .expect("open mode is valid for a deliberately tokenless link");
+        assert_eq!(welcome.node_id, server_id);
+        drop(client);
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_rejects_welcome_identity_changing_mid_handshake() {
+        let (client, server) = tokio::io::duplex(8 * 1024);
+        let challenge_id = NodeId::new([4; 8]);
+        let welcome_id = NodeId::new([5; 8]);
+        let server_task = tokio::spawn(run_scripted_server(
+            server,
+            "open",
+            challenge_id,
+            welcome_id,
+        ));
+        let mut client = client;
+        let error = client_handshake(&mut client, &client_params(None))
+            .await
+            .expect_err("welcome must match the challenge identity");
+        assert!(
+            matches!(&error, WireError::Protocol(reason) if reason.contains("welcome identity")),
+            "unexpected error: {error:?}"
+        );
+        drop(client);
+        server_task.await.unwrap();
     }
 }
