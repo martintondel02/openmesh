@@ -25,6 +25,9 @@ WORKDIR /src/apps/web
 COPY apps/web/package.json apps/web/pnpm-lock.yaml apps/web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY apps/web/ ./
+# The web app imports the shared preset tables and the Help Center corpus from the repository
+# root, so both must be part of the web build stage (they are not inside apps/web).
+COPY content/ /src/content/
 RUN pnpm build
 
 # ---------------------------------------------------------------------------------------------
@@ -34,6 +37,11 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ ./crates/
+# `crates/openmesh-bridge/build.rs` embeds the Help Center corpus and the OpenAPI document into the
+# bridge binary; without these copies the image would silently serve empty help and a placeholder
+# API spec (the build script degrades instead of failing).
+COPY content/help/ ./content/help/
+COPY docs/api/openapi.json ./docs/api/openapi.json
 # The default feature set needs no C libraries (serial support is opt-in via real-serial).
 RUN cargo build --release --locked -p openmesh-bridge -p openmesh-cli
 
