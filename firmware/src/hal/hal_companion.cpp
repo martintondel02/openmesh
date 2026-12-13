@@ -241,8 +241,10 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* server) override {
-        server->updateConnParams(12, 24, 0, 400);
+    void onConnect(NimBLEServer* server, ble_gap_conn_desc* desc) override {
+        // NimBLE-Arduino 1.4.x takes the connection handle as the first argument; the
+        // handle-less 4-argument overload does not exist in the version pinned in platformio.ini.
+        server->updateConnParams(desc->conn_handle, 12, 24, 0, 400);
     }
 };
 }  // namespace

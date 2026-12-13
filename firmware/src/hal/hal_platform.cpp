@@ -35,6 +35,7 @@ uint64_t g_wall_ms = 0;
 bool g_wall_valid = false;
 bool g_softdevice_enabled = false;
 
+#if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES)
 // SoftDevice RNG application API. Only valid while the SoftDevice is enabled: with it running the
 // nRF52 RNG peripheral belongs to the SoftDevice (BLE uses it), so applications must not poke
 // NRF_RNG directly. The pool is filled asynchronously, so poll for a bounded time.
@@ -87,7 +88,10 @@ void fillFromHashChain(uint8_t* out, size_t len) {
         len -= n;
     }
 }
+#endif  // nRF52 SoftDevice helpers
 }  // namespace
+
+#if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES)
 
 void setSoftDeviceEnabled(bool enabled) { g_softdevice_enabled = enabled; }
 bool softDeviceEnabled() { return g_softdevice_enabled; }
@@ -101,6 +105,18 @@ void systemReset() {
     }
     NVIC_SystemReset();
 }
+
+#else  // not an nRF52 build: no SoftDevice exists, so these are stubs (ESP32 defines a restart).
+
+void setSoftDeviceEnabled(bool) {}
+bool softDeviceEnabled() { return false; }
+void systemReset() {
+#if defined(ESP32)
+    esp_restart();
+#endif
+}
+
+#endif  // nRF52 SoftDevice helpers
 
 #if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES)
 
@@ -232,8 +248,6 @@ void randomBytes(void* ctx, uint8_t* out, size_t len) {
     for (size_t i = 0; i < len; ++i) out[i] = (uint8_t)(esp_random() >> 24);
 }
 
-void setSoftDeviceEnabled(bool) {}
-
 void sleepMs(uint32_t ms) {
     // ESP32-S3 light sleep with a timer wake-up: the radio is re-armed by the caller after the
     // sleep, so only scheduler delays are passed here.
@@ -320,9 +334,6 @@ uint64_t nowMs() {
     using namespace std::chrono;
     return (uint64_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
-void setSoftDeviceEnabled(bool) {}
-bool softDeviceEnabled() { return false; }
-void systemReset() {}
 
 void randomBytes(void* ctx, uint8_t* out, size_t len) {
     (void)ctx;
