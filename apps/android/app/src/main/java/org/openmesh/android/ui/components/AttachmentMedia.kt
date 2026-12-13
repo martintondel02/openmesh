@@ -29,8 +29,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -110,19 +113,26 @@ fun AttachmentThumbnail(
     onOpen: (Bitmap) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val state by produceState<AttachmentImageState>(
-        initialValue = AttachmentImageState.Loading,
-        key1 = file?.absolutePath,
-        key2 = file?.lastModified(),
-    ) {
-        value = if (file == null || !file.isFile) {
-            AttachmentImageState.Failed(AttachmentUiPolicy.imageFallbackText(fileExists = false))
-        } else {
-            val bitmap = runCatching { decodeAttachmentBitmap(file) }.getOrNull()
-            if (bitmap != null) {
-                AttachmentImageState.Ready(bitmap)
+    val path = file?.absolutePath
+    val lastModified = file?.lastModified() ?: 0L
+    var state by remember(path, lastModified) {
+        mutableStateOf<AttachmentImageState>(AttachmentImageState.Loading)
+    }
+    LaunchedEffect(path, lastModified) {
+        state = AttachmentImageState.Loading
+        // Decode off the main thread: a large attachment image must never jank the message list.
+        state = withContext(Dispatchers.IO) {
+            if (file == null || !file.isFile) {
+                AttachmentImageState.Failed(AttachmentUiPolicy.imageFallbackText(fileExists = false))
             } else {
-                AttachmentImageState.Failed(AttachmentUiPolicy.imageFallbackText(fileExists = true))
+                val bitmap = runCatching { decodeAttachmentBitmap(file) }.getOrNull()
+                if (bitmap != null) {
+                    AttachmentImageState.Ready(bitmap)
+                } else {
+                    AttachmentImageState.Failed(
+                        AttachmentUiPolicy.imageFallbackText(fileExists = true),
+                    )
+                }
             }
         }
     }
