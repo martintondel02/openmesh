@@ -415,10 +415,11 @@ These were the last three items and have no row in the §3b commit table (see §
 | Help corpus | `python3 scripts/check_help.py` | **pass** (18 topics) |
 | OpenAPI | `python3 scripts/check_openapi.py` | **pass** (41 paths, 48 operations, 37 route literals) |
 | Bridge real-serial | `cargo test -p openmesh-bridge --features real-serial --all-targets` | **pass** — 224 tests across 10 suites, 0 failed |
+| Rust dependency audit | `cargo audit --ignore RUSTSEC-2026-0620` | **pass** — 4 allowed warnings (unmaintained `bincode`/`paste`/`basic-toml`, yanked `pin-project-lite`); the ignore is documented in `.github/workflows/ci.yml` (AVX-512-only, stable builds unaffected) |
 | Web dependency audit | `pnpm audit --prod` | **no known vulnerabilities** |
 
 ### Verification gaps (explicitly not claimed)
-- `cargo audit` is not installed: the Rust advisory scan was **skipped**.
+- `cargo audit` was skipped at audit time; it now runs locally (cargo-audit 0.23.0) and in CI with the single documented `RUSTSEC-2026-0620` ignore.
 - ASan/UBSan could not link with the installed Zig 0.17.1 (`__asan_*` unresolved): the C++
   regressions are proven by assertions/canaries and a 32-bit run, not by a sanitizer.
 - No real radios/boards, no Android instrumentation/emulator run in the patched tree (Android JVM

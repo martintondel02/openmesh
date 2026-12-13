@@ -44,6 +44,10 @@ OMP/1 golden vectors are byte-identical and no protocol/API route is removed. Fu
   so one stalled peer can no longer block delivery to the others; peers are capped at 64, socket
   writes are bounded, and both connection halves stop on shutdown.
 - Docker: control API binds loopback by default; image command is explicit.
+- Dependencies: `serde_json` 1.0.157 (fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659) and `serde` 1.0.230 (clears the yanked 1.0.229). CI `cargo audit` documents
+  RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) as not applicable to stable builds and
+  defers it to the planned ed25519/x25519 3.x migration.
 - `dev-env.sh` no longer overwrites the global Cargo config.
 
 ### Fixed
@@ -63,6 +67,10 @@ OMP/1 golden vectors are byte-identical and no protocol/API route is removed. Fu
   token.
 - Firmware: CBOR length overflow rejected; StoreOffer/StoreWant id arrays bounded; duty/battery
   gates applied to companion-app TX.
+- Docker: the image build now copies `content/presets/` into the web stage and `content/help/` plus
+  `docs/api/openapi.json` into the bridge build stage, so the container no longer builds a panel
+  without the shared image tiers or a bridge without the embedded Help Center/OpenAPI (the build
+  scripts degrade silently instead of failing).
 - WASM codecs: encoder output freed with its original allocation layout.
 - Docs: channel-text replay exception, 32/6 retry caps and factory-reset behaviour reconciled.
 
