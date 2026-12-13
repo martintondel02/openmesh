@@ -1,7 +1,9 @@
 # ADR 0016 — OBB/2 backbone trust model
 
-* **Status:** proposed (design only; no implementation before human review)
-* **Date:** 2026-12-08
+* **Status:** proposed — deferred (v0.7.2 shipped without it; design only, no implementation before
+  external review). Scope: OBB/2 per-peer Ed25519/X25519 authenticated and encrypted sessions with
+  native TLS, replacing the shared-token-plus-allowlist trust model of OBB/1.
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13)
 * **Decision record:** supersedes the trust section of [ADR 0009](0009-backbone-mode.md) for the
   OBB/2 transition; implementation contract for [BACKBONE.md](../architecture/BACKBONE.md)
 * **Related:** [ADR 0003](0003-static-ecdh-then-ratchet.md) (static ECDH),

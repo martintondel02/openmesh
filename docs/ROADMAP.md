@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v0.7.1** · last updated **2026-12-08**
+**Status:** living document · current release **v0.7.2** · last updated **2026-12-13**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -44,14 +44,17 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.6.0](https://github.com/martintondel02/openmesh/releases/tag/v0.6.0) | 2026-11-26 | **Media tiers + tiny voice** | Tiny/Medium/High/Original images, Codec2 1.3/3.2 kbps + Opus voice, shared tier table, WASM/Android/desktop codec, measured airtime previews, device QA |
 | [v0.7.0](https://github.com/martintondel02/openmesh/releases/tag/v0.7.0) | 2026-11-26 | **Remote operations** | Opt-in MCP over HTTP (read-only default), signed webhook gateways both ways, multiple backbone links |
 | [v0.7.1](https://github.com/martintondel02/openmesh/releases/tag/v0.7.1) | 2026-11-26 | **Dependency maintenance** | Tailwind 4, `@types/node` 26, Dependabot policy; zero open dependency PRs |
+| [v0.7.2](https://github.com/martintondel02/openmesh/releases/tag/v0.7.2) | 2026-12-13 | **Security hardening + Public Mesh release** | Post-audit hardening fixes, identity seed encrypted at rest, Public Mesh channel + confirmed factory reset, AVIF/WebP images and smaller tiers, media cancel/pacing reliability |
 
-**Today:** v0.7.1 is the current release. On the unreleased hardening branch
-(`audit/fixes-2026-12`): **410 Rust tests** · **400 web tests** · **77 Android tests** · **53
-firmware host cases (3,789 assertions)** · golden vectors byte-identical since v0.5. The branch
-fixes the post-release audit findings in [`DEBUG_REPORT.md`](../DEBUG_REPORT.md) and proposes
-[ADRs 0014–0017](adr/) for the remaining at-rest, storage, backbone-identity and client-durability
-gaps; it has no wire change and is awaiting human review, merge and a version bump. Android and web
-artifacts are built by CI on every tag, and device QA covers the radio override and media paths.
+**Today:** v0.7.2 is the current release, shipped from `main` (no hardening branch). **427 Rust
+tests** · **400 web tests** · **190 Android test methods (CI)** · **53 firmware host cases (3,789
+assertions)** · 18 help topics · golden vectors byte-identical since v0.5. The release closes the
+post-release audit findings recorded in [`DEBUG_REPORT.md`](../DEBUG_REPORT.md) and accepts
+[ADR 0014](adr/0014-identity-seed-encryption-at-rest.md) (identity seed at rest); [ADRs
+0015–0017](adr/) remain proposed/deferred for the remaining storage, backbone-identity and
+client-durability gaps. It has no wire/API break; the patch also ships the feature work merged into
+`main` after the v0.7.1 tag (Public Mesh, AVIF, media reliability). Android and web artifacts are
+built by CI on every tag, and device QA covers the radio override and media paths.
 
 ---
 
@@ -99,7 +102,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 | Repeaters / room servers | Opt-in page cache (LRU + flash quota), store-forward reads, nearest-cache answers |
 | Backbone | Fetch/prime bundles over internet, mirror mode, TTL/version tracking (TLS with OBB/2, v1.0) |
 | MCP / AI | `pages_publish`, `pages_get`, `pages_cache`, `pages_mirror`; AI-assisted authoring |
-| Docs | `PAGES.md` spec + ADR-0013 (planned), help topic "Pages and sites", operator guide |
+| Docs | `docs/design/pages.md` spec + ADR-0013 (planned), help topic "Pages and sites", operator guide |
 
 ### 4.3 Targets (measured, not promised)
 
@@ -162,7 +165,8 @@ flowchart LR
   reg --> media["v0.6 media + Codec2 ✓"]
   media --> ops["v0.7 remote ops ✓"]
   ops --> deps["v0.7.1 deps ✓"]
-  deps --> p8["v0.8 Pages MVP"]
+  deps --> hard["v0.7.2 hardening + Public Mesh ✓"]
+  hard --> p8["v0.8 Pages MVP"]
   p8 --> p9["v0.9 Pages at speed"]
   p9 --> f10["v1.0 Field-ready"]
   f10 --> a11["v1.1 Apps & interop"]
@@ -170,7 +174,7 @@ flowchart LR
   classDef done fill:#0b1420,stroke:#34d399,color:#e2e8f0
   classDef next fill:#0f1a26,stroke:#38bdf8,color:#e2e8f0
   classDef future fill:#0a121c,stroke:#64748b,color:#cbd5e1
-  class core,bb,ai,andr,reg,media,ops,deps done
+  class core,bb,ai,andr,reg,media,ops,deps,hard done
   class p8,p9 next
   class f10,a11,later future
 ```
@@ -195,10 +199,10 @@ Every release must pass the same gates; a release is not cut from a red tree.
 | Gate | Command / surface | Current |
 | --- | --- | --- |
 | Format + lint | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` | green |
-| Rust tests | `cargo test --workspace --all-targets` | 291 |
-| Web | `pnpm --dir apps/web build`, `pnpm test` | 288 tests, 0 TS errors |
-| Android | lint + `testDebugUnitTest` + `assembleDebug` | 77 tests, clean |
-| Firmware | host tests replaying protocol vectors | 51 cases / 3,639 assertions |
+| Rust tests | `cargo test --workspace --all-targets` | 427 |
+| Web | `pnpm --dir apps/web build`, `pnpm test` | 400 tests, 0 TS errors |
+| Android | `android.yml`: `lintDebug testDebugUnitTest assembleDebug` + debug/release APKs | 190 test methods (CI-verified) |
+| Firmware | `firmware.yml`: host tests under ASan/UBSan replaying protocol vectors | 53 cases / 3,789 assertions (CI-verified) |
 | Wire contract | regenerated golden vectors + drift check | byte-identical |
 | Docs | `check_docs.py`, `check_help.py`, `check_openapi.py` | green (18 help topics) |
 | Release | CI, Android, Firmware, CodeQL, Release workflows + assets + SHA256SUMS | green |
@@ -221,15 +225,19 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | **Mirrored internet content** | Copyright, privacy, stale content | Opt-in mirroring, provenance labels, sanitization, no silent rehosting |
 | **Remote code in pages** | XSS/escape risk | Declarative-only default; WASM apps signed, sandboxed, capability-scoped, clearly labelled |
 | **OBB/2 mutual authentication** | Backbone trust model | [ADR 0016](adr/0016-obb-2-trust-model.md): per-peer Ed25519/X25519 authenticated + encrypted sessions (no new deps), opt-in until v1.0, external review gate |
-| **Identity seed at rest** | The bridge stores the seed plaintext today (Android is already Keystore-wrapped) | [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md): versioned encrypted envelope + operator key file, identity-preserving migration (bridge implemented on the audit branch) |
+| **Identity seed at rest** | The bridge stored the seed plaintext (Android was already Keystore-wrapped) | [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md) **accepted in v0.7.2**: the bridge seals the seed in a versioned XChaCha20-Poly1305 envelope when `OPENMESH_IDENTITY_KEY_FILE` is configured (identity-preserving migration, fail-closed); the plaintext fallback is legacy and deprecated, and a key is required for new installs by v1.0 |
 | **msg_id-only storage and API** | Cross-sender overwrite; ambiguous message commands | [ADR 0015](adr/0015-composite-storage-keys.md): composite `(sender, msg_id)` schema v2 with resumable migration and 409 for ambiguity |
-| **Client data safety and durability** | Android cache/logging/PSK-at-rest/atomicity; firmware sequence/RNG/store | [ADR 0017](adr/0017-android-firmware-data-safety.md): sender-scoped keys, log redaction, wrapped PSKs, atomic writes, wear-leveled sequence slots, fail-closed RNG |
+| **Client data safety and durability** | Android cache/logging/atomicity; firmware sequence/RNG/store | [ADR 0017](adr/0017-android-firmware-data-safety.md): sender-scoped keys, log redaction, atomic writes, wear-leveled sequence slots, fail-closed RNG (v0.7.2 already wraps Android channel PSKs at rest) |
 | **Deferred Rust majors** | Dependency drift over time | Dependabot groups minor/patch; majors get a dedicated crypto/wire/FFI migration task |
 | **Single-maintainer bus factor** | Delivery risk | Contracts, docs, CI gates, release automation, open source |
 
 **Decisions we need to make soon**
-0. Accept/reject hardening ADRs [0014](adr/0014-identity-seed-encryption-at-rest.md)–[0017](adr/0017-android-firmware-data-safety.md)
-   and the v0.7.2 hardening release.
+0. ~~Accept/reject hardening ADRs [0014](adr/0014-identity-seed-encryption-at-rest.md)–[0017](adr/0017-android-firmware-data-safety.md)
+   and the v0.7.2 hardening release.~~ Decided: **ADR 0014 accepted in v0.7.2** (bridge envelope +
+   operator key file; plaintext fallback deprecated for v1.0). ADRs [0015](adr/0015-composite-storage-keys.md),
+   [0016](adr/0016-obb-2-trust-model.md) and [0017](adr/0017-android-firmware-data-safety.md) stay
+   **proposed — deferred**; ADR 0017 is partially implemented (Android PSK wrapping landed, the rest
+   of the Android batch and firmware durability/RNG are open).
 1. OMPage schema details (components, actions, feeds) and renderer parity policy.
 2. Bundle size caps and cache quota defaults per board class.
 3. Mirroring policy (what may be fetched/rehosted, labelling, takedown path).
@@ -240,8 +248,10 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 
 ## 8. Versioning and release train
 
-- **Semantic versions:** patch = fixes/deps/docs only; minor = features without wire changes; major
-  wire changes require `PROTO_VERSION`, regenerated vectors and a migration window.
+- **Semantic versions:** patch = fixes/deps/docs, and may also ship completed feature work already
+  merged on `main` when there is no wire/API break (as in v0.7.2); minor = a deliberate product arc
+  (e.g. Pages) without wire changes; major wire changes require `PROTO_VERSION`, regenerated vectors
+  and a migration window.
 - **OMP/1 stays stable through v1.x**; OMP/2 is a separate, reviewed transition.
 - **Small, frequent releases** with full assets (Linux/macOS/Windows, web bundle, Android APK,
   `install.sh`, `SHA256SUMS.txt`) and honest release notes.

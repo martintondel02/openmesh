@@ -1,15 +1,16 @@
 # DEBUG_REPORT
 
-**Repository:** `openmesh` (working tree based on `fc72340`)
-**Date:** 2026-12-08
+**Repository:** `openmesh` on `main`, release tree for v0.7.2 (audit fixes based on `fc72340`,
+through `023620f`; plus the v0.7.2 end-game fixes for startup-token redaction, atomic installer
+binaries and `kick_peers`)
+**Date:** 2026-12-13
 **Scope:** full-repository audit (Rust core/bridge/CLI/FFI/media, web, firmware, Android, installer/Docker)
 **Method:** baseline gates → multi-agent audit → one verified patch at a time with targeted regression tests → full gate after each patch.
 
-> **Git status:** all fixes are left **uncommitted in the working tree**, as required by
-> `AGENTS.md` §4 ("do not run git commands that change the repository — no commit, push, branch,
-> …"). Each fix below is a self-contained diff with tests and can be committed separately using
-> the suggested conventional messages (`core:`, `bridge:`, `cli:`, `web:`, `firmware:`).
-> Nothing was pushed, staged, reverted, checked out, or otherwise mutated via git.
+> **Git status: committed.** All audit fixes are committed on `main` (`v0.7.1` tag `75f2370` →
+> `origin/main` `fc72340` → `023620f`; 109 commits from the tag to `023620f`) and ship in
+> **v0.7.2**, together with the end-game fixes recorded in §3 items 5–6 and §3b. This report is the
+> audit record, not an outstanding review request; §5 is kept as a historical commit plan.
 
 ---
 
@@ -197,13 +198,18 @@ it. Files: `crates/openmesh-bridge/src/attachments.rs`. Tests: missing file and 
 ## 3. Unresolved / flagged issues
 
 These need a product, wire, migration or key-management decision, so they were **not** changed
-automatically. Severity is from the audits; each has file references in the working notes.
+automatically. Severity is from the audits; each has file references in the working notes. Status
+notes below say what later landed; §3b and §3c record the fixes applied afterwards, and the "Still
+open" list at the end of §3b is the authoritative open set at v0.7.2.
 
 ### Security / architecture
-1. **Identity seed stored in plaintext** (`bridge/src/token.rs`) contradicts
-   `PROTOCOL.md` §Security ("MUST encrypt at rest"); 0600 is not encryption. Needs an
-   OS-keystore/encrypted-file + migration/auto-unlock design. (H6/C4 fixed the silent-overwrite
-   failure, not encryption.)
+1. ~~**Identity seed stored in plaintext** (`bridge/src/token.rs`) contradicts `PROTOCOL.md`
+   §Security ("MUST encrypt at rest"); 0600 is not encryption.~~ **Fixed in v0.7.2 by `d7cffdc`**:
+   the bridge seals the seed in a versioned XChaCha20-Poly1305 envelope when a key file is
+   configured (`OPENMESH_IDENTITY_KEY_FILE`), migrates v1 plaintext identity-preservingly and fails
+   closed on a missing/wrong key or tampering ([ADR 0014](docs/adr/0014-identity-seed-encryption-at-rest.md),
+   accepted). The no-key plaintext fallback still works but is deprecated and must be required off
+   for new installs by v1.0.
 2. **OBB authentication is shared-token only.** A self-claimed client `node_id` with a valid HMAC
    passes, so allowlists do not stop a token holder spoofing an allowlisted id; the server is not
    cryptographically authenticated to the client. Requires an OBB contract revision (identity
@@ -215,11 +221,22 @@ automatically. Severity is from the audits; each has file references in the work
 4. **Android**: cross-sender message/attachment overwrite (Room keys by id only), logcat prints
    message-body prefixes, channel PSKs persisted in Room/invite URLs, non-atomic attachment
    persistence that can delete the last good payload, fire-and-forget transport `tryEmit` drops,
-   and a reset/persistence race. Android sources were audited (187 JVM tests pass) but not patched.
-5. **OBB token rotation does not revoke established peers**, and MCP `kick_peers` is ignored; spec
-   text conflicts over whether old sessions must drop immediately.
-6. **Plaintext token in daemon startup logs**: `backbone` prints the full setup (including token)
-   on every start, and under systemd that persists in the journal.
+   and a reset/persistence race. Android sources were audited (187 JVM tests passed during the
+   audit). Partially patched since: channel invite URLs/PSKs are Keystore-wrapped in v0.7.2 and the
+   feature work merged after v0.7.1 touched the Android media/conversation code; the cache-key,
+   logging, atomicity and reset-race items remain open (ADR 0017).
+5. ~~**OBB token rotation does not revoke established peers**, and MCP `kick_peers` is ignored; spec
+   text conflicts over whether old sessions must drop immediately.~~ **Fixed for v0.7.2**: rotation
+   still only invalidates the old token for new handshakes by default, but
+   `POST /api/backbone/token/rotate` and WS `backbone_rotate_token` accept `{"kick_peers": true}` to
+   disconnect every established peer through the existing per-peer kick path, MCP
+   `openmesh_rotate_backbone_token` forwards the flag, and BACKBONE/WEBSOCKET-API now state the
+   default explicitly.
+6. ~~**Plaintext token in daemon startup logs**: `backbone` prints the full setup (including token)
+   on every start, and under systemd that persists in the journal.~~ **Fixed for v0.7.2**: the full
+   setup payload is printed only on first run or with an explicit `backbone --print-setup`; routine
+   restarts print a non-secret summary (listen/auth/public host, where the token lives, how to print
+   it deliberately).
 7. **Gateway HMAC has no timestamp/replay window**, so a captured signed body can be replayed
    (rate-limited); needs an explicit contract decision.
 8. **Active content**: a valid `text/html`/SVG attachment is still served inline with its declared
@@ -324,12 +341,23 @@ These were the next-highest-impact items from §3 and are also committed:
 | `bridge: cap raw serial SLIP reassembly buffer` | The 64 KiB cap now applies to the raw fallback decoder too; overflow drops the partial frame and resynchronises. |
 | `bridge: cancel OBB sessions on idle or a stalled writer` | Bounded session writes, a stop signal shared by both halves, idle watchdog cancellation, and abort of a writer that will not finish. |
 
-Still open from §3 (not attempted): identity seed encryption at rest, composite `(src, msg_id)`
-bridge storage and the msg_id-only API ambiguity policy, OBB server authentication (needs OBB/2),
-the rest of the Android data-safety batch (message cache keys, reset race, transport drops), the
-composite storage-key migration (ADR 0015), OBB/2 (ADR 0016), firmware sequence persistence/RNG
-fallback/atomic storage (ADR 0017), the gateway HMAC replay window, and store-offer `(src,msg_ref)`
-wire tuples.
+**Still open from §3 at v0.7.2** (deferred to a proposed ADR, a contract decision, or unwritten work):
+
+- OBB server authentication and per-peer identity — OBB/2, [ADR 0016](docs/adr/0016-obb-2-trust-model.md)
+  (proposed, deferred; the v0.7.2 fixes only stop downgrades and enforce node pins).
+- Composite `(src, msg_id)` bridge storage and the msg_id-only API ambiguity policy —
+  [ADR 0015](docs/adr/0015-composite-storage-keys.md) (proposed, deferred).
+- The rest of the Android data-safety batch (sender-scoped cache keys, transport drops, reset race)
+  and firmware durability/RNG/atomic storage — [ADR 0017](docs/adr/0017-android-firmware-data-safety.md)
+  (proposed, deferred; Android channel-PSK wrapping and the bridge identity envelope landed in
+  v0.7.2).
+- Gateway HMAC timestamp/replay window (needs an explicit contract decision).
+- Store-offer `(src, msg_ref)` wire tuples (the no-wire rotating cursor landed in v0.7.2).
+- First direct message near the MTU can omit a required identity hint; the PROTOCOL §11 origination
+  limit is applied to announces only; StoreWant replay is destructive before TX confirmation;
+  firmware frame sequences are persisted only on a dirty store queue; firmware still treats an
+  unreadable identity seed as first boot and its storage is not atomic; the firmware RNG falls back
+  to a deterministic chain; silent sync truncation (~2000 messages, no cursor/truncated flag).
 
 Resolved by the follow-up passes (previously in §3): active-content serving policy, installer
 web-directory ownership checks, Docker API loopback default, `dev-env.sh` config clobbering,
@@ -337,7 +365,34 @@ disabled-gateway enforcement, oversize-attachment false success, unbounded HTTP 
 unbounded partial resource state, same-group store growth, cross-sender offer suppression,
 store-offer starvation, backbone per-IP limiter growth, OBB pending-handshake exhaustion,
 remote-MCP write-budget reset/SSE limits, raw-SLIP reassembly growth, OBB session stalls, and the
-channel-replay/retry-count/`--reset-identity` documentation conflicts.
+channel-replay/retry-count/`--reset-identity` documentation conflicts. Also resolved in v0.7.2:
+identity seed encryption at rest (`d7cffdc`, ADR 0014), Android channel-PSK wrapping (`ea53b81`,
+ADR 0017), and TCP head-of-line blocking with unbounded peers (`4c3b974`).
+
+### 3c. v0.7.2 end-game fixes
+
+These were the last three items and have no row in the §3b commit table (see §3 items 5–6):
+
+* **Startup token leak** — `run_backbone` printed the full setup payload (connection string and the
+  step commands, all embedding the OBB/1 bearer token) on every start. It is now printed only on the
+  first run or with an explicit `backbone --print-setup`; routine restarts print a non-secret
+  summary. `--print-setup` still prints and exits. The `join` URL display is `host:port` only and
+  never includes the token (no user-visible change; a regression test was added).
+* **Rotation cannot evict established peers / MCP `kick_peers` ignored** — the manager gained
+  `rotate_token_with(kick_peers)`; REST `POST /api/backbone/token/rotate` and WS
+  `backbone_rotate_token` accept an optional `{"kick_peers": bool}` (absent/empty/`{}` = `false`, a
+  non-boolean is a `400` / `bad_request` error); `openmesh_rotate_backbone_token` forwards the flag
+  and keeps its `confirm:true` gate. Rotation persists and publishes the new token first (old token
+  invalid for new handshakes), then — only with `kick_peers` — collects peer ids under the lock and
+  kicks each outside it through the existing per-peer path (outbound links stopped via `stop_link`,
+  peer closed with "kicked", `backbone_peer` "left" broadcast) and logs the count without secrets.
+  No new response field, no wire change.
+* **Non-atomic installer files** — `scripts/install.sh` copies each installed file (both binaries
+  and the installed docs) to `<name>.new-$$` in the destination directory, sets its mode, then
+  renames it over the target; a stale staging file is pre-cleaned, failures remove the staging file
+  and keep the old file, abort/signal cleanup removes in-flight staging, and the old file is never
+  deleted first. `--dry-run` still only echoes commands; the web-bundle swap is unchanged.
+  Regression cases were added to `scripts/test-install-safety.sh`.
 
 ---
 
@@ -347,7 +402,7 @@ channel-replay/retry-count/`--reset-identity` documentation conflicts.
 | --- | --- | --- |
 | Format | `cargo fmt --all -- --check` | **pass** |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | **pass** |
-| Rust tests | `cargo test --workspace --all-targets` | **pass** (22 suites; core 112 lib + 39 integration, bridge 107 lib + all integrations, CLI 15, FFI 22, media/sim/doc) |
+| Rust tests | `cargo test --workspace --all-targets` | **pass** — 427 tests across 22 suites, 0 failed |
 | Golden vectors | `gen_vectors` into a temp-compared tree | **no drift** — 8 vector files byte-identical |
 | Simulator | `cargo run -q -p openmesh-sim` | **6/6 scenarios**, 9 messages delivered |
 | Firmware host | `firmware/ci/host_tests.sh` | **53 cases / 3,789 assertions / 0 failures**, all 7 vector files replayed |
@@ -355,10 +410,11 @@ channel-replay/retry-count/`--reset-identity` documentation conflicts.
 | Web typecheck | `pnpm --dir apps/web run typecheck` | **pass** |
 | Web build | `pnpm --dir apps/web run build` | **pass** |
 | Web tests | `pnpm --dir apps/web test -- --run` | **pass** — 35 files / 400 tests |
+| Installer safety | `sh scripts/test-install-safety.sh` | **pass** — web-bundle ownership/swap and atomic binary-staging regressions |
 | Docs | `python3 scripts/check_docs.py` | **pass** (12 required files) |
 | Help corpus | `python3 scripts/check_help.py` | **pass** (18 topics) |
 | OpenAPI | `python3 scripts/check_openapi.py` | **pass** (41 paths, 48 operations, 37 route literals) |
-| Bridge real-serial | `cargo test -p openmesh-bridge --features real-serial --all-targets` | **pass** |
+| Bridge real-serial | `cargo test -p openmesh-bridge --features real-serial --all-targets` | **pass** — 224 tests across 10 suites, 0 failed |
 | Web dependency audit | `pnpm audit --prod` | **no known vulnerabilities** |
 
 ### Verification gaps (explicitly not claimed)
@@ -366,7 +422,8 @@ channel-replay/retry-count/`--reset-identity` documentation conflicts.
 - ASan/UBSan could not link with the installed Zig 0.17.1 (`__asan_*` unresolved): the C++
   regressions are proven by assertions/canaries and a 32-bit run, not by a sanitizer.
 - No real radios/boards, no Android instrumentation/emulator run in the patched tree (Android JVM
-  suite of 187 tests passed during the audit; Android sources were not modified by these fixes).
+  suite of 187 tests passed during the audit; the audit fixes did not modify Android sources — the
+  later v0.7.2 Android changes are CI-verified by `android.yml`, not locally).
 - No Docker image build/run, no live browser session, no public-network exposure test, no
   TLS listener test (the CLI now refuses TLS rather than pretending to support it).
 - OBB hardening is source- and scripted-handshake-tested; no hostile-network/real VPS run.
@@ -375,7 +432,10 @@ channel-replay/retry-count/`--reset-identity` documentation conflicts.
 
 ---
 
-## 5. Suggested commit sequence
+## 5. Suggested commit sequence (historical)
+
+*The fixes below are committed on `main`; this list is kept only as the review-time commit plan and
+does not describe the current working tree.*
 
 ```
 core: reject empty resource manifests instead of panicking
@@ -400,5 +460,5 @@ firmware: reject overflowing CBOR lengths
 firmware: enforce duty/battery gates on companion-app TX
 ```
 
-*(The repository policy forbids agents from committing; the human owner should review the diff and
-commit.)*
+*(Historical. The repository policy forbids agents from committing; the human owner reviewed the
+diffs and committed them for the v0.7.2 release.)*

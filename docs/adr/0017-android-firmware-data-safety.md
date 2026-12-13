@@ -1,8 +1,12 @@
 # ADR 0017 — Android and firmware data safety, durability and RNG policy
 
-* **Status:** proposed — Android PSK wrapping implemented on `audit/fixes-2026-12` (CI-verified;
-  no JDK 21 on the dev host); rest of the Android batch and firmware durability pending
-* **Date:** 2026-12-08
+* **Status:** proposed — deferred (v0.7.2 shipped only the Android channel-PSK wrapping; the rest is
+  open). Scope: sender-scoped Android cache keys, log redaction, atomic attachment writes,
+  fire-and-forget transport drops and the reset race, plus firmware durable sequence persistence,
+  atomic storage and fail-closed RNG. The implemented part is CI-verified: the local dev host has
+  no Android SDK/NDK (only a plain JDK), so Android lint/unit-tests/assembly were verified by the
+  `android.yml` workflow, not locally; device QA remains a hardware gate.
+* **Date:** 2026-12-08 (partially implemented in v0.7.2, 2026-12-13)
 * **Decision record:** implementation contract for the Android app and the firmware storage/RNG
   layers; referenced from [COMPANION-API.md](../architecture/COMPANION-API.md),
   [PROTOCOL.md](../architecture/PROTOCOL.md) and the firmware README

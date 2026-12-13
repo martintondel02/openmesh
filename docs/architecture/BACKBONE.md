@@ -155,8 +155,11 @@ Persisted at `<data-dir>/backbone.json` (mode 0600, created on first run):
 * Bind defaults to `0.0.0.0` **in backbone mode only** and prints a warning. The API (`:8787`)
   stays loopback-only unless explicitly changed.
 * Listener settings (`bind`, `port`, `enabled`) apply live: the control API restarts the listener
-  without dropping the process. Changing `auth`, `token`, `allowlist` disconnects peers that no
-  longer authenticate on their next handshake; the panel offers a "kick all" after rotation.
+  without dropping the process. Changing `auth`, `allowlist` or rotating the token takes effect
+  immediately for **new handshakes**; peers that are already established keep their session.
+  `POST /api/backbone/token/rotate` accepts an optional `{"kick_peers": true}` body which disconnects
+  every established peer after the rotation, and `DELETE /api/backbone/peers/:node_id` (or the
+  panel's per-peer kick) drops a single peer.
 * `max_peers` rejects new handshakes with `max_peers` once reached.
 * Values are clamped/validated server-side (`port` 1..65535, `max_peers` 1..256, `name` ≤ 32
   chars, `public_host` ≤ 255 chars, allowlist entries 8-byte node ids).
@@ -188,7 +191,7 @@ openmesh://backbone?host=<host>&port=<port>&token=<base64url>&node=<server_node_
 | DELETE | `/api/backbone/links/{name}` | Remove one outbound link and stop its reconnect loop |
 | GET | `/api/backbone/peers` | `[{node_id, name, direction, remote_addr, connected_at_ms, last_seen_ms, frames_in, frames_out, bytes_in, bytes_out, rtt_ms, app_version, auth}]` |
 | POST | `/api/backbone/config` | Partial update of §5 fields (except token); returns the new config + `restarted` flag |
-| POST | `/api/backbone/token/rotate` | Returns `{token: "<new base64url>"}` **once**; old token is invalid immediately |
+| POST | `/api/backbone/token/rotate` | Returns `{token: "<new base64url>"}` **once**; the old token is invalid immediately for new handshakes. Optional body `{"kick_peers": true}` also disconnects every established peer after the rotation (default `false`) |
 | DELETE | `/api/backbone/peers/:node_id` | Disconnect a peer (`{disconnected:true}`) |
 | GET | `/api/backbone/setup` | Ready-to-copy onboarding payload, see §8 |
 | GET | `/api/backbone/qr.svg` | QR code (SVG) of the current connection string, for terminal/print use |
@@ -213,8 +216,8 @@ Events (server → client, pushed while connected and on change):
 ```
 
 Commands (client → server): `get_backbone`, `set_backbone_config`, `backbone_kick`
-(`{node_id}`), `backbone_rotate_token`. Unknown fields are ignored, changes are broadcast back
-via `backbone_status` / `config`.
+(`{node_id}`), `backbone_rotate_token` (optional `{kick_peers: true}`, default `false`). Unknown
+fields are ignored, changes are broadcast back via `backbone_status` / `config`.
 
 ---
 
@@ -422,7 +425,7 @@ Hard rules when exposing a backbone:
 | Unauthorised frame injection | HMAC-SHA256 token proof (constant-time compare), optional allowlist, max peers, handshake rate limits |
 | Payload confidentiality | OMP frames are already E2E encrypted; the backbone stores/relays ciphertext only. It can see source/destination ids, sizes and timing. |
 | Transport eavesdropping | For hostile networks terminate TLS in front of the port (Caddy/nginx/stunnel) or use WireGuard/Tailscale; documented in `docs/operations/backbone-deployment.md`. Native TLS may come in a later release. |
-| Token leakage | Never logged, never returned by GET endpoints, hidden behind reveal in the panel, one-click rotation disconnects stale peers, example config files use placeholders |
+| Token leakage | Never logged, never returned by GET endpoints, hidden behind reveal in the panel; rotation invalidates the old token for new handshakes and `{"kick_peers": true}` (or a per-peer kick) drops established sessions; example config files use placeholders |
 | DoS | per-IP handshake rate limit, 10 s handshake timeout, `max_peers`, per-peer queue cap, 90 s idle close, backpressure on slow peers |
 | Privilege | backbone runs unprivileged, binds a high port, stores config 0600; systemd unit applies `NoNewPrivileges`, `ProtectSystem`, `PrivateTmp` |
 | Replay | handshake nonces are fresh per connection; HMAC binds both nonces and both node ids |

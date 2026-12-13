@@ -714,7 +714,13 @@ Vectors are generated from Rust with `cargo run -p openmesh-core --example gen_v
 * **Downgrade and DoS.** Relays MUST NOT modify frames; AAD covers the whole header.
   Rate limiting is local per sender; there is no global reputation in v1.
 * **Key storage.** Devices MUST store the 32-byte seed encrypted at rest (see
-  `ARCHITECTURE.md` §Security). Apps SHOULD use OS keystores.
+  `ARCHITECTURE.md` §Security and
+  [ADR 0014](../adr/0014-identity-seed-encryption-at-rest.md)). The bridge MUST use the versioned
+  XChaCha20-Poly1305 envelope whenever a key source is configured
+  (`OPENMESH_IDENTITY_KEY_FILE`); the legacy plaintext file is a deprecated fallback and MUST be
+  required off for new installs by v1.0. Android always uses the platform Keystore; firmware seals
+  the seed with a device-secret-derived key (documented as protection against casual flash
+  extraction only). Apps SHOULD use OS keystores.
 
 ---
 

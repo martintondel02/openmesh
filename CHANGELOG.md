@@ -5,10 +5,12 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
-## [Unreleased] — hardening branch `audit/fixes-2026-12`
+## [0.7.2] - 2026-12-13
 
-Post-v0.7.1 audit and hardening. **No wire-format change**: OMP/1 golden vectors are byte-identical
-and no protocol/API route is removed. Awaiting human review, merge and a version bump. Full detail:
+Post-v0.7.1 audit and security hardening, shipped from `main`. Per the versioning rules (§8 of the
+roadmap), a patch release may also ship completed feature work merged after v0.7.1 when there is no
+wire or API break; the next minor is reserved for the Pages arc (v0.8). **No wire-format change**:
+OMP/1 golden vectors are byte-identical and no protocol/API route is removed. Full audit detail:
 [`DEBUG_REPORT.md`](DEBUG_REPORT.md).
 
 ### Security
@@ -20,9 +22,27 @@ and no protocol/API route is removed. Awaiting human review, merge and a version
 - Attachments: active content (HTML/SVG/XHTML/unknown) is served with
   `Content-Disposition: attachment`; media stays inline.
 - Backbone/MCP/CLI output: consistent token/secret redaction, including nested setup payloads.
+- Backbone startup: the setup payload (connection string and step commands, both embedding the
+  bearer token) is printed only on the first run or with an explicit `backbone --print-setup`;
+  routine restarts print a non-secret summary instead, so the token no longer lands in journald on
+  every restart.
 - Identity seed: an unreadable seed is preserved and reported instead of being rotated.
+- Identity seed at rest: the bridge seals the seed in a versioned XChaCha20-Poly1305 envelope when
+  the operator configures a key file (`OPENMESH_IDENTITY_KEY_FILE`, e.g. a systemd credential or a
+  Docker secret), with an automatic identity-preserving v1→v2 migration, atomic writes and
+  fail-closed handling of a missing/wrong key or tampering ([ADR 0014](docs/adr/0014-identity-seed-encryption-at-rest.md)).
+  Without a key the legacy plaintext file still works, but that fallback is deprecated and will be
+  required off for new installs by v1.0.
+- Android: channel invite URLs (which embed the channel PSK) are wrapped with an Android Keystore
+  key and persisted with an `enc:v1:` prefix; legacy plaintext rows are read and re-wrapped. The
+  identity seed was already Keystore-wrapped.
 - Installer: web-bundle install/uninstall refuses unsafe paths, marks ownership, stages and swaps
-  with rollback; uninstall only removes owned bundles.
+  with rollback; uninstall only removes owned bundles. Installed binaries and docs files are staged
+  in the destination directory and renamed over the target atomically, so a failed upgrade cannot
+  leave new binaries with the old web bundle.
+- Backbone TCP fan-out: senders are copied under the peer-map lock and frames are queued outside it,
+  so one stalled peer can no longer block delivery to the others; peers are capped at 64, socket
+  writes are bounded, and both connection halves stop on shutdown.
 - Docker: control API binds loopback by default; image command is explicit.
 - `dev-env.sh` no longer overwrites the global Cargo config.
 
@@ -36,6 +56,9 @@ and no protocol/API route is removed. Awaiting human review, merge and a version
   after handshake; OBB sessions cancelled on idle/stalled writer; backbone per-IP limiter bounded.
 - CLI: TLS/wss fail closed before credentials are written; URL credentials redacted; delivery
   confirmation no longer reports success early (attachments wait for payload completion).
+- Bridge: backbone token rotation accepts an optional `{"kick_peers": true}` body on
+  `POST /api/backbone/token/rotate` and WS `backbone_rotate_token`, disconnecting established peers
+  after the rotation; MCP `openmesh_rotate_backbone_token` forwards the flag instead of ignoring it.
 - Web: live channel-join snapshots handled safely; static help requests never receive the bridge
   token.
 - Firmware: CBOR length overflow rejected; StoreOffer/StoreWant id arrays bounded; duty/battery
@@ -43,17 +66,74 @@ and no protocol/API route is removed. Awaiting human review, merge and a version
 - WASM codecs: encoder output freed with its original allocation layout.
 - Docs: channel-text replay exception, 32/6 retry caps and factory-reset behaviour reconciled.
 
-### Added — contracts proposed for the remaining gaps
-- [ADR 0014](docs/adr/0014-identity-seed-encryption-at-rest.md): identity seed encryption at rest.
+### Added — features merged since v0.7.1
+
+**Public Mesh channel and confirmed factory reset**
+- A built-in, deliberately public **"Public Mesh"** channel present on every client with no invite:
+  published 32-byte PSK, canonical protocol-derived channel id and a name+PSK join URL, exposed with
+  `public: true` in `/api/channels`. It is a normal OMP channel (no wire change) and cannot be left,
+  deleted or re-created; sender signatures still verify who wrote a message, but the channel has no
+  confidentiality and the UI/API label it as public.
+- **Confirmed factory reset** (`POST /api/admin/reset`, body `{"confirm": "WIPE", "new_identity": true}`)
+  on web, Android and the bridge: clears messages, contacts, channels, nodes, attachments and
+  activity, keeps the API token and radio config, optionally rotates the bridge identity, re-creates
+  Public Mesh, announces and returns the counts plus the new node id. The clients require an
+  explicit confirmation before wiping.
+
+**AVIF/WebP images and smaller tiers**
+- Bundled **AVIF encoder**: a pure-Rust `openmesh-image` crate (no system codec) built for web (WASM,
+  lazy-loaded) and Android (UniFFI), because neither platform can encode AVIF natively.
+- Size-aware **AVIF/WebP selection** with capability probing and correct MIME fallback; image tiers
+  retuned smaller and harder-compressed (tiny 256 px, medium 512 px, high 1024 px; `image/avif`
+  preferred, WebP/JPEG fall back), with the preset table still the single source of truth.
+- Received images render in web and Android conversations; docs/help updated for the new presets.
+
+**Display names, delivery/read clarity and peer link panel**
+- Contact/peer **display names** across web and Android, explicit **delivery/read states** in
+  conversations, and a **peer link panel** that is stable while peers move.
+- Help topics and README cover the new conversation surfaces.
+
+**Radio links and companion transport**
+- The bridge can speak the **companion protocol over `--serial` radio links**, and serial write
+  backpressure is treated as transient (reconnect only on read loss).
+- **Real radio link state** is exposed in the API as normative link states and surfaced across web
+  (settings, shell, banner, composer) and Android (connection phases, persistent errors, health,
+  queued messages); help/docs document them.
+- Firmware: BLE companion fixes (session name, robust writes, bounded write retries, 247-byte ATT
+  MTU ceiling, burst-safe TX ring), BLE/USB coexistence, SoftDevice-for-flash, T1000-E/RAK4631
+  bring-up, RX re-arm after live retunes and a radio health watchdog.
+
+### Added — contracts for the remaining gaps
+- [ADR 0014](docs/adr/0014-identity-seed-encryption-at-rest.md): identity seed encryption at rest
+  (**accepted in v0.7.2**; bridge envelope + operator key file, plaintext fallback deprecated for
+  v1.0).
 - [ADR 0015](docs/adr/0015-composite-storage-keys.md): composite `(sender, msg_id)` storage keys and
-  ambiguous-id API policy.
-- [ADR 0016](docs/adr/0016-obb-2-trust-model.md): OBB/2 mutual authentication without new deps.
+  ambiguous-id API policy (proposed, deferred).
+- [ADR 0016](docs/adr/0016-obb-2-trust-model.md): OBB/2 mutual authentication without new deps
+  (proposed, deferred).
 - [ADR 0017](docs/adr/0017-android-firmware-data-safety.md): Android/firmware data safety, durable
-  sequence persistence and fail-closed RNG.
+  sequence persistence and fail-closed RNG (proposed, deferred; Android PSK wrapping landed).
+
+### Changed
+- **Cancel** an in-flight or queued media send from web and Android (`WS cancel_message` /
+  `POST /api/messages/{id}/cancel`), freeing airtime instead of waiting out the retry budget.
+- **Media reliability** under duty-cycle limits: duty-aware resource pacing and a wider resource
+  window with slower window ACKs, RTO/retry pacing so the final batch lands, persisted message-id
+  allocation across restarts, honest outgoing transfer states with stall detection and retry, and
+  bounded automatic media retries with backoff and TX guards.
+- The bridge **persists the frame sequence counter** (`meta:last_seq`) and resumes above it after a
+  restart, so a running phone no longer discards new bridge frames as `(src, seq)` duplicates.
+- Firmware relaying: a persisted **`mesh.relay` config key** (on by default; storage blob v3 keeps v2
+  readable), relaying deferred while a companion link is attached, companion traffic prioritised
+  over relay copies, and silent companion TX-path drops made visible in the gated diagnostics.
+- **Help/docs**: topics for display names, delivery/read states, peer links and received media; docs
+  for recipient-consented media transfers, radio link states, companion serial transport, the
+  BLE/USB end-to-end setup and AVIF/WebP selection.
 
 ### CI
-- Added `cargo-audit`, Docker build + container smoke test, sanitized (ASan/UBSan) firmware host
-  tests, and installer-safety regression to the local gate script.
+- `.github/workflows/ci.yml` gained a `cargo-audit` dependency scan and a Docker image build +
+  healthcheck smoke test; `.github/workflows/firmware.yml` runs the firmware host tests under
+  ASan/UBSan. The installer-safety regression is wired into `scripts/check.sh`.
 
 ## [0.7.1] - 2026-11-26
 

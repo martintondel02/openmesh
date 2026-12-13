@@ -152,8 +152,9 @@ See `docs/hardware/boards.md` for pin maps and `firmware/README.md` for build/fl
 
 ## 6. Security model
 
-* **Identity**: Ed25519 + X25519, seed stored encrypted at rest (device keystore on phones,
-  NVS/flash with key derived from a device secret on MCUs).
+* **Identity**: Ed25519 + X25519, seed stored encrypted at rest (Android Keystore on phones; a
+  versioned XChaCha20-Poly1305 envelope with an operator key file on the bridge — plaintext
+  fallback is legacy until v1.0; NVS/flash with a key derived from a device secret on MCUs).
 * **Direct messages**: XChaCha20-Poly1305 with static-ECDH-derived keys, header as AAD.
 * **Groups**: shared 256-bit PSK, per-message Ed25519 signature over the inner message.
 * **Relays**: see ciphertext and routing metadata only; cannot forge, cannot read.

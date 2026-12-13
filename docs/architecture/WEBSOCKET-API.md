@@ -353,7 +353,7 @@ address, and is not returned by the API.
 | `get_backbone` | `{}` | → `backbone_status` + `config` (backbone section). See [BACKBONE.md](BACKBONE.md). |
 | `set_backbone_config` | partial config object | Applies live where possible; returns `config`. |
 | `backbone_kick` | `{ "node_id": "..." }` | Disconnects one backbone peer. |
-| `backbone_rotate_token` | `{}` | Rotates the backbone token; returns it **once** in `backbone_token`. |
+| `backbone_rotate_token` | `{}` or `{ "kick_peers": true }` | Rotates the backbone token; returns it **once** in `backbone_token`. With `kick_peers` (default `false`) established backbone peers are disconnected after the rotation. |
 
 ### 4.6 Example exchange
 
@@ -482,7 +482,7 @@ accounting, configuration fields, setup payload and security model — lives in
 | GET | `/api/backbone` | yes | Backbone config + live totals (token redacted) |
 | GET | `/api/backbone/peers` | yes | Connected peer list with per-peer counters |
 | POST | `/api/backbone/config` | yes | Partial live update (enable/bind/port/max_peers/allowlist/store_forward/public_host) |
-| POST | `/api/backbone/token/rotate` | yes | New token returned once; old token invalidated |
+| POST | `/api/backbone/token/rotate` | yes | New token returned once; the old token is invalidated for new handshakes. Optional JSON body `{ "kick_peers": true }` disconnects established peers after the rotation (default `false`) |
 | DELETE | `/api/backbone/peers/:node_id` | yes | Kick a peer |
 | GET | `/api/backbone/setup` | yes | Onboarding steps, firewall commands, systemd unit, connection string |
 | GET | `/api/backbone/qr.svg` | yes | QR code of the connection string |
@@ -494,6 +494,12 @@ When the bridge is not in backbone mode these endpoints return
 `{"enabled": false}` (HTTP 200) rather than 404, so the panel can offer to enable backbone mode
 with one click (`POST /api/backbone/config {"enabled": true}`). Outbound links work in any mode
 and are described in [BACKBONE.md §7b](BACKBONE.md).
+
+Token rotation invalidates the old token for new handshakes only; established peers keep their
+session. Pass the optional body `{ "kick_peers": true }` to `POST /api/backbone/token/rotate` (or the
+`backbone_rotate_token` command with the same field) to disconnect all of them after the rotation,
+or `DELETE /api/backbone/peers/:node_id` to drop a single peer. A non-boolean `kick_peers` is a
+`bad_request` error (`400` over REST).
 
 ## 9. Gateways and remote MCP
 

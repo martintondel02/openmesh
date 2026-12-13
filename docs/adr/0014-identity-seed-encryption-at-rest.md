@@ -1,7 +1,8 @@
 # ADR 0014 — Identity seed encryption at rest
 
-* **Status:** proposed — bridge envelope implemented on `audit/fixes-2026-12`; Android wrapper pending; awaiting owner acceptance
-* **Date:** 2026-12-08
+* **Status:** **accepted (v0.7.2)** — bridge envelope shipped with the operator key file; Android
+  was already Keystore-wrapped (no change needed); plaintext fallback is deprecated
+* **Date:** 2026-12-08 · **Accepted:** 2026-12-13
 * **Decision record:** MADR-style; implementation contract for
   [PROTOCOL.md §"Key storage"](../architecture/PROTOCOL.md), [ARCHITECTURE.md](../architecture/ARCHITECTURE.md)
   and the bridge/Android clients.
@@ -43,7 +44,8 @@ host, a compromised process, or memory scraping; that is out of scope and must b
      is the intended scheme, and the remaining Android at-rest gap is channel PSK material in
      invite URLs (see [ADR 0017](0017-android-firmware-data-safety.md)).
    - No key configured: keep writing/reading the existing plaintext v1 file, but log a prominent
-     startup warning. Do **not** derive a "key" from `/etc/machine-id` or similar: that is
+     startup warning. This fallback is **legacy and deprecated** and is planned to be off for new
+     installs by v1.0 (see §6). Do **not** derive a "key" from `/etc/machine-id` or similar: that is
      obfuscation, breaks data-dir relocation, and would look like compliance without being it.
 3. **Migration is automatic and identity-preserving.** On load: detect format; v1 + key → verify
    the seed, write the v2 envelope atomically (temp file 0600, fsync, rename), zeroize buffers;
@@ -87,3 +89,23 @@ host, a compromised process, or memory scraping; that is out of scope and must b
    later or not at all?
 3. Key rotation story (identity rotation vs envelope key rotation) — envelope-key rotation is easy,
    identity rotation is destructive and already exposed via reset.
+
+## 6. Resolution (v0.7.2)
+
+Accepted with the release. The decision as implemented:
+
+- **The bridge ships the v2 envelope.** With `OPENMESH_IDENTITY_KEY_FILE` pointing at a key file
+  (32 raw bytes or 64 hex characters, e.g. a systemd `LoadCredential=` file or a Docker secret) the
+  bridge seals the seed with XChaCha20-Poly1305 over an HKDF-SHA256 key, writes it atomically and
+  migrates an existing plaintext v1 seed identity-preservingly. A v2 envelope with a missing/wrong
+  key or tampered bytes fails closed (no rotation, no new seed).
+- **Plaintext fallback is legacy and deprecated.** It remains implemented in v0.7.2 for existing
+  installs without a key, but it is no longer the recommended mode: operators get a prominent
+  warning, and a key is required for new installs by **v1.0** (open question 1 answered: yes).
+- **Android needs no change** — the identity seed is already Keystore-wrapped; the outstanding
+  Android at-rest item was channel-PSK material in invite URLs, which v0.7.2 wraps with an
+  `enc:v1:` Keystore envelope (see [ADR 0017](0017-android-firmware-data-safety.md)).
+- **Firmware keeps its existing scheme** (device-secret-derived sealing, documented as protection
+  against casual flash extraction only); no format change.
+
+Open questions 2 (OS keyring) and 3 (key rotation) remain open and out of scope for v0.7.2.

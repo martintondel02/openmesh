@@ -1,7 +1,9 @@
 # ADR 0015 — Composite storage keys and message-id ambiguity
 
-* **Status:** proposed (hardening branch `audit/fixes-2026-12`, not released)
-* **Date:** 2026-12-08
+* **Status:** proposed — deferred (not implemented in v0.7.2; no code work started). Scope: replace
+  the msg_id-only bridge store with composite `(sender, msg_id)` keys plus a resumable migration and
+  an explicit ambiguity policy for the msg_id-only REST/WS mutations.
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13)
 * **Decision record:** implementation contract for the bridge store and the REST/WS message
   endpoints; referenced from [WEBSOCKET-API.md](../architecture/WEBSOCKET-API.md) and
   `docs/api/openapi.json`
