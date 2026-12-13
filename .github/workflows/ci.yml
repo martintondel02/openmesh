@@ -74,7 +74,11 @@ jobs:
         with:
           tool: cargo-audit
       - name: Audit locked dependencies against the RustSec advisory database
-        run: cargo audit
+        # RUSTSEC-2026-0620 (curve25519-dalek) is ignored: it only affects the nightly-only
+        # AVX-512 backend, while every supported build uses stable Rust with the serial/simd
+        # backend. The fix is curve25519-dalek 5.x, which needs the deferred ed25519/x25519 3.x
+        # migration (ROADMAP §7 "Deferred Rust majors"); remove this ignore with that migration.
+        run: cargo audit --ignore RUSTSEC-2026-0620
 
   docker:
     name: docker-runtime
