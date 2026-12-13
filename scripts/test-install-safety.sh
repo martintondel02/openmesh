@@ -94,6 +94,68 @@ fi
 [ -f "$tmp/victim/web/keep.txt" ] || fail "non-bundle directory contents were modified"
 pass "refuses to touch unrelated existing directory"
 
+# --------------------------------------------------------------------------- atomic binary install
+file_mode() {
+    if stat -c %a "$1" >/dev/null 2>&1; then
+        stat -c %a "$1"
+    else
+        stat -f %Lp "$1"
+    fi
+}
+
+om_dry_run=0
+om_bin_dir="$tmp/bin"
+om_src_bin="$tmp/openmesh-cli-src"
+printf '#!/bin/sh\necho cli-v1\n' > "$om_src_bin"
+# The installer must apply its own mode, not preserve whatever the source asset had.
+chmod 0644 "$om_src_bin"
+
+om_install_binary openmesh-cli "$om_src_bin"
+[ -f "$om_bin_dir/openmesh-cli" ] || fail "binary was not installed"
+grep -q "cli-v1" "$om_bin_dir/openmesh-cli" || fail "installed binary content missing"
+[ "$(file_mode "$om_bin_dir/openmesh-cli")" = "755" ] || fail "binary mode must be 0755"
+if ls "$om_bin_dir"/openmesh-cli.new-* >/dev/null 2>&1; then
+    fail "fresh install left a staging file behind"
+fi
+pass "fresh binary install writes content with mode 0755 and no staging file"
+
+# Replacement of an existing binary: the old file stays until the new one is renamed over it.
+printf '#!/bin/sh\necho cli-v2\n' > "$om_src_bin"
+om_install_binary openmesh-cli "$om_src_bin"
+grep -q "cli-v2" "$om_bin_dir/openmesh-cli" || fail "existing binary was not replaced"
+[ "$(file_mode "$om_bin_dir/openmesh-cli")" = "755" ] || fail "replacement lost mode 0755"
+if ls "$om_bin_dir"/openmesh-cli.new-* >/dev/null 2>&1; then
+    fail "replacement left a staging file behind"
+fi
+pass "replacing an existing binary keeps content + mode and leaves no staging file"
+
+# The source used for the dry-run must differ so a write would be visible.
+printf '#!/bin/sh\necho cli-dry\n' > "$om_src_bin"
+om_dry_run=1
+om_bin_dir="$tmp/bin-dry"
+om_install_binary openmesh-cli "$om_src_bin"
+[ ! -e "$om_bin_dir" ] || fail "dry-run created files for a fresh binary install"
+pass "dry-run binary install echoes only and creates nothing"
+om_bin_dir="$tmp/bin"
+om_install_binary openmesh-cli "$om_src_bin"
+grep -q "cli-v2" "$om_bin_dir/openmesh-cli" || fail "dry-run modified the existing binary"
+if ls "$om_bin_dir"/openmesh-cli.new-* >/dev/null 2>&1; then
+    fail "dry-run left a staging file behind"
+fi
+pass "dry-run over an existing binary changes nothing"
+om_dry_run=0
+
+# A failed staging copy must keep the old binary and clean up the staging file.
+if (om_install_file "$tmp/missing-source" "$om_bin_dir/openmesh-cli" 0755) \
+    >/dev/null 2>&1; then
+    fail "installing a missing source must fail"
+fi
+grep -q "cli-v2" "$om_bin_dir/openmesh-cli" || fail "failed install destroyed the existing binary"
+if ls "$om_bin_dir"/openmesh-cli.new-* >/dev/null 2>&1; then
+    fail "failed install left a staging file behind"
+fi
+pass "failed install keeps the old binary and cleans its staging file"
+
 # Uninstall guard: unsafe/foreign paths are left alone (function-level check used by om_uninstall).
 if om_web_target_is_unsafe "/"; then
     pass "uninstall guard blocks recursive delete of /"

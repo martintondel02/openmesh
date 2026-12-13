@@ -53,6 +53,8 @@ om_data_dir=""
 om_config_dir=""
 om_service_dir=""
 om_unit_name="openmesh-backbone.service"
+# Staging file currently being written by om_install_file (removed by om_cleanup on failure).
+om_file_stage=""
 # Written into an installed web bundle so upgrades/uninstalls only ever delete our own files.
 om_web_marker=".openmesh-web-bundle"
 
@@ -63,6 +65,10 @@ om_warn() { printf 'warning: %s\n' "$*" >&2; }
 om_die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 om_cleanup() {
+    if [ "$om_dry_run" = 0 ] && [ -n "$om_file_stage" ]; then
+        # Honour sudo for installs into root-owned directories; never mask the exit status.
+        om_run rm -f "$om_file_stage" || true
+    fi
     if [ -n "$om_tmp" ] && [ -d "$om_tmp" ]; then
         rm -rf "$om_tmp"
     fi
@@ -633,9 +639,27 @@ om_install_file() {
     om_srcfile=$1
     om_dstfile=$2
     om_mode=$3
-    om_run mkdir -p "$(dirname "$om_dstfile")"
-    om_run cp "$om_srcfile" "$om_dstfile"
-    om_run chmod "$om_mode" "$om_dstfile"
+    om_file_stage="$om_dstfile.new-$$"
+    om_dst_parent=$(dirname "$om_dstfile")
+    om_run mkdir -p "$om_dst_parent"
+    # Drop a staging file left behind by an aborted earlier run (honours sudo and --dry-run).
+    om_run rm -f "$om_file_stage" || true
+    # Copy next to the target, set the mode while it is still private, then rename it into place.
+    # A same-directory rename is atomic: the old file is never removed before the new one exists,
+    # so a failed upgrade cannot leave a half-installed binary behind.
+    if ! om_run cp "$om_srcfile" "$om_file_stage"; then
+        om_run rm -f "$om_file_stage" || true
+        om_die "could not stage $om_srcfile for installation at $om_dstfile"
+    fi
+    if ! om_run chmod "$om_mode" "$om_file_stage"; then
+        om_run rm -f "$om_file_stage" || true
+        om_die "could not set mode $om_mode on $om_file_stage"
+    fi
+    if ! om_run mv -f "$om_file_stage" "$om_dstfile"; then
+        om_run rm -f "$om_file_stage" || true
+        om_die "could not move the staged file into $om_dstfile"
+    fi
+    om_file_stage=""
 }
 
 om_install_web() {
