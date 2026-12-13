@@ -436,7 +436,21 @@ async fn dispatch(
             };
         }
         "backbone_rotate_token" => {
-            return match state.shared.backbone.rotate_token().await {
+            // Optional `data.kick_peers`; absent means keep established peers (same as REST).
+            let kick_peers = match msg.data.get("kick_peers") {
+                None => false,
+                Some(value) => match value.as_bool() {
+                    Some(value) => value,
+                    None => {
+                        return vec![error_json(
+                            id,
+                            "bad_request",
+                            "kick_peers must be a boolean",
+                        )];
+                    }
+                },
+            };
+            return match state.shared.backbone.rotate_token_with(kick_peers).await {
                 Ok(Some(token)) => {
                     vec![response_json(
                         "backbone_token",

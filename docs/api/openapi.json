@@ -2,12 +2,12 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OpenMesh Bridge API",
-    "version": "0.7.0",
-    "summary": "Local REST control API for an OpenMesh bridge (v0.7.0, resilience + AI-native operations).",
-    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).",
+    "version": "0.7.2",
+    "summary": "Local REST control API for an OpenMesh bridge (v0.7.2, hardening + Public Mesh).",
+    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).\n\nv0.7.2 ships the post-v0.7.1 audit hardening (identity seed at rest, bounded HTTP/TCP/MCP resources, secret redaction), the Public Mesh channel with a confirmed factory reset, and the AVIF/WebP image tiers.",
     "license": {
-      "name": "AGPL-3.0-only",
-      "identifier": "AGPL-3.0-only"
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
     }
   },
   "servers": [
@@ -5196,7 +5196,25 @@
           "backbone"
         ],
         "summary": "Rotate the OBB/1 token",
-        "description": "The new token is returned exactly once; stale peers are disconnected. Requires confirmation in MCP callers.",
+        "description": "The new token is returned exactly once. The old token is invalid for new handshakes immediately; established peers stay connected unless `kick_peers` is true, in which case they are disconnected after the rotation. Requires confirmation in MCP callers.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kick_peers": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Disconnect established backbone peers after rotating."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "New token (shown once)",

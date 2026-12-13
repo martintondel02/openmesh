@@ -1444,11 +1444,34 @@ impl McpServer {
                 Ok(ToolOutcome::new("Backbone configuration applied.", result))
             }
             "openmesh_rotate_backbone_token" => {
-                let result = self.post("/api/backbone/token/rotate", json!({})).await?;
+                let kick_peers = match args.get("kick_peers").filter(|value| !value.is_null()) {
+                    None => false,
+                    Some(value) => match value.as_bool() {
+                        Some(value) => value,
+                        None => {
+                            return Err(ToolError::new(
+                                "bad_request",
+                                "kick_peers must be a boolean",
+                                "backbone",
+                            ));
+                        }
+                    },
+                };
+                let mut body = json!({});
+                if kick_peers {
+                    body["kick_peers"] = json!(true);
+                }
+                let result = self.post("/api/backbone/token/rotate", body).await?;
                 let text = if let Some(token) = result.get("token").and_then(|v| v.as_str()) {
-                    format!(
-                        "Backbone token rotated. New token (shown once — write it to a file, never into chat logs): {token}"
-                    )
+                    if kick_peers {
+                        format!(
+                            "Backbone token rotated and established peers disconnected. New token (shown once — write it to a file, never into chat logs): {token}"
+                        )
+                    } else {
+                        format!(
+                            "Backbone token rotated. New token (shown once — write it to a file, never into chat logs): {token}"
+                        )
+                    }
                 } else {
                     "Backbone mode is not configured; nothing to rotate.".to_string()
                 };

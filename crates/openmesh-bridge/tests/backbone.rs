@@ -266,6 +266,72 @@ async fn ws_wait_for(
     seen
 }
 
+// --- MCP-over-HTTP helper (covers the MCP -> REST tool-forwarding path) -----------------------
+
+struct McpHttpResult {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl McpHttpResult {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn mcp_post(addr: SocketAddr, body: Value, session: Option<&str>) -> McpHttpResult {
+    let payload = body.to_string();
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect to bridge MCP endpoint");
+    let mut request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {API_TOKEN}\r\nConnection: close\r\n"
+    );
+    if let Some(session) = session {
+        request.push_str(&format!("Mcp-Session-Id: {session}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    ));
+    request.push_str(&payload);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), stream.read_to_end(&mut response))
+        .await
+        .expect("mcp response timeout")
+        .expect("mcp response");
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("mcp response headers");
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let body = response[split + 4..].to_vec();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect();
+    McpHttpResult {
+        status,
+        headers,
+        body,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -964,6 +1030,215 @@ async fn token_rotation_invalidates_old_token() {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "backbone.json must be 0600");
     }
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn rotation_with_kick_peers_disconnects_established_peers() {
+    let dir = TempDir::new().unwrap();
+    let token = wire::generate_token();
+    let bridge = start_backbone_server(dir.path(), &token, 0).await;
+    let addr = bridge.addr;
+    let port = backbone_port(addr).await;
+
+    // A rotation without kick_peers keeps existing handshakes: the empty body is the documented
+    // default (old clients POST no body at all).
+    let _first = dial(port, [0x64; 8], Some(&token))
+        .await
+        .expect("established peer");
+    let rotated = http(addr, API_TOKEN, "POST", "/api/backbone/token/rotate", None).await;
+    assert_eq!(
+        rotated.status,
+        200,
+        "empty-body rotate: {:?}",
+        rotated.json()
+    );
+    let token_after_plain = rotated.json()["token"]
+        .as_str()
+        .expect("new token")
+        .to_string();
+    assert_ne!(token_after_plain, token);
+    poll(
+        addr,
+        "/api/backbone/peers",
+        Duration::from_secs(5),
+        |peers| {
+            peers
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .any(|peer| peer["node_id"] == "6464646464646464")
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    // kick_peers=true rotates and then evicts every established peer (inbound and outbound).
+    let _second = dial(port, [0x65; 8], Some(&token_after_plain))
+        .await
+        .expect("second peer");
+    let kicked = http(
+        addr,
+        API_TOKEN,
+        "POST",
+        "/api/backbone/token/rotate",
+        Some(json!({ "kick_peers": true })),
+    )
+    .await;
+    assert_eq!(kicked.status, 200, "kick rotate: {:?}", kicked.json());
+    let token_after_kick = kicked.json()["token"]
+        .as_str()
+        .expect("rotated token")
+        .to_string();
+    assert_ne!(token_after_kick, token_after_plain);
+    poll(
+        addr,
+        "/api/backbone/peers",
+        Duration::from_secs(5),
+        |peers| {
+            peers
+                .as_array()
+                .map(|list| list.is_empty())
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    // The previous token is invalid for new handshakes; the new one works.
+    assert!(
+        dial_error(port, [0x66; 8], Some(&token_after_plain))
+            .await
+            .contains("bad_token")
+    );
+    assert!(dial(port, [0x67; 8], Some(&token_after_kick)).await.is_ok());
+
+    // A non-boolean kick_peers is rejected instead of being silently coerced.
+    let invalid = http(
+        addr,
+        API_TOKEN,
+        "POST",
+        "/api/backbone/token/rotate",
+        Some(json!({ "kick_peers": "yes" })),
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(invalid.json()["error"], "bad_request");
+
+    // The WS command accepts the same optional field.
+    let mut ws = ws_connect(addr).await;
+    ws_send(
+        &mut ws,
+        json!({"v":1,"type":"backbone_rotate_token","id":"kws","data":{"kick_peers":true}}),
+    )
+    .await;
+    let seen = ws_wait_for(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "backbone_token" && value["id"] == "kws"
+    })
+    .await;
+    let token_after_ws = seen.last().expect("ws rotate response")["data"]["token"]
+        .as_str()
+        .expect("ws rotated token")
+        .to_string();
+    assert_ne!(token_after_ws, token_after_kick);
+    poll(
+        addr,
+        "/api/backbone/peers",
+        Duration::from_secs(5),
+        |peers| {
+            peers
+                .as_array()
+                .map(|list| list.is_empty())
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    assert!(
+        dial_error(port, [0x68; 8], Some(&token_after_kick))
+            .await
+            .contains("bad_token")
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_rotate_backbone_token_forwards_kick_peers() {
+    let dir = TempDir::new().unwrap();
+    let token = wire::generate_token();
+    // Remote MCP over HTTP with write access and confirm gating; must exist before bridge start.
+    std::fs::write(
+        dir.path().join("mcp-http.json"),
+        serde_json::to_string_pretty(&json!({
+            "enabled": true,
+            "path": "/mcp",
+            "allow_write": true,
+            "require_confirm": true,
+            "rate_limit_per_min": 60,
+            "max_sessions": 8
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bridge = start_backbone_server(dir.path(), &token, 0).await;
+    let addr = bridge.addr;
+    let port = backbone_port(addr).await;
+    let _peer = dial(port, [0x69; 8], Some(&token))
+        .await
+        .expect("established peer");
+
+    let init = mcp_post(
+        addr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(init.status, 200, "initialize: {:?}", init.json());
+    let session = init
+        .header("mcp-session-id")
+        .expect("generated MCP session id")
+        .to_string();
+
+    let called = mcp_post(
+        addr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "openmesh_rotate_backbone_token",
+                "arguments": { "confirm": true, "kick_peers": true }
+            }
+        }),
+        Some(&session),
+    )
+    .await;
+    let body = called.json();
+    assert_eq!(called.status, 200, "rotate tool call: {body}");
+    assert_ne!(body["result"]["isError"], true, "rotate tool error: {body}");
+    assert!(
+        body["result"]["structuredContent"]["token"].is_string(),
+        "rotate must return the one-time token: {body}"
+    );
+    // The boolean reached POST /api/backbone/token/rotate: the established peer is gone.
+    poll(
+        addr,
+        "/api/backbone/peers",
+        Duration::from_secs(5),
+        |peers| {
+            peers
+                .as_array()
+                .map(|list| list.is_empty())
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
     bridge.shutdown().await;
 }
 

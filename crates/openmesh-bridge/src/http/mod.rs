@@ -499,14 +499,33 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
                 ),
             }
         }
-        ("POST", "/api/backbone/token/rotate") => match state.backbone.rotate_token().await {
-            Ok(Some(token)) => HttpResponse::json(200, serde_json::json!({ "token": token })),
-            Ok(None) => HttpResponse::json(200, serde_json::json!({ "enabled": false })),
-            Err(e) => HttpResponse::json(
-                500,
-                serde_json::json!({ "error": "internal", "message": e }),
-            ),
-        },
+        ("POST", "/api/backbone/token/rotate") => {
+            // Optional body `{"kick_peers": bool}`; older clients POST no body at all, which
+            // means "keep established peers" (rotation alone only affects new handshakes).
+            let kick_peers = if request.body.is_empty() {
+                false
+            } else {
+                let body = match parse_json_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                match body.get("kick_peers") {
+                    None => false,
+                    Some(value) => match value.as_bool() {
+                        Some(value) => value,
+                        None => return bad_request("kick_peers must be a boolean"),
+                    },
+                }
+            };
+            match state.backbone.rotate_token_with(kick_peers).await {
+                Ok(Some(token)) => HttpResponse::json(200, serde_json::json!({ "token": token })),
+                Ok(None) => HttpResponse::json(200, serde_json::json!({ "enabled": false })),
+                Err(e) => HttpResponse::json(
+                    500,
+                    serde_json::json!({ "error": "internal", "message": e }),
+                ),
+            }
+        }
         ("GET", "/api/backbone/setup") => HttpResponse::json(200, state.backbone.setup().await),
         ("GET", "/api/backbone/qr.svg") => match state.backbone.setup_qr_svg().await {
             Ok(Some(svg)) => HttpResponse::bytes(200, "image/svg+xml", svg.into_bytes()),

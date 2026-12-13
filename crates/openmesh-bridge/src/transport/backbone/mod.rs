@@ -1814,6 +1814,13 @@ impl BackboneManager {
 
     /// `POST /api/backbone/token/rotate`: returns the new token once.
     pub async fn rotate_token(&self) -> Result<Option<String>, String> {
+        self.rotate_token_with(false).await
+    }
+
+    /// Rotate the token; with `kick_peers`, disconnect every established peer after the rotation
+    /// succeeds. Existing handshakes are authenticated already, so a rotation alone does not drop
+    /// them (`BACKBONE.md` §7); kicking is the explicit way to evict them.
+    pub async fn rotate_token_with(&self, kick_peers: bool) -> Result<Option<String>, String> {
         let _mutation = self.mutation.lock().await;
         if !self.is_configured() {
             return Ok(None);
@@ -1832,6 +1839,24 @@ impl BackboneManager {
             inner.config.token = token.clone();
         }
         tracing::info!("backbone token rotated (old token invalid for new handshakes)");
+        if kick_peers {
+            // Collect the ids under the lock, then kick outside it: `kick` takes the lock itself
+            // and may await on the outbound link shutdown.
+            let node_ids: Vec<NodeId> = {
+                let inner = self.inner.lock().await;
+                inner.peers.keys().copied().collect()
+            };
+            let mut kicked = 0usize;
+            for node_id in node_ids {
+                if self.kick(node_id).await == Some(true) {
+                    kicked += 1;
+                }
+            }
+            tracing::info!(
+                kicked,
+                "backbone token rotated: disconnected established peers"
+            );
+        }
         Ok(Some(token))
     }
 
