@@ -514,7 +514,7 @@ async fn run_backbone(args: Args, bb: BackboneArgs) -> anyhow::Result<()> {
     let bridge = Bridge::start(options).await?;
 
     let setup = bridge.backbone.setup().await;
-    print_setup(&setup, !config_existed);
+    print_setup(&setup, setup_output(!config_existed, bb.print_setup));
     if bb.print_setup {
         bridge.shutdown().await;
         return Ok(());
@@ -542,6 +542,15 @@ async fn run_backbone(args: Args, bb: BackboneArgs) -> anyhow::Result<()> {
             bridge.backbone.config_path().display()
         );
         println!("and can be rotated from the panel or `openmesh-cli backbone rotate-token`.");
+    } else {
+        // Routine restarts must not repeat the bearer token into journald/stdout; point the
+        // operator at the deliberate way to print it instead.
+        println!();
+        println!(
+            "The OBB/1 token is stored in {} (mode 0600). Run `openmesh-bridge backbone --print-setup`",
+            bridge.backbone.config_path().display()
+        );
+        println!("to print the connection string and setup steps deliberately.");
     }
     println!("Press Ctrl-C to stop.");
 
@@ -582,72 +591,111 @@ async fn run_join(args: Args, join: JoinArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_setup(setup: &serde_json::Value, first_run: bool) {
-    println!();
-    if setup.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
-        println!("Backbone mode is not configured yet.");
-        return;
+/// What `print_setup` may reveal during startup.
+///
+/// The connection string and the setup steps embed the OBB/1 bearer token, so routine restarts
+/// print only a non-secret summary. The full payload is printed on first run (to onboard the
+/// operator) or when they explicitly ask for it with `backbone --print-setup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SetupOutput {
+    /// First run: show the onboarding header.
+    onboarding: bool,
+    /// May print the token-bearing connection string and step commands.
+    secrets: bool,
+}
+
+fn setup_output(first_run: bool, print_setup_requested: bool) -> SetupOutput {
+    SetupOutput {
+        onboarding: first_run,
+        secrets: first_run || print_setup_requested,
     }
-    if first_run {
-        println!("=== OpenMesh backbone first-run onboarding ===");
+}
+
+fn print_setup(setup: &serde_json::Value, output: SetupOutput) {
+    print!("{}", render_setup(setup, output));
+}
+
+/// Render the setup payload for printing; split out from [`print_setup`] so the redaction
+/// decision is unit-testable.
+fn render_setup(setup: &serde_json::Value, output: SetupOutput) -> String {
+    let mut out = String::new();
+    out.push('\n');
+    if setup.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        out.push_str("Backbone mode is not configured yet.\n");
+        return out;
+    }
+    if output.onboarding {
+        out.push_str("=== OpenMesh backbone first-run onboarding ===\n");
+    } else if output.secrets {
+        out.push_str("=== OpenMesh backbone setup ===\n");
     } else {
-        println!("=== OpenMesh backbone setup ===");
+        out.push_str("=== OpenMesh backbone setup (summary) ===\n");
     }
     for key in ["listen", "public_host", "auth"] {
         if let Some(value) = setup.get(key) {
-            println!(
-                "  {key:<12} {}",
+            out.push_str(&format!(
+                "  {key:<12} {}\n",
                 value.as_str().unwrap_or(&value.to_string())
-            );
+            ));
         }
     }
+    if !output.secrets {
+        out.push_str(
+            "  connection   (hidden on restart — the connection string and setup steps embed the \
+             bearer token)\n",
+        );
+        return out;
+    }
     if let Some(connection) = setup.get("connection_string").and_then(|v| v.as_str()) {
-        println!("  connection   {connection}");
-        println!("  (the token in the connection string is a bearer secret — share privately)");
+        out.push_str(&format!("  connection   {connection}\n"));
+        out.push_str(
+            "  (the token in the connection string is a bearer secret — share privately)\n",
+        );
     }
     if let Some(steps) = setup.get("steps").and_then(|v| v.as_array()) {
-        println!();
+        out.push('\n');
         for (index, step) in steps.iter().enumerate() {
             let title = step.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            println!("  {}. {title}", index + 1);
+            out.push_str(&format!("  {}. {title}\n", index + 1));
             if let Some(commands) = step.get("commands").and_then(|v| v.as_array()) {
                 for command in commands {
                     if let Some(command) = command.as_str() {
-                        println!("       $ {command}");
+                        out.push_str(&format!("       $ {command}\n"));
                     }
                 }
             }
             if let Some(note) = step.get("note").and_then(|v| v.as_str()) {
-                println!("       {note}");
+                out.push_str(&format!("       {note}\n"));
             }
         }
     }
     if let Some(firewall) = setup.get("firewall") {
-        println!();
-        println!("  Firewall:");
+        out.push('\n');
+        out.push_str("  Firewall:\n");
         if let Some(commands) = firewall.get("firewalld").and_then(|v| v.as_array()) {
             for command in commands {
                 if let Some(command) = command.as_str() {
-                    println!("    $ {command}");
+                    out.push_str(&format!("    $ {command}\n"));
                 }
             }
         }
     }
     if let Some(notes) = setup.get("notes").and_then(|v| v.as_array()) {
-        println!();
+        out.push('\n');
         for note in notes {
             if let Some(note) = note.as_str() {
-                println!("  note: {note}");
+                out.push_str(&format!("  note: {note}\n"));
             }
         }
     }
-    println!();
-    println!("  systemd: openmesh-bridge install-service --backbone   (unit body below)");
+    out.push('\n');
+    out.push_str("  systemd: openmesh-bridge install-service --backbone   (unit body below)\n");
     if let Some(unit) = setup.get("systemd_unit").and_then(|v| v.as_str()) {
         for line in unit.lines() {
-            println!("    {line}");
+            out.push_str(&format!("    {line}\n"));
         }
     }
+    out
 }
 
 fn user_unit_path(backbone: bool) -> anyhow::Result<PathBuf> {
@@ -725,4 +773,122 @@ async fn install_service(args: Args, install: InstallServiceArgs) -> anyhow::Res
         print!("{unit}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for `BackboneManager::setup()` with a token in both the connection string and
+    /// the last step's command (the two places that embed the bearer secret).
+    fn sample_setup() -> serde_json::Value {
+        serde_json::json!({
+            "enabled": true,
+            "listen": "0.0.0.0:9443",
+            "public_host": "backbone.example.org",
+            "auth": "token",
+            "connection_string":
+                "openmesh://backbone?host=backbone.example.org&port=9443&token=SECRET-OBB-TOKEN",
+            "token_set": true,
+            "steps": [
+                { "title": "Install OpenMesh", "commands": ["curl -fsSL https://example/install.sh | sh"] },
+                {
+                    "title": "Connect a gateway",
+                    "commands": [
+                        "openmesh-bridge join 'openmesh://backbone?host=backbone.example.org&port=9443&token=SECRET-OBB-TOKEN'"
+                    ]
+                }
+            ],
+            "firewall": { "firewalld": ["sudo firewall-cmd --add-port=9443/tcp --permanent"] },
+            "notes": ["The token in the connection string is a bearer secret."],
+            "systemd_unit": "[Unit]\nDescription=OpenMesh backbone bridge\n"
+        })
+    }
+
+    #[test]
+    fn setup_output_policy_redacts_on_routine_restart() {
+        assert_eq!(
+            setup_output(true, false),
+            SetupOutput {
+                onboarding: true,
+                secrets: true
+            }
+        );
+        // `--print-setup` always reveals, even on a restart.
+        assert_eq!(
+            setup_output(false, true),
+            SetupOutput {
+                onboarding: false,
+                secrets: true
+            }
+        );
+        // Routine restart: no onboarding header, no token-bearing payload.
+        assert_eq!(
+            setup_output(false, false),
+            SetupOutput {
+                onboarding: false,
+                secrets: false
+            }
+        );
+    }
+
+    #[test]
+    fn first_run_prints_full_onboarding_payload() {
+        let output = render_setup(&sample_setup(), setup_output(true, false));
+        assert!(output.contains("=== OpenMesh backbone first-run onboarding ==="));
+        assert!(output.contains("SECRET-OBB-TOKEN"));
+        assert!(output.contains("connection   openmesh://backbone?"));
+        assert!(output.contains("1. Install OpenMesh"));
+        assert!(output.contains("Firewall:"));
+        assert!(output.contains("Description=OpenMesh backbone bridge"));
+    }
+
+    #[test]
+    fn routine_restart_never_prints_the_token() {
+        let output = render_setup(&sample_setup(), setup_output(false, false));
+        assert!(output.contains("=== OpenMesh backbone setup (summary) ==="));
+        assert!(output.contains("listen"));
+        assert!(output.contains("public_host"));
+        assert!(output.contains("auth"));
+        assert!(output.contains("hidden on restart"));
+        assert!(
+            !output.contains("SECRET-OBB-TOKEN"),
+            "routine startup output leaked the OBB/1 token: {output}"
+        );
+        // The steps embed the same secret, so the whole onboarding payload must be absent.
+        assert!(!output.contains("Install OpenMesh"));
+        assert!(!output.contains("Firewall:"));
+        assert!(!output.contains("Description=OpenMesh backbone bridge"));
+    }
+
+    #[test]
+    fn explicit_print_setup_still_prints_the_token_on_a_restart() {
+        let output = render_setup(&sample_setup(), setup_output(false, true));
+        assert!(output.contains("=== OpenMesh backbone setup ==="));
+        assert!(!output.contains("first-run onboarding"));
+        assert!(output.contains("SECRET-OBB-TOKEN"));
+    }
+
+    #[test]
+    fn disabled_backbone_prints_a_short_notice() {
+        let output = render_setup(
+            &serde_json::json!({ "enabled": false }),
+            setup_output(true, true),
+        );
+        assert_eq!(output, "\nBackbone mode is not configured yet.\n");
+    }
+
+    #[test]
+    fn join_display_url_never_contains_the_backbone_token() {
+        // `run_join` prints `target.connection.authority()`; the token stays inside the parsed
+        // target and must not reach stdout/journald.
+        let token = backbone::wire::generate_token();
+        let targets = JoinTarget::from_url(&format!(
+            "openmesh://backbone?host=backbone.example.org&port=9443&token={token}&name=bb"
+        ))
+        .expect("connection string parses");
+        let displayed = targets.connection.authority();
+        assert_eq!(displayed, "backbone.example.org:9443");
+        assert!(!displayed.contains(&token));
+    }
 }
