@@ -1,6 +1,6 @@
 # OpenMesh hardware support
 
-**Status:** v0.7.1 · normative for the four reference boards
+**Status:** v0.7.2 · normative for the four reference boards
 **Firmware:** `firmware/` (PlatformIO, C++17) · **Flashers:** `apps/flasher/` (web), `tools/flash/` (CLI)
 
 OpenMesh v0.1 supports four reference boards. All four run the same firmware codebase; the board

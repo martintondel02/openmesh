@@ -407,7 +407,7 @@ firefox --headless --window-size=1440,900 \
 
 ---
 
-## Radio link state (v0.7.1+)
+## Radio link state (v0.7.2+)
 
 The settings radio card, the shell connection panel, the system banner and the chat composer all
 describe the bridge radio link with the same five states, derived from `hello.radios[].state` and

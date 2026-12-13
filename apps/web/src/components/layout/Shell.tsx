@@ -440,7 +440,7 @@ function Sidebar() {
           </div>
         </div>
         <p className="hidden px-1 text-center text-3xs leading-relaxed text-slate-600 xl:block">
-          OpenMesh v0.7.1
+          OpenMesh v0.7.2
           <br />
           AGPL-3.0-or-later
         </p>

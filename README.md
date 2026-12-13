@@ -14,7 +14,7 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v0.7.1** · next: **OpenWeb — pages over the mesh** (v0.8) →
+> **Roadmap:** shipped through **v0.7.2** · next: **OpenWeb — pages over the mesh** (v0.8) →
 > [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -37,12 +37,15 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v0.7.1):**
+**What you get today (v0.7.2):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
-- 🖼️ **Media that fits the channel** — Tiny/Medium/High/Original image tiers and **Codec2 tiny
-  voice** (8 s ≈ 1.4 KiB) alongside Opus, with measured size and airtime shown before sending.
+- 🌐 **Public Mesh** — a built-in, clearly-labelled public channel for first contact and local
+  coordination, plus a confirmed factory reset that wipes identity and stored messages.
+- 🖼️ **Media that fits the channel** — Tiny/Medium/High/Original image tiers (AVIF-preferred with
+  WebP fallback at the smaller tiers) and **Codec2 tiny voice** (8 s ≈ 1.4 KiB) alongside Opus,
+  with measured size and airtime shown before sending, cancel/retry and duty-aware pacing.
 - 📡 **Your own infrastructure** — authenticated `OBB/1` backbone relays, multiple backbone links
   per node, Openflare/WireGuard/Tailscale exposure guidance, and a live control panel.
 - 📱 **Web, desktop and native Android** clients — PWA/Tauri, on-device Rust engine over UniFFI,
@@ -71,13 +74,13 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 
 ---
 
-## Feature status (v0.7.1)
+## Feature status (v0.7.2)
 
 | Area | Status |
 | --- | --- |
 | **OMP/1 protocol** — wire, crypto, announces, managed flooding, dedup | ✅ implemented + byte-identical golden vectors |
-| **Messaging** — direct + group encrypted messages, ACKs, retries | ✅ |
-| **Media** — images (Tiny/Medium/High/Original), Codec2 1.3/3.2 kbps + Opus voice | ✅ measured airtime, cross-client |
+| **Messaging** — direct + group encrypted messages, built-in deliberately-public Public Mesh channel, ACKs, retries | ✅ |
+| **Media** — images (Tiny/Medium/High/Original, AVIF-preferred WebP fallback), Codec2 1.3/3.2 kbps + Opus voice | ✅ measured airtime, cancel/retry |
 | **Position + map** — location sharing, live node map, telemetry | ✅ |
 | **Store-and-forward** — repeaters hold encrypted envelopes for offline peers | ✅ protocol + firmware |
 | **Backbone** — authenticated TCP relay, live panel, installer, multiple links | ✅ OBB/1 + v0.7 links |
@@ -91,8 +94,8 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Next: OpenWeb pages** — mesh-native sites, cached bundles, mesh CDN | 🗺️ [v0.8 plan](docs/ROADMAP.md) |
 | **Later: OMP/2, NomadNet bridge** — ratchets, directed routing, interop | 🗺️ [roadmap](docs/ROADMAP.md) |
 
-**Verified at this tag:** 291 Rust tests · 288 web tests · 77 Android JVM tests · 51 firmware host
-cases (3,639 assertions) · `check_docs`/`check_help`/`check_openapi` green · CI, Android, Firmware,
+**Verified at this tag:** 427 Rust tests · 400 web tests · 190 Android JVM test methods · 53 firmware host
+cases (3,789 assertions) · `check_docs`/`check_help`/`check_openapi` green · CI, Android, Firmware,
 CodeQL and Release workflows green. No protocol/wire change since v0.5.
 
 ---
@@ -257,7 +260,7 @@ pipeline and secure presets as the web client.
 
 ```bash
 # use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v0.7.1-android-debug.apk
+adb install openmesh-v0.7.2-android-debug.apk
 # open the app → onboarding → pair your radio (BLE or USB) → send a message
 ```
 
