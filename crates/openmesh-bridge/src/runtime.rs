@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
+use openmesh_core::pages::{BlockId, PagePath, SiteKey};
 use openmesh_core::regulatory;
 use openmesh_core::services::{caps, group_signature_payload};
 use openmesh_core::{
@@ -25,6 +26,11 @@ use openmesh_core::{
 use crate::attachments::AttachmentStore;
 use crate::gateway::{AttachmentMeta, GatewayManager, GatewayMessage};
 use crate::json::*;
+use crate::pages::{
+    BlockIngest, PAGE_FETCH_TIMEOUT_MS, PAGE_REQUEST_MIN_INTERVAL_MS, PageRead, PageRequest,
+    PageRequestLimiter, PageStore, SiteIngest, block_request_text, is_block_mime, is_manifest_mime,
+    is_page_resource, parse_page_request, root_request_text,
+};
 use crate::store::{
     ChannelRecord, ContactRecord, Store, StoredAttachment, StoredMessage, identity_b64,
 };
@@ -32,7 +38,7 @@ use crate::transport::backbone::BackboneManager;
 use crate::transport::{Inbound, RadioState, TransportFrame, TransportHandle};
 
 /// Features advertised in `hello` (documented list, extended when store-forward is enabled).
-pub const FEATURES: &[&str] = &["images", "voice", "map", "groups", "store_forward"];
+pub const FEATURES: &[&str] = &["images", "voice", "map", "groups", "store_forward", "pages"];
 
 /// Bridge runtime configuration (persisted in the `meta` table and exposed by `config` events).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,6 +59,18 @@ pub struct RuntimeConfig {
     pub store_forward: bool,
     #[serde(default = "default_true")]
     pub position_sharing: bool,
+    /// OpenWeb page-store global quota (pages.md §8.3).
+    #[serde(default = "default_pages_max_bytes")]
+    pub pages_max_bytes: u64,
+    /// OpenWeb page-store per-site quota (pages.md §8.3).
+    #[serde(default = "default_pages_per_site_bytes")]
+    pub pages_per_site_bytes: u64,
+    /// OpenWeb page-store site-count cap (pages.md §8.3).
+    #[serde(default = "default_pages_max_sites")]
+    pub pages_max_sites: usize,
+    /// Whether private page sites are persisted (`pages.cache_private=false` by default).
+    #[serde(default)]
+    pub pages_cache_private: bool,
     /// Last position reported by the host (shared by `send_position` without an override).
     #[serde(default)]
     pub position: Option<PositionJson>,
@@ -79,6 +97,15 @@ fn default_interface() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_pages_max_bytes() -> u64 {
+    crate::pages::DEFAULT_MAX_BYTES
+}
+fn default_pages_per_site_bytes() -> u64 {
+    crate::pages::DEFAULT_PER_SITE_BYTES
+}
+fn default_pages_max_sites() -> usize {
+    crate::pages::DEFAULT_MAX_SITES
+}
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
@@ -91,6 +118,10 @@ impl Default for RuntimeConfig {
             auto_announce: true,
             store_forward: true,
             position_sharing: true,
+            pages_max_bytes: crate::pages::DEFAULT_MAX_BYTES,
+            pages_per_site_bytes: crate::pages::DEFAULT_PER_SITE_BYTES,
+            pages_max_sites: crate::pages::DEFAULT_MAX_SITES,
+            pages_cache_private: crate::pages::DEFAULT_CACHE_PRIVATE,
             position: None,
             regulatory_override: RegulatoryOverrideJson::default(),
         }
@@ -114,6 +145,16 @@ impl RuntimeConfig {
 
     pub fn node_class(&self) -> NodeClass {
         parse_node_class(&self.class).unwrap_or(NodeClass::Client)
+    }
+
+    /// Page-store quotas and private-cache policy for this bridge configuration.
+    pub fn page_store_config(&self) -> crate::pages::PageStoreConfig {
+        crate::pages::PageStoreConfig {
+            max_bytes: self.pages_max_bytes,
+            per_site_bytes: self.pages_per_site_bytes,
+            max_sites: self.pages_max_sites,
+            cache_private: self.pages_cache_private,
+        }
     }
 
     pub fn engine_config(&self) -> EngineConfig {
@@ -191,6 +232,12 @@ pub enum CommandKind {
     },
     SetConfig(serde_json::Value),
     Announce,
+    /// Explicit flow-C pull for an uncached page (pages.md §6.3).
+    PageFetch {
+        site: SiteKey,
+        path: Option<PagePath>,
+        peer: NodeId,
+    },
     /// Inbound gateway webhook message (gateways, remote-operations.md §2).
     GatewayInbound(GatewayInboundData),
 }
@@ -232,6 +279,23 @@ impl CommandError {
             message: message.into(),
         }
     }
+}
+
+/// One outstanding flow-C request (pages.md §6.3: at most one per site, 20 s timeout).
+#[derive(Clone, Debug)]
+pub struct PendingPageFetch {
+    /// Peer asked for the manifest/block.
+    pub peer: NodeId,
+    /// Block requested, or `None` for the site manifest.
+    pub block: Option<BlockId>,
+    /// Page path that triggered the pull, for auto-chaining manifest → block.
+    pub path: Option<PagePath>,
+    /// Request time (for the 20 s timeout).
+    pub requested_ms: u64,
+    /// Earliest time the next request to the same sender may be sent (1 req/s server rule).
+    pub not_before_ms: u64,
+    /// False when the follow-up block request is queued but not yet on the wire.
+    pub sent: bool,
 }
 
 /// Forward one mutating command to the engine task and wait for its JSON reply (10 s).
@@ -304,6 +368,8 @@ pub struct Shared {
     pub snapshot: Arc<RwLock<Snapshot>>,
     pub store: Arc<Store>,
     pub attachments: Arc<AttachmentStore>,
+    /// OpenWeb page bundle store (pages.md §8).
+    pub pages: Arc<PageStore>,
     pub events: broadcast::Sender<Arc<str>>,
     pub commands: mpsc::Sender<EngineInput>,
     pub started_at_ms: u64,
@@ -330,6 +396,7 @@ pub struct CoreRuntime {
     pub engine: Engine,
     pub store: Arc<Store>,
     pub attachments: Arc<AttachmentStore>,
+    pub pages: Arc<PageStore>,
     pub snapshot: Arc<RwLock<Snapshot>>,
     pub events: broadcast::Sender<Arc<str>>,
     pub config: RuntimeConfig,
@@ -349,6 +416,10 @@ pub struct CoreRuntime {
     pub gateways: Arc<GatewayManager>,
     /// Message ids injected by an inbound gateway, so they are not echoed to outbound webhooks.
     pub gateway_echo: HashSet<u32>,
+    /// Outstanding flow-C requests, keyed by lowercase hex site key (one per site).
+    pub page_pending: HashMap<String, PendingPageFetch>,
+    /// Per-sender flow-C request rate limiter (1/s, 60/min).
+    pub page_request_limiter: PageRequestLimiter,
     /// Persisted identity seed path; only used by the confirmed factory reset (identity rotation).
     pub identity_seed_path: std::path::PathBuf,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
@@ -492,11 +563,12 @@ impl CoreRuntime {
             }
             Event::ResourceReceived {
                 peer,
-                channel: _,
+                channel,
                 manifest,
                 data,
             } => {
-                self.on_resource_received(peer, manifest, data, now).await?;
+                self.on_resource_received(peer, channel, manifest, data, now)
+                    .await?;
             }
             Event::ResourceSent { peer: _, res_id } => {
                 self.on_resource_sent(res_id)?;
@@ -525,6 +597,22 @@ impl CoreRuntime {
     ) -> Result<()> {
         let peer = received.from;
         let msg = received.message;
+        // Flow-C control requests are protocol chatter: never a chat row or bubble. v0.8 bridges
+        // answer cached page requests and hide all `control` text from the message stream.
+        if msg.kind == MessageKind::Control {
+            if let Some(request) = parse_page_request(msg.text.as_deref().unwrap_or("")) {
+                self.handle_page_request(peer, request, now);
+            }
+            return Ok(());
+        }
+        // Page MIME resources belong to the page store, never to a chat attachment bubble.
+        if let Some(attachment) = msg.attachment.as_ref() {
+            if is_page_resource(&attachment.mime) {
+                self.incoming_resources
+                    .insert(attachment.res_id, (peer, msg.id));
+                return Ok(());
+            }
+        }
         let from_name = self.node_name(peer);
         let mut pending_res_id = None;
         let mut attachment = None;
@@ -597,6 +685,15 @@ impl CoreRuntime {
         let channel = received.channel;
         let sender = received.sender;
         let msg = received.message;
+        // v0.8 hides control chatter from the chat stream (pages.md §6.3).
+        if msg.kind == MessageKind::Control {
+            return Ok(());
+        }
+        if let Some(attachment) = msg.attachment.as_ref() {
+            if is_page_resource(&attachment.mime) {
+                return Ok(());
+            }
+        }
         tracing::debug!(
             channel = %channel.to_hex(),
             sender = %sender.to_hex(),
@@ -811,6 +908,7 @@ impl CoreRuntime {
     async fn on_resource_received(
         &mut self,
         peer: NodeId,
+        channel: Option<NodeId>,
         manifest: ResourceManifest,
         data: Vec<u8>,
         now: u64,
@@ -823,6 +921,13 @@ impl CoreRuntime {
             bytes = data.len(),
             "incoming resource completed"
         );
+        if is_page_resource(&manifest.mime) {
+            let public = channel
+                .map(|channel| channel == openmesh_core::public_channel::PUBLIC_CHANNEL.id)
+                .unwrap_or(false);
+            self.ingest_page_resource(peer, &manifest, &data, public, now);
+            return Ok(());
+        }
         // Long text / history resources carry a CBOR application envelope that the engine has
         // already surfaced as a normal `message`/`group_message` event; only binary attachment
         // kinds carry file bytes we must store.
@@ -906,6 +1011,542 @@ impl CoreRuntime {
     }
 
     // -----------------------------------------------------------------------------------------
+    // OpenWeb pages: flow C and page-MIME resource ingest (pages.md §6.3/§8)
+    // -----------------------------------------------------------------------------------------
+
+    /// Emit one `page_fetch_progress` event (metadata only; never page text).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_page_fetch_progress(
+        &self,
+        site: &str,
+        peer: NodeId,
+        stage: &str,
+        block: Option<&str>,
+        path: Option<&str>,
+        version: Option<u64>,
+        bytes: Option<usize>,
+        error: Option<&str>,
+    ) {
+        self.emit(
+            "page_fetch_progress",
+            serde_json::json!({
+                "site": site,
+                "peer": peer.to_hex(),
+                "stage": stage,
+                "block": block,
+                "path": path,
+                "version": version,
+                "bytes": bytes,
+                "error": error,
+            }),
+        );
+    }
+
+    /// Route a verified page-MIME resource into the page store.
+    fn ingest_page_resource(
+        &mut self,
+        peer: NodeId,
+        manifest: &ResourceManifest,
+        data: &[u8],
+        public: bool,
+        now: u64,
+    ) {
+        if is_manifest_mime(&manifest.mime) {
+            let site = match PageStore::manifest_site(data) {
+                Ok(site) => site,
+                Err(error) => {
+                    if let Some((site_hex, _)) = self
+                        .page_pending
+                        .iter()
+                        .find(|(_, pending)| pending.peer == peer)
+                        .map(|(site, pending)| (site.clone(), pending.clone()))
+                    {
+                        self.page_pending.remove(&site_hex);
+                        self.emit_page_fetch_progress(
+                            &site_hex,
+                            peer,
+                            "failed",
+                            None,
+                            None,
+                            None,
+                            Some(data.len()),
+                            Some(error.code()),
+                        );
+                    }
+                    tracing::debug!(%peer, error = %error, "rejected page manifest resource");
+                    return;
+                }
+            };
+            match self
+                .pages
+                .ingest_manifest(data, Some(&site), public, "resource", now)
+            {
+                Ok(ingest) => {
+                    self.emit_page_fetch_progress(
+                        &ingest.site,
+                        peer,
+                        "verified",
+                        None,
+                        None,
+                        Some(ingest.version),
+                        Some(data.len()),
+                        None,
+                    );
+                    self.after_manifest_ingest(&ingest, peer, now);
+                }
+                Err(error) => {
+                    self.page_pending.remove(&site.to_hex());
+                    self.emit_page_fetch_progress(
+                        &site.to_hex(),
+                        peer,
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some(data.len()),
+                        Some(error.code()),
+                    );
+                    tracing::debug!(%peer, error = %error, "page manifest ingest failed");
+                }
+            }
+            return;
+        }
+        if is_block_mime(&manifest.mime) {
+            let block = openmesh_core::pages::block_id(data);
+            match self
+                .pages
+                .ingest_block(block, data, Some(&manifest.mime), public, now)
+            {
+                Ok(ingest) => {
+                    let block_hex = ingest.block.clone();
+                    if let Some(site) = ingest.site.as_deref() {
+                        self.emit_page_fetch_progress(
+                            site,
+                            peer,
+                            "verified",
+                            Some(&block_hex),
+                            None,
+                            None,
+                            Some(data.len()),
+                            None,
+                        );
+                    }
+                    self.after_block_ingest(&ingest, peer, now);
+                }
+                Err(error) => {
+                    let pending = self
+                        .page_pending
+                        .iter()
+                        .find(|(_, pending)| pending.peer == peer && pending.block == Some(block))
+                        .map(|(site, _)| site.clone());
+                    if let Some(site) = pending {
+                        self.page_pending.remove(&site);
+                        self.emit_page_fetch_progress(
+                            &site,
+                            peer,
+                            "failed",
+                            Some(&block.to_hex()),
+                            None,
+                            None,
+                            Some(data.len()),
+                            Some(error.code()),
+                        );
+                    }
+                    tracing::debug!(%peer, error = %error, "page block ingest failed");
+                }
+            }
+        }
+    }
+
+    /// After a manifest arrives, request the page block that triggered the pull (auto-chain).
+    fn after_manifest_ingest(&mut self, ingest: &SiteIngest, peer: NodeId, now: u64) {
+        let Some(pending) = self.page_pending.get(&ingest.site).cloned() else {
+            return;
+        };
+        if pending.peer != peer {
+            return;
+        }
+        let Some(path) = pending.path else {
+            self.page_pending.remove(&ingest.site);
+            self.emit_page_fetch_progress(
+                &ingest.site,
+                peer,
+                "verified",
+                None,
+                None,
+                Some(ingest.version),
+                None,
+                None,
+            );
+            return;
+        };
+        let Ok(site) = SiteKey::from_hex(&ingest.site) else {
+            self.page_pending.remove(&ingest.site);
+            return;
+        };
+        let Some(page) = self
+            .pages
+            .site_detail(&site)
+            .ok()
+            .flatten()
+            .and_then(|detail| {
+                detail
+                    .pages
+                    .into_iter()
+                    .find(|page| page.path == path.as_str())
+            })
+        else {
+            self.page_pending.remove(&ingest.site);
+            self.emit_page_fetch_progress(
+                &ingest.site,
+                peer,
+                "failed",
+                None,
+                Some(path.as_str()),
+                None,
+                None,
+                Some("not_found"),
+            );
+            return;
+        };
+        if page.available {
+            self.page_pending.remove(&ingest.site);
+            self.emit_page_fetch_progress(
+                &ingest.site,
+                peer,
+                "verified",
+                Some(&page.block),
+                Some(path.as_str()),
+                Some(ingest.version),
+                None,
+                None,
+            );
+            return;
+        }
+        let Ok(block) = BlockId::from_hex(&page.block) else {
+            self.page_pending.remove(&ingest.site);
+            return;
+        };
+        // The serving bridge allows at most one request per second per sender, so a follow-up
+        // block request is queued until at least 1 s after the manifest request.
+        let not_before = pending
+            .requested_ms
+            .saturating_add(PAGE_REQUEST_MIN_INTERVAL_MS)
+            .max(now);
+        if let Some(pending) = self.page_pending.get_mut(&ingest.site) {
+            pending.block = Some(block);
+            pending.not_before_ms = not_before;
+            pending.sent = false;
+        }
+        self.emit_page_fetch_progress(
+            &ingest.site,
+            peer,
+            "requested",
+            Some(&page.block),
+            Some(path.as_str()),
+            Some(ingest.version),
+            None,
+            None,
+        );
+        if not_before <= now {
+            self.send_pending_page_block(&ingest.site, now);
+        }
+    }
+
+    /// Send a queued block request once the per-sender rate window allows it.
+    fn send_pending_page_block(&mut self, site: &str, now: u64) {
+        let Some(pending) = self.page_pending.get(site).cloned() else {
+            return;
+        };
+        let Some(block) = pending.block else {
+            return;
+        };
+        match self.send_page_control(pending.peer, block_request_text(&block), now) {
+            Ok(()) => {
+                if let Some(pending) = self.page_pending.get_mut(site) {
+                    pending.sent = true;
+                    pending.requested_ms = now;
+                }
+            }
+            Err(error) => {
+                self.page_pending.remove(site);
+                self.emit_page_fetch_progress(
+                    site,
+                    pending.peer,
+                    "failed",
+                    Some(&block.to_hex()),
+                    pending.path.as_ref().map(PagePath::as_str),
+                    None,
+                    None,
+                    Some("internal"),
+                );
+                tracing::debug!(error = %error, "failed to send flow-C block request");
+            }
+        }
+    }
+
+    /// Complete the outstanding request when its block arrives.
+    fn after_block_ingest(&mut self, ingest: &BlockIngest, peer: NodeId, now: u64) {
+        let _ = now;
+        let Some(site) = ingest.site.clone() else {
+            return;
+        };
+        let Some(pending) = self.page_pending.get(&site).cloned() else {
+            return;
+        };
+        if pending.peer != peer {
+            return;
+        }
+        let Ok(block) = BlockId::from_hex(&ingest.block) else {
+            return;
+        };
+        if pending.block != Some(block) && pending.block.is_some() {
+            return;
+        }
+        self.page_pending.remove(&site);
+        self.emit_page_fetch_progress(
+            &site,
+            peer,
+            "verified",
+            Some(&ingest.block),
+            pending.path.as_ref().map(PagePath::as_str),
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Send one `MessageKind::Control` flow-C request to a peer.
+    fn send_page_control(&mut self, peer: NodeId, text: String, now: u64) -> Result<()> {
+        let app = AppMessage {
+            id: self.new_msg_id(),
+            kind: MessageKind::Control,
+            sent_at_ms: now,
+            text: Some(text),
+            reply_to: None,
+            thread: None,
+            attachment: None,
+            position: None,
+            telemetry: None,
+            sender: None,
+            signature: None,
+        };
+        let processed = self.engine.send_message(Target::Direct(peer), app, now)?;
+        self.transmit(&processed, None);
+        Ok(())
+    }
+
+    /// Serve a cached manifest/block to a peer (flow C server rules: rate-limited, cached-only,
+    /// public sites only, never a proxy).
+    fn handle_page_request(&mut self, peer: NodeId, request: PageRequest, now: u64) {
+        if !self.page_request_limiter.allow(peer, now) {
+            tracing::debug!(%peer, "dropping rate-limited flow-C page request");
+            return;
+        }
+        let response = match request {
+            PageRequest::Root(site) => self.pages.serveable_manifest(&site).map(|bytes| {
+                (
+                    openmesh_core::pages::MIME_PAGE_MANIFEST_CBOR.to_string(),
+                    bytes,
+                )
+            }),
+            PageRequest::Block(block) => self.pages.serveable_block(&block),
+        };
+        let Some((mime, bytes)) = response else {
+            tracing::debug!(%peer, "flow-C page request missed the local cache (silent)");
+            return;
+        };
+        let msg_id = self.new_msg_id();
+        let res_id = self.fresh_resource_id();
+        match self.engine.send_resource(
+            Target::Direct(peer),
+            msg_id,
+            res_id,
+            ResourceKind::Attachment,
+            &mime,
+            &bytes,
+            now,
+        ) {
+            Ok(processed) => {
+                self.transmit(&processed, None);
+                tracing::debug!(
+                    %peer,
+                    mime = %mime,
+                    bytes = bytes.len(),
+                    "served cached page block over flow C"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%peer, error = %error, "failed to send flow-C page response");
+            }
+        }
+    }
+
+    /// Send queued follow-up requests whose rate-limit delay has elapsed.
+    fn advance_page_fetches(&mut self, now: u64) {
+        let due: Vec<String> = self
+            .page_pending
+            .iter()
+            .filter(|(_, pending)| {
+                !pending.sent && pending.block.is_some() && pending.not_before_ms <= now
+            })
+            .map(|(site, _)| site.clone())
+            .collect();
+        for site in due {
+            self.send_pending_page_block(&site, now);
+        }
+    }
+
+    /// Expire flow-C requests after 20 s and tell clients there was no answer.
+    fn expire_page_fetches(&mut self, now: u64) {
+        let expired: Vec<(String, PendingPageFetch)> = self
+            .page_pending
+            .iter()
+            .filter(|(_, pending)| {
+                now.saturating_sub(pending.requested_ms) >= PAGE_FETCH_TIMEOUT_MS
+            })
+            .map(|(site, pending)| (site.clone(), pending.clone()))
+            .collect();
+        for (site, pending) in expired {
+            self.page_pending.remove(&site);
+            let block = pending.block.map(|block| block.to_hex());
+            self.emit_page_fetch_progress(
+                &site,
+                pending.peer,
+                "timeout",
+                block.as_deref(),
+                pending.path.as_ref().map(PagePath::as_str),
+                None,
+                None,
+                Some("no_answer"),
+            );
+        }
+    }
+
+    async fn cmd_page_fetch(
+        &mut self,
+        id: Option<&str>,
+        site: SiteKey,
+        path: Option<PagePath>,
+        peer: NodeId,
+        reply: &mpsc::UnboundedSender<Arc<str>>,
+        now: u64,
+    ) -> Result<()> {
+        if self.peer_identity(peer).is_none() {
+            reply_error(
+                reply,
+                id,
+                "unknown_peer",
+                "no identity for peer; wait for an announce or add a contact",
+            );
+            return Ok(());
+        }
+        let site_hex = site.to_hex();
+        if !self.page_pending.contains_key(&site_hex)
+            && self.page_pending.len() >= self.pages.config().max_sites
+        {
+            reply_error(
+                reply,
+                id,
+                "too_many_requests",
+                "too many outstanding page fetches; try again later",
+            );
+            return Ok(());
+        }
+        if let Some(pending) = self.page_pending.get(&site_hex) {
+            if now.saturating_sub(pending.requested_ms) < PAGE_FETCH_TIMEOUT_MS {
+                reply_error(
+                    reply,
+                    id,
+                    "fetch_in_progress",
+                    "a page request for this site is already outstanding",
+                );
+                return Ok(());
+            }
+            self.page_pending.remove(&site_hex);
+        }
+        let mut request_block = None;
+        if let Some(path) = path.as_ref() {
+            match self.pages.page_read(&site, Some(path)) {
+                Ok(PageRead::Found(_)) => {
+                    self.send_reply(
+                        reply,
+                        "page_fetch",
+                        id,
+                        serde_json::json!({
+                            "requested": false,
+                            "cached": true,
+                            "site": site_hex,
+                            "path": path.as_str(),
+                        }),
+                    );
+                    return Ok(());
+                }
+                Ok(PageRead::BlockMissing(page)) => match BlockId::from_hex(&page.block) {
+                    Ok(block) => request_block = Some(block),
+                    Err(error) => {
+                        reply_error(reply, id, "internal", &error.to_string());
+                        return Ok(());
+                    }
+                },
+                Ok(PageRead::UnknownSite) => {}
+                Ok(PageRead::UnknownPage) => {
+                    reply_error(reply, id, "not_found", "this site has no such page");
+                    return Ok(());
+                }
+                Err(error) => {
+                    reply_error(reply, id, error.code(), &error.to_string());
+                    return Ok(());
+                }
+            }
+        }
+        let (text, kind, block_hex) = match request_block {
+            Some(block) => (block_request_text(&block), "block", Some(block.to_hex())),
+            None => (root_request_text(&site), "manifest", None),
+        };
+        if let Err(error) = self.send_page_control(peer, text, now) {
+            reply_error(reply, id, "internal", &error.to_string());
+            return Ok(());
+        }
+        self.page_pending.insert(
+            site_hex.clone(),
+            PendingPageFetch {
+                peer,
+                block: request_block,
+                path: path.clone(),
+                requested_ms: now,
+                not_before_ms: now,
+                sent: true,
+            },
+        );
+        self.emit_page_fetch_progress(
+            &site_hex,
+            peer,
+            "requested",
+            block_hex.as_deref(),
+            path.as_ref().map(PagePath::as_str),
+            None,
+            None,
+            None,
+        );
+        self.send_reply(
+            reply,
+            "page_fetch",
+            id,
+            serde_json::json!({
+                "requested": true,
+                "cached": false,
+                "site": site_hex,
+                "peer": peer.to_hex(),
+                "kind": kind,
+                "block": block_hex,
+                "path": path.as_ref().map(PagePath::as_str),
+            }),
+        );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Application commands
     // -----------------------------------------------------------------------------------------
 
@@ -961,6 +1602,10 @@ impl CoreRuntime {
                 self.cmd_set_config(id.as_deref(), value, &reply, now).await
             }
             CommandKind::Announce => self.cmd_announce(now).await,
+            CommandKind::PageFetch { site, path, peer } => {
+                self.cmd_page_fetch(id.as_deref(), site, path, peer, &reply, now)
+                    .await
+            }
             CommandKind::GatewayInbound(data) => {
                 self.cmd_gateway_inbound(id.as_deref(), data, &reply, now)
                     .await
@@ -2025,6 +2670,8 @@ impl CoreRuntime {
         // attachment payload files are removed separately.
         let counts = self.store.clear_all()?;
         let _ = self.attachments.clear_files().await?;
+        // The page store is part of user data: a confirmed factory reset clears it too.
+        self.pages.clear(now)?;
         self.outgoing_resources.clear();
         self.incoming_resources.clear();
         self.pending_resources.clear();
@@ -2158,6 +2805,20 @@ impl CoreRuntime {
             }
             if let Some(v) = features.get("position_sharing").and_then(|v| v.as_bool()) {
                 config.position_sharing = v;
+            }
+        }
+        if let Some(pages) = object.get("pages").and_then(|v| v.as_object()) {
+            if let Some(value) = pages.get("max_bytes").and_then(|v| v.as_u64()) {
+                config.pages_max_bytes = value.max(1);
+            }
+            if let Some(value) = pages.get("per_site_bytes").and_then(|v| v.as_u64()) {
+                config.pages_per_site_bytes = value.max(1);
+            }
+            if let Some(value) = pages.get("max_sites").and_then(|v| v.as_u64()) {
+                config.pages_max_sites = (value as usize).max(1);
+            }
+            if let Some(value) = pages.get("cache_private").and_then(|v| v.as_bool()) {
+                config.pages_cache_private = value;
             }
         }
         if let Some(position) = object.get("position") {
@@ -2313,6 +2974,9 @@ impl CoreRuntime {
     pub async fn tick(&mut self, now: u64) {
         let processed = self.engine.tick(now);
         self.process(processed, now).await;
+        self.advance_page_fetches(now);
+        self.expire_page_fetches(now);
+        self.page_request_limiter.prune(now);
         // Low-rate frame/ACK counters for the controlled `--log debug` ACK-uplink diagnosis.
         let stats = self.engine.stats();
         tracing::debug!(

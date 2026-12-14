@@ -25,6 +25,7 @@ pub mod help;
 pub mod http;
 pub mod json;
 pub mod mcp;
+pub mod pages;
 pub mod runtime;
 pub mod setup;
 pub mod store;
@@ -44,6 +45,7 @@ use openmesh_core::{Engine, Identity, util};
 use attachments::AttachmentStore;
 use http::HttpState;
 use json::{NodeSelfJson, RadioJson, StoreCountsJson};
+use pages::{PageRequestLimiter, PageStore};
 use runtime::{CoreRuntime, EngineInput, RuntimeConfig, Shared, Snapshot};
 use store::Store;
 use transport::TransportHandle;
@@ -186,6 +188,11 @@ impl Bridge {
         let (commands_tx, commands_rx) = mpsc::channel::<EngineInput>(1024);
         let (inbound_tx, inbound_rx) = mpsc::channel::<transport::Inbound>(1024);
         let (events, _) = broadcast::channel::<Arc<str>>(1024);
+        let pages = Arc::new(PageStore::open(
+            &options.data_dir,
+            config.page_store_config(),
+            Some(events.clone()),
+        )?);
         let snapshot = Arc::new(RwLock::new(Snapshot::default()));
         // Bind the local API early so the backbone setup payload reports the real port even when
         // `--listen 127.0.0.1:0` was requested.
@@ -361,6 +368,7 @@ impl Bridge {
             snapshot: snapshot.clone(),
             store: store.clone(),
             attachments: attachments.clone(),
+            pages: pages.clone(),
             events: events.clone(),
             commands: commands_tx.clone(),
             started_at_ms,
@@ -377,6 +385,7 @@ impl Bridge {
                 engine,
                 store.clone(),
                 attachments.clone(),
+                pages.clone(),
                 snapshot.clone(),
                 events.clone(),
                 config.clone(),
@@ -504,6 +513,7 @@ async fn core_task(
     engine: Engine,
     store: Arc<Store>,
     attachments: Arc<AttachmentStore>,
+    pages: Arc<PageStore>,
     snapshot: Arc<RwLock<Snapshot>>,
     events: broadcast::Sender<Arc<str>>,
     config: RuntimeConfig,
@@ -520,6 +530,7 @@ async fn core_task(
         engine,
         store,
         attachments,
+        pages,
         snapshot,
         events,
         config,
@@ -535,6 +546,8 @@ async fn core_task(
         backbone_envelopes,
         gateways,
         gateway_echo: std::collections::HashSet::new(),
+        page_pending: std::collections::HashMap::new(),
+        page_request_limiter: PageRequestLimiter::new(),
         identity_seed_path,
         shutdown: shutdown.clone(),
     };

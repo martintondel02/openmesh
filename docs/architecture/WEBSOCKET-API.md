@@ -59,7 +59,9 @@ Errors are always:
 ```
 
 Error codes: `bad_request`, `unauthorized`, `unknown_peer`, `not_found`, `too_large`,
-`radio_busy`, `internal`.
+`radio_busy`, `internal`. The page routes add `conflict` (manifest rollback or same-version
+equivocation), `fetch_in_progress`, `too_many_requests`, `block_missing` and
+`confirmation_required` (missing explicit confirm).
 
 ---
 
@@ -81,7 +83,7 @@ when a new `hello` arrives.
             "public_key": null },
   "radios": [ { "id": "sim0", "kind": "sim", "label": "Simulator", "connected": true,
                 "state": "virtual", "profile": "MEDIUM_FAST", "region": "EU868" } ],
-  "features": ["images","voice","map","groups","store_forward"],
+  "features": ["images","voice","map","groups","store_forward","pages"],
   "store": { "messages": 0, "contacts": 0, "channels": 0 }
 } }
 ```
@@ -266,6 +268,67 @@ privacy; anyone with the app can read/write; do not offer leave/delete).
 } }
 ```
 
+### 3.15 `page_site`
+
+Emitted when a signed OMPage site version is stored or updated (`POST /api/pages/publish`, a
+page-MIME resource from flow B/C, or a block arriving for a cached site). Data is manifest metadata
+only — **never page text**:
+
+```json
+{ "v":1, "type":"page_site", "data": {
+  "site": "9f49439e…", "version": 7, "index": "index",
+  "body_hash": "d5a94ec4…", "updated_ms": 1767225600000, "channel": null,
+  "pages": [ { "path":"index", "title":"Trail notes",
+               "block":"1a5533e8…", "size":314,
+               "mime":"application/openmesh-page+cbor",
+               "diagnostics":{"unsupported_blocks":0,"blocked_links":[]} } ],
+  "assets": [], "envelope_size": 567, "bytes": 1794,
+  "private": false, "pinned": true, "last_used_ms": 1767225600000,
+  "stored_at_ms": 1767225600000, "source": "publish"
+} }
+```
+
+`private:true` sites are session-only unless `pages.cache_private` is enabled. `pinned:true`
+marks a locally published/author site. Reader diagnostics (`unsupported_blocks`, `blocked_links`,
+`parse_error`) never fail a page.
+
+### 3.16 `page_fetch_progress`
+
+Flow-C pull progress (pages.md §6.3): emitted by the bridge acting as a client after an explicit
+`?fetch=1&peer=<node-id>` request. `stage` is `requested`, `verified`, `failed` or `timeout`;
+`error` is a stable code (`no_answer`, `not_found`, `bad_request`, `too_large`, …), never page
+content. The response resource id is chosen by the serving peer, so progress is per
+manifest/block, not per 180-byte chunk.
+
+```json
+{ "v":1, "type":"page_fetch_progress", "data": {
+  "site": "9f49439e…", "peer": "a16d6314…", "stage": "requested",
+  "block": "1a5533e8…", "path": "index", "version": 7,
+  "bytes": null, "error": null
+} }
+```
+
+Flow-C requests are `MessageKind::Control` app messages (`"OM/page/1 root <site>"` /
+`"OM/page/1 block <block>"`), not a new frame type. The bridge never shows `control` text as a
+chat message; serving is rate-limited to 1 request/s and 60 requests/min per sender, answers only
+blocks it already has, and is on for public/served sites and off for private sites. Clients time
+out after 20 s.
+
+### 3.17 `page_cache`
+
+Page-store accounting after any cache mutation (publish, resource ingest, LRU eviction, clear).
+Same shape as `GET /api/pages/cache`; metadata only.
+
+```json
+{ "v":1, "type":"page_cache", "data": {
+  "bytes": 1794, "manifest_bytes": 567, "sites": 1, "blocks": 5,
+  "max_bytes": 67108864, "per_site_bytes": 1048576, "max_sites": 1024,
+  "cache_private": false, "evictions": 0, "evicted_bytes": 0,
+  "recent_evictions": [],
+  "session_private": { "sites": 0, "blocks": 0, "bytes": 0 }
+} }
+```
+
 ---
 
 ## 4. Client → server commands
@@ -387,6 +450,12 @@ address, and is not returned by the API.
 | GET | `/api/contacts` | Contacts. |
 | GET | `/api/attachments/:id` | Raw bytes with `Content-Type` from the stored metadata. |
 | POST | `/api/attachments` | Raw body upload (`Content-Type` required, `X-OpenMesh-Filename` optional). Returns `{ "id": "att_…", "size": n, "sha256": "…" }`. Max 32 MiB. |
+| POST | `/api/pages/publish` | Publish a signed OMPage bundle (JSON; `confirm:true`). Verifies signature and every block hash before storing; `409` for rollback/equivocation, `413` for oversize. |
+| GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. |
+| GET | `/api/pages/sites/:key` | Cached site metadata, page list, MIME and reader diagnostics. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest (flow C, `202`). |
+| GET | `/api/pages/sites/:key/page?path=<page-path>` | Exact page document bytes with its page MIME; omit `path` for the manifest index. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest/block (`202`). |
+| GET | `/api/pages/cache` | Page-store bytes/sites/blocks, quotas, LRU evictions and session-private accounting. |
+| DELETE | `/api/pages/cache` | Clear the page store; requires `{"confirm":true}` (or `?confirm=true`). |
 | GET | `/api/events` | Server-Sent Events stream (optional convenience; WS preferred). |
 | GET | `/` | Serves the built web app (`apps/web/dist`) when present. |
 | GET | `/api/gateways` | Webhook gateway connectors with redacted config + delivery/inbound status. |
@@ -442,6 +511,29 @@ unauthorized` without a valid token; `400` for malformed JSON or a wrong/missing
 internal` if the wipe/recreate fails. The reset is recorded as one authenticated activity entry
 after the log is cleared (request bodies/PSKs are never logged). Backbone links are not restarted
 by this call; restart the bridge to complete identity rotation for configured backbone peers.
+
+### 5.2 OpenWeb page bundles (v0.8)
+
+The REST publish body is JSON (base64 is a loopback-API rendering, never an on-air format):
+
+```json
+{ "confirm": true,
+  "manifest": "<base64 canonical ManifestEnvelope>",
+  "blocks": { "<64-hex block id>": "<base64 exact block bytes>" },
+  "public": true,
+  "pinned": true }
+```
+
+Every referenced page/asset block is required; extra unreferenced blocks are ignored. The bridge
+derives the site key from the signed body, verifies the Ed25519 manifest signature and each
+SHA-256 block hash, then stores the envelope and blocks atomically. Page documents are served as
+`application/openmesh-page+cbor` or `+json`; they are data, never inline active content.
+`public:false` marks a private site (session-only by default), and `pinned:true` is the author-site
+LRU exemption (up to 25 % of the quota). `GET /api/pages/sites/:key/page` returns `400` for an
+invalid path/key, `404` for an unknown site/page or missing block, and `413` for oversize publish
+bodies or quota violations. A request with `fetch=1` for an uncached site/page returns `202`
+`{ "requested": true, "kind": "manifest"|"block", … }` and reports progress through
+`page_fetch_progress`.
 
 ---
 

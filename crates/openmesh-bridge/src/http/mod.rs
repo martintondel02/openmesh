@@ -21,9 +21,11 @@ use crate::activity::{self, ActivityLog};
 use crate::attachments::{MAX_ATTACHMENT_BYTES, validate_mime};
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
+use crate::pages::{MAX_PUBLISH_BODY_BYTES, PageError, PageRead};
 use crate::runtime::{self, CommandError, CommandKind, Shared};
 use crate::store::Store;
 use crate::transport::backbone::BackboneManager;
+use openmesh_core::pages::{BlockId, PagePath, SiteKey};
 
 use serde_json::Value;
 
@@ -126,11 +128,14 @@ impl HttpResponse {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         426 => "Upgrade Required",
@@ -193,7 +198,7 @@ async fn handle_connection(
         REQUEST_READ_TIMEOUT,
         read_request(
             &mut stream,
-            MAX_HEADER_BYTES + MAX_ATTACHMENT_BYTES + MAX_JSON_BODY,
+            MAX_HEADER_BYTES + MAX_ATTACHMENT_BYTES.max(MAX_PUBLISH_BODY_BYTES) + MAX_JSON_BODY,
         ),
     )
     .await;
@@ -608,6 +613,23 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
                 .await;
             HttpResponse::json(outcome.status, outcome.body)
         }
+        // --- OpenWeb pages (docs/design/pages.md §8/§10.3) --------------------------------
+        ("POST", "/api/pages/publish") => publish_pages(request, state).await,
+        ("GET", "/api/pages/sites") => match state.shared.pages.list_sites() {
+            Ok(sites) => HttpResponse::json(200, serde_json::json!({ "sites": sites })),
+            Err(e) => page_error_response(e),
+        },
+        ("GET", _) if path.starts_with("/api/pages/sites/") => {
+            page_site_route(request, state).await
+        }
+        ("GET", "/api/pages/cache") => match state.shared.pages.cache_report() {
+            Ok(report) => HttpResponse::json(
+                200,
+                serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(e) => page_error_response(e),
+        },
+        ("DELETE", "/api/pages/cache") => clear_pages_cache(request, state),
         // --- v0.3.0: AI-native + help surface (AI-NATIVE.md, ux-help-system.md §5) ---------
         ("GET", "/api/help") => HttpResponse::json(200, crate::help::index_value()),
         ("GET", _) if path.starts_with("/api/help/") => {
@@ -916,7 +938,8 @@ fn command_error_response(error: CommandError) -> HttpResponse {
     let status = match error.code.as_str() {
         "bad_request" => 400,
         "not_found" | "unknown_peer" => 404,
-        "radio_busy" => 409,
+        "radio_busy" | "fetch_in_progress" => 409,
+        "too_many_requests" => 429,
         "unavailable" | "timeout" => 503,
         // Regulatory gating and profile/region legality are validation failures (contract §2.3).
         _ if regulatory || error.code == "profile_not_allowed_in_region" => 422,
@@ -1012,6 +1035,10 @@ fn summarize_activity(request: &HttpRequest) -> String {
             request.body.len(),
             request.header("content-type").unwrap_or("unknown")
         ),
+        ("POST", "/api/pages/publish") => {
+            format!("publish page bundle ({} bytes)", request.body.len())
+        }
+        ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
         ("POST", "/api/admin/reset") => {
@@ -1179,6 +1206,290 @@ async fn upload_attachment(request: &HttpRequest, state: &Arc<HttpState>) -> Htt
     }
 }
 
+fn default_true_json() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+struct PagePublishBody {
+    #[serde(default)]
+    confirm: bool,
+    manifest: String,
+    #[serde(default)]
+    blocks: HashMap<String, String>,
+    #[serde(default = "default_true_json")]
+    public: bool,
+    #[serde(default = "default_true_json")]
+    pinned: bool,
+}
+
+fn page_error_response(error: PageError) -> HttpResponse {
+    HttpResponse::json(
+        error.status(),
+        serde_json::json!({
+            "error": error.code(),
+            "code": error.code(),
+            "message": error.to_string(),
+            "help_topic": "getting-started",
+        }),
+    )
+}
+
+fn confirmation_required(message: &str) -> HttpResponse {
+    HttpResponse::json(
+        400,
+        serde_json::json!({
+            "error": "confirmation_required",
+            "code": "confirmation_required",
+            "message": message,
+            "help_topic": "getting-started",
+        }),
+    )
+}
+
+fn fetch_requested(request: &HttpRequest) -> bool {
+    request
+        .query_param("fetch")
+        .map(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn fetch_peer(request: &HttpRequest) -> Result<openmesh_core::NodeId, HttpResponse> {
+    request
+        .query_param("peer")
+        .and_then(parse_node_id)
+        .ok_or_else(|| {
+            HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "bad_request",
+                    "code": "bad_request",
+                    "message": "fetch requires a valid ?peer=<node-id> parameter",
+                    "help_topic": "getting-started",
+                }),
+            )
+        })
+}
+
+async fn publish_pages(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_PUBLISH_BODY_BYTES {
+        return HttpResponse::error(413, "too_large");
+    }
+    let body: PagePublishBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(&format!("invalid publish body: {error}")),
+    };
+    if !body.confirm {
+        return confirmation_required("confirm must be true to publish a page bundle");
+    }
+    let Some(envelope) = crate::json::b64_decode(&body.manifest) else {
+        return bad_request("manifest must be base64 of the canonical manifest envelope");
+    };
+    let mut blocks = Vec::with_capacity(body.blocks.len());
+    for (key, encoded) in &body.blocks {
+        let Ok(block) = BlockId::from_hex(key.trim()) else {
+            return bad_request("block keys must be 64 hex characters");
+        };
+        let Some(bytes) = crate::json::b64_decode(encoded) else {
+            return bad_request("block values must be base64");
+        };
+        blocks.push((block, bytes));
+    }
+    match state.shared.pages.publish_bundle(
+        &envelope,
+        blocks,
+        body.public,
+        body.pinned,
+        openmesh_core::util::now_ms(),
+    ) {
+        Ok(outcome) => HttpResponse::json(
+            200,
+            serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+        ),
+        Err(error) => page_error_response(error),
+    }
+}
+
+async fn page_site_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    let path = request.path.as_str();
+    let rest = match path.strip_prefix("/api/pages/sites/") {
+        Some(rest) => rest,
+        None => return HttpResponse::error(404, "not_found"),
+    };
+    let (key, page_route) = match rest.strip_suffix("/page") {
+        Some(key) => (key, true),
+        None => (rest, false),
+    };
+    if key.is_empty() || key.contains('/') {
+        return bad_request("site key must be one path segment");
+    }
+    let site = match SiteKey::from_hex(key) {
+        Ok(site) => site,
+        Err(error) => return page_error_response(PageError::BadRequest(error.to_string())),
+    };
+    if page_route {
+        page_content_route(request, state, site).await
+    } else {
+        site_detail_route(request, state, site).await
+    }
+}
+
+async fn site_detail_route(
+    request: &HttpRequest,
+    state: &Arc<HttpState>,
+    site: SiteKey,
+) -> HttpResponse {
+    match state.shared.pages.site_detail(&site) {
+        Ok(Some(detail)) => HttpResponse::json(
+            200,
+            serde_json::to_value(detail).unwrap_or_else(|_| serde_json::json!({})),
+        ),
+        Ok(None) if fetch_requested(request) => {
+            let peer = match fetch_peer(request) {
+                Ok(peer) => peer,
+                Err(response) => return response,
+            };
+            match runtime::run_command(
+                &state.shared,
+                CommandKind::PageFetch {
+                    site,
+                    path: None,
+                    peer,
+                },
+            )
+            .await
+            {
+                Ok(value) => HttpResponse::json(202, value),
+                Err(error) => command_error_response(error),
+            }
+        }
+        Ok(None) => HttpResponse::json(
+            404,
+            serde_json::json!({ "error": "not_found", "message": "unknown site" }),
+        ),
+        Err(error) => page_error_response(error),
+    }
+}
+
+async fn page_content_route(
+    request: &HttpRequest,
+    state: &Arc<HttpState>,
+    site: SiteKey,
+) -> HttpResponse {
+    let path = match request.query_param("path") {
+        Some(raw) => match PagePath::parse(raw) {
+            Ok(path) => Some(path),
+            Err(error) => return page_error_response(PageError::BadRequest(error.to_string())),
+        },
+        None => None,
+    };
+    match state.shared.pages.page_read(&site, path.as_ref()) {
+        Ok(PageRead::Found(content)) => page_content_response(content),
+        Ok(PageRead::UnknownPage) => HttpResponse::json(
+            404,
+            serde_json::json!({ "error": "not_found", "message": "unknown page path" }),
+        ),
+        Ok(PageRead::UnknownSite) | Ok(PageRead::BlockMissing(_)) if fetch_requested(request) => {
+            let peer = match fetch_peer(request) {
+                Ok(peer) => peer,
+                Err(response) => return response,
+            };
+            let request_path = path.or_else(|| PagePath::parse("index").ok());
+            match runtime::run_command(
+                &state.shared,
+                CommandKind::PageFetch {
+                    site,
+                    path: request_path,
+                    peer,
+                },
+            )
+            .await
+            {
+                Ok(value) => HttpResponse::json(202, value),
+                Err(error) => command_error_response(error),
+            }
+        }
+        Ok(PageRead::UnknownSite) => HttpResponse::json(
+            404,
+            serde_json::json!({ "error": "not_found", "message": "unknown site" }),
+        ),
+        Ok(PageRead::BlockMissing(page)) => HttpResponse::json(
+            404,
+            serde_json::json!({
+                "error": "not_found",
+                "code": "block_missing",
+                "message": "the page block is not cached on this bridge",
+                "page": page,
+            }),
+        ),
+        Err(error) => page_error_response(error),
+    }
+}
+
+fn page_content_response(content: crate::pages::PageContent) -> HttpResponse {
+    let mut response = HttpResponse::bytes(200, content.mime, content.bytes);
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Site".to_string(), content.site));
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Page".to_string(), content.path));
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Block".to_string(), content.block));
+    response.extra_headers.push((
+        "X-OpenMesh-Version".to_string(),
+        content.version.to_string(),
+    ));
+    // Page documents are data, never active content from the bridge origin.
+    response
+        .extra_headers
+        .push(("Content-Disposition".to_string(), "attachment".to_string()));
+    response
+}
+
+fn clear_pages_cache(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    let confirmed = if request.body.is_empty() {
+        request
+            .query_param("confirm")
+            .map(|value| {
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value == "CLEAR"
+                    || value == "WIPE"
+            })
+            .unwrap_or(false)
+    } else {
+        match parse_json_body(request) {
+            Ok(body) => body
+                .get("confirm")
+                .map(|value| {
+                    value.as_bool() == Some(true)
+                        || value.as_str() == Some("CLEAR")
+                        || value.as_str() == Some("WIPE")
+                })
+                .unwrap_or(false),
+            Err(response) => return response,
+        }
+    };
+    if !confirmed {
+        return confirmation_required("confirm must be true to clear the page cache");
+    }
+    match state.shared.pages.clear(openmesh_core::util::now_ms()) {
+        Ok(report) => {
+            let mut value = serde_json::to_value(report)
+                .unwrap_or_else(|_| serde_json::json!({ "cleared": true }));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("cleared".into(), serde_json::json!(true));
+            }
+            HttpResponse::json(200, value)
+        }
+        Err(error) => page_error_response(error),
+    }
+}
+
 async fn serve_static(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
     let Some(root) = state.web_root.as_ref() else {
         if request.path == "/" {
@@ -1337,10 +1648,10 @@ async fn read_request(
                         .unwrap_or(0);
                     // Reject oversized bodies before buffering them: only the attachment upload
                     // route may carry more than the JSON limit.
-                    let body_cap = if target.split('?').next() == Some("/api/attachments") {
-                        MAX_ATTACHMENT_BYTES
-                    } else {
-                        MAX_JSON_BODY
+                    let body_cap = match target.split('?').next() {
+                        Some("/api/attachments") => MAX_ATTACHMENT_BYTES,
+                        Some("/api/pages/publish") => MAX_PUBLISH_BODY_BYTES,
+                        _ => MAX_JSON_BODY,
                     };
                     if content_length > body_cap
                         || content_length > max_total

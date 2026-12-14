@@ -4,7 +4,7 @@
     "title": "OpenMesh Bridge API",
     "version": "0.7.2",
     "summary": "Local REST control API for an OpenMesh bridge (v0.7.2, hardening + Public Mesh).",
-    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).\n\nv0.7.2 ships the post-v0.7.1 audit hardening (identity seed at rest, bounded HTTP/TCP/MCP resources, secret redaction), the Public Mesh channel with a confirmed factory reset, and the AVIF/WebP image tiers.",
+    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).\n\nv0.7.2 ships the post-v0.7.1 audit hardening (identity seed at rest, bounded HTTP/TCP/MCP resources, secret redaction), the Public Mesh channel with a confirmed factory reset, and the AVIF/WebP image tiers.\n\nv0.8 adds the OpenWeb page surface (`/api/pages/*`): token-authenticated, confirm-gated publish of signed OMPage bundles, cached site/page reads, cache accounting/clearing and explicit flow-C pulls (`?fetch=1&peer=<node-id>`). The OMP/1 wire format and `protocol/vectors/` are unchanged.",
     "license": {
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
@@ -77,6 +77,10 @@
     {
       "name": "admin",
       "description": "Destructive, explicitly confirmed administration endpoints."
+    },
+    {
+      "name": "pages",
+      "description": "OpenWeb / OMPage v1 signed page bundles, cached reads and the page-store cache (docs/design/pages.md §8–§10)."
     }
   ],
   "components": {
@@ -3327,6 +3331,480 @@
             "public": true
           }
         }
+      },
+      "PageDiagnostics": {
+        "type": "object",
+        "description": "Reader diagnostics for one page document (metadata only).",
+        "properties": {
+          "unsupported_blocks": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unknown block types skipped by the reader (never a page failure)."
+          },
+          "blocked_links": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Indices of link blocks with blocked non-`om:` targets (rendered, not navigated)."
+          },
+          "parse_error": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Decoder error when the hash verified but the document did not decode."
+          }
+        }
+      },
+      "PageSummary": {
+        "type": "object",
+        "required": [
+          "path",
+          "title",
+          "block",
+          "size",
+          "available",
+          "diagnostics"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "block": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mime": {
+            "type": "string",
+            "description": "Transport MIME once the block is cached."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether the block is cached and readable."
+          },
+          "diagnostics": {
+            "$ref": "#/components/schemas/PageDiagnostics"
+          }
+        }
+      },
+      "PageAsset": {
+        "type": "object",
+        "required": [
+          "block",
+          "mime",
+          "size"
+        ],
+        "properties": {
+          "block": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "PageSiteSummary": {
+        "type": "object",
+        "required": [
+          "site",
+          "version",
+          "index",
+          "updated_ms",
+          "pages",
+          "blocks",
+          "bytes",
+          "private",
+          "pinned",
+          "last_used_ms",
+          "persisted"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "index": {
+            "type": "string"
+          },
+          "updated_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Author-asserted, display only."
+          },
+          "pages": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "last_used_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "persisted": {
+            "type": "boolean",
+            "description": "False for session-only private sites."
+          }
+        }
+      },
+      "PageSiteList": {
+        "type": "object",
+        "required": [
+          "sites"
+        ],
+        "properties": {
+          "sites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageSiteSummary"
+            }
+          }
+        }
+      },
+      "PageSiteDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PageSiteSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "manifest_bytes",
+              "pages",
+              "assets"
+            ],
+            "properties": {
+              "channel": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{16}$",
+                "description": "Optional home-channel hint from the signed manifest."
+              },
+              "manifest_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "pages": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PageSummary"
+                }
+              },
+              "assets": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PageAsset"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "PagesPublishRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "manifest"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Explicit confirmation for this write."
+          },
+          "manifest": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Canonical CBOR manifest envelope `{body:bstr,sig:bstr(64)}`."
+          },
+          "blocks": {
+            "type": "object",
+            "description": "Base64 block bytes keyed by lowercase SHA-256 block id. Every referenced page/asset block is required; unreferenced blocks are ignored.",
+            "additionalProperties": {
+              "type": "string",
+              "contentEncoding": "base64"
+            }
+          },
+          "public": {
+            "type": "boolean",
+            "default": true,
+            "description": "Serve the site to peers and persist it. `false` is private (session-only unless `pages.cache_private`)."
+          },
+          "pinned": {
+            "type": "boolean",
+            "default": true,
+            "description": "Author/pinned site: exempt from LRU eviction up to 25% of the global quota."
+          }
+        }
+      },
+      "PagesPublishResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "site",
+          "version",
+          "index",
+          "private",
+          "persisted",
+          "unchanged",
+          "pages",
+          "blocks",
+          "bytes",
+          "evicted",
+          "ignored_blocks"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "index": {
+            "type": "string"
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "persisted": {
+            "type": "boolean"
+          },
+          "unchanged": {
+            "type": "boolean"
+          },
+          "pages": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evicted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ignored_blocks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PageFetchResult": {
+        "type": "object",
+        "required": [
+          "requested",
+          "cached",
+          "site"
+        ],
+        "properties": {
+          "requested": {
+            "type": "boolean"
+          },
+          "cached": {
+            "type": "boolean"
+          },
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "peer": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "manifest",
+              "block"
+            ]
+          },
+          "block": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "PageEviction": {
+        "type": "object",
+        "required": [
+          "site",
+          "bytes",
+          "reason",
+          "at_ms"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "lru",
+              "site_limit"
+            ]
+          },
+          "at_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "PageSessionReport": {
+        "type": "object",
+        "required": [
+          "sites",
+          "blocks",
+          "bytes"
+        ],
+        "properties": {
+          "sites": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "PageCacheReport": {
+        "type": "object",
+        "required": [
+          "bytes",
+          "manifest_bytes",
+          "sites",
+          "blocks",
+          "max_bytes",
+          "per_site_bytes",
+          "max_sites",
+          "cache_private",
+          "evictions",
+          "evicted_bytes",
+          "recent_evictions",
+          "session_private"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "manifest_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sites": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "per_site_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "max_sites": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "cache_private": {
+            "type": "boolean"
+          },
+          "evictions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evicted_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "recent_evictions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageEviction"
+            }
+          },
+          "session_private": {
+            "$ref": "#/components/schemas/PageSessionReport"
+          }
+        }
+      },
+      "PageClearResult": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PageCacheReport"
+          },
+          {
+            "type": "object",
+            "required": [
+              "cleared"
+            ],
+            "properties": {
+              "cleared": {
+                "type": "boolean",
+                "const": true
+              }
+            }
+          }
+        ]
       }
     }
   },
@@ -6866,6 +7344,450 @@
                 "example": {
                   "error": "internal",
                   "message": "…"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/publish": {
+      "post": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Publish a signed OMPage bundle",
+        "description": "Upload the canonical manifest envelope and every referenced block. The bridge verifies the Ed25519 manifest signature and each SHA-256 block hash before storing anything, rejects rollbacks and same-version equivocation, and applies the page-store quotas (64 MiB global, 1 MiB per site, LRU, 1 024 sites). `confirm` must be `true`. A private bundle (`public:false`) is session-only unless `pages.cache_private` is enabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PagesPublishRequest"
+              },
+              "example": {
+                "confirm": true,
+                "manifest": "q2Jib2R5W...",
+                "blocks": {
+                  "1a5533e856e9867fe97e78aff15cb46bcd671e93754ac098f8123286bcab8224": "o2J2AW..."
+                },
+                "public": true,
+                "pinned": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored or already cached bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagesPublishResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed bundle, missing confirmation or failed signature/hash verification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Manifest rollback or same-version equivocation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Bundle or body exceeds the page-store/HTTP limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/sites": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "List cached page sites",
+        "description": "Every durable cached site plus session-only private sites. Newest `last_used_ms` first.",
+        "responses": {
+          "200": {
+            "description": "Cached sites",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageSiteList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/sites/{key}": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Cached site metadata and page list",
+        "description": "Returns the verified manifest metadata and every page entry with availability and reader diagnostics. Add `?fetch=1&peer=<node-id>` to explicitly request an uncached site manifest from a known mesh peer (flow C; 20 s timeout, one request per site).",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "Full 64-hex Ed25519 site key",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "fetch",
+            "in": "query",
+            "required": false,
+            "description": "Explicit flow-C pull when the site is not cached",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "peer",
+            "in": "query",
+            "required": false,
+            "description": "Known node to ask for the manifest (required with `fetch=1`)",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{16}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageSiteDetail"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Flow-C request queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageFetchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid site key, peer or query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown site (and no explicit fetch)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A flow-C request for this site is already outstanding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many outstanding flow-C requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/sites/{key}/page": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Read one cached page document",
+        "description": "Returns the exact transported page bytes with the page MIME (`application/openmesh-page+cbor` or `+json`). `path` is a validated page path; omit it to read the manifest index. Add `?fetch=1&peer=<node-id>` to explicitly pull an uncached manifest/block from a known peer. Page bytes are re-verified against the signed manifest block id before serving.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "Full 64-hex Ed25519 site key",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "description": "Page path (1–64 bytes, segments `[a-z0-9._-]`); defaults to the manifest index",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "fetch",
+            "in": "query",
+            "required": false,
+            "description": "Explicit flow-C pull when the manifest/block is not cached",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "peer",
+            "in": "query",
+            "required": false,
+            "description": "Known node to ask for the manifest/block (required with `fetch=1`)",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{16}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cached page bytes",
+            "content": {
+              "application/openmesh-page+cbor": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/openmesh-page+json": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Flow-C request queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageFetchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid site key, page path or peer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown site/page or block not cached (and no explicit fetch)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A flow-C request for this site is already outstanding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many outstanding flow-C requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/cache": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Page-store cache accounting",
+        "description": "Payload/manifest bytes, sites, blocks, configured quotas, LRU eviction counters/reasons and the session-only private cache. Advanced diagnostics only; contains metadata, never page text.",
+        "responses": {
+          "200": {
+            "description": "Cache accounting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageCacheReport"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Clear the page store (confirmed)",
+        "description": "Deletes every cached manifest/block, session-private page and cache counter. Requires `{\"confirm\":true}` (or `?confirm=true`). Returns the post-clear accounting with `cleared:true`.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "confirm"
+                ],
+                "properties": {
+                  "confirm": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                }
+              },
+              "example": {
+                "confirm": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Page cache cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageClearResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/wrong confirmation or malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
