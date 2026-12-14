@@ -50,9 +50,9 @@ sharing, media, and an AI-native control plane.
   per node, Openflare/WireGuard/Tailscale exposure guidance, and a live control panel.
 - 📱 **Web, desktop and native Android** clients — PWA/Tauri, on-device Rust engine over UniFFI,
   BLE/USB radios, QR invites, offline help.
-- 📖 **Mesh pages (v0.8, on `main`)** — signed OMPage sites at `om://` addresses, bridge and device
-  caches for instant offline reads, and CLI validate/pack/publish; production signing uses the local
-  bridge identity. The v0.8 release tag is still pending.
+- 📖 **Mesh pages (v0.8)** — signed OMPage sites at `om://` addresses, bridge and device caches for
+  instant offline reads, and CLI validate/pack/publish; production signing uses the local bridge
+  identity.
 - 🧭 **Beginner-first UX with real depth** — guided secure setup, beginner/advanced modes, 20 help
   topics, legal-maximum region defaults and a warning-gated emergency override.
 - 🤖 **AI-native operations** — 30-tool MCP server over stdio or opt-in HTTP, signed webhook

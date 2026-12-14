@@ -1,6 +1,6 @@
 # OpenWeb pages: author, publish and operate sites
 
-Operator and author guide for the **v0.8 Pages MVP** on `main` (the release tag is still pending).
+Operator and author guide for the **v0.8 Pages MVP**, released in v0.8.0.
 It covers the OMPage v1 authoring format, the `openmesh-cli pages` commands, the airtime and size
 budget, the bridge page store and its quotas, explicit flow-C pulls, private-page policy and the
 known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path, and
@@ -28,7 +28,7 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 
 ## 1. What v0.8 includes — and what it does not
 
-**In the tree on `main`:**
+**Shipped in v0.8.0:**
 
 * OMPage v1 types, strict limits, canonical CBOR, SHA-256 block ids and Ed25519-signed manifests in
   `openmesh-core`, replayed by the checked-in golden page fixtures.

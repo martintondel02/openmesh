@@ -30,7 +30,7 @@ OpenMesh v0.8.0. AI-assisted, human-directed and human-QA'd; see AI-POLICY.md. N
 - [UX & help system](https://github.com/martintondel02/openmesh/blob/main/docs/design/ux-help-system.md): beginner/advanced modes, help surfaces, setup presets.
 - [OpenWeb pages (OMPage v1)](https://github.com/martintondel02/openmesh/blob/main/docs/design/pages.md): signed mesh sites, canonical CBOR, block limits, manifest and cache contract.
 - [COMPANION-API](https://github.com/martintondel02/openmesh/blob/main/docs/architecture/COMPANION-API.md): BLE/USB companion protocol for mobile firmware links.
-- [ROADMAP](https://github.com/martintondel02/openmesh/blob/main/docs/ROADMAP.md): milestones and scope; v0.8 Pages MVP is on `main` with the release cut pending.
+- [ROADMAP](https://github.com/martintondel02/openmesh/blob/main/docs/ROADMAP.md): milestones and scope; v0.8 Pages MVP is released.
 
 ## Guides
 
