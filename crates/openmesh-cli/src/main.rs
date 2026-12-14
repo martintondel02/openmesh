@@ -54,8 +54,13 @@ use tokio_tungstenite::tungstenite::Message;
 use openmesh_core::crypto::Identity;
 use openmesh_core::pages::{
     Block, BlockId, ChannelHint, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR, ManifestBody,
-    ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey, block_id,
-    limits, parse_link_target, validate_v08_pack, verify_block, verify_manifest,
+    ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey,
+    VerifiedManifest, block_id, limits, parse_link_target, validate_v08_pack, verify_block,
+    verify_manifest,
+};
+use openmesh_core::pages_delta::{
+    DeltaBlock, MIME_PAGE_DELTA_CBOR, PageDelta, TYPICAL_DELTA_PAYLOAD_MAX_BYTES,
+    TYPICAL_DELTA_PAYLOAD_MIN_BYTES, VersionManifest, delta_limits,
 };
 use openmesh_core::services::{cbor_bytes, cbor_from_bytes};
 use openmesh_core::util;
@@ -247,14 +252,16 @@ enum AgentCommand {
 
 #[derive(Debug, Clone, Subcommand)]
 enum PagesCommand {
-    /// Validate an OMPage JSON/CBOR file, a packed .ompb bundle, or a site directory.
+    /// Validate an OMPage JSON/CBOR file, a packed .ompb bundle, a .ompd page delta, or a site
+    /// directory.
     ///
     /// This is offline: no bridge or network is contacted. A directory must contain a
     /// `site.json` authoring descriptor (pages/*.json); if it also has packed
     /// `manifest-envelope.cbor` + `blocks/*.cbor`, those bytes and the signature are verified
-    /// too. Errors name the file, block index and limit, and exit non-zero.
+    /// too. A page delta can only be validated against its base: pass `--base <base.ompb>`.
+    /// Errors name the file, block index and limit, and exit non-zero.
     Validate {
-        /// Page file (.json/.cbor), .ompb bundle, or site directory.
+        /// Page file (.json/.cbor), .ompb bundle, .ompd delta, or site directory.
         path: PathBuf,
         /// Also enforce the transport cap for this radio profile.
         #[arg(long, value_name = "PROFILE")]
@@ -262,6 +269,9 @@ enum PagesCommand {
         /// Region used with --profile for the effective attachment cap (default EU868).
         #[arg(long, default_value = "EU868", value_name = "REGION")]
         region: String,
+        /// Packed .ompb base version a page delta applies to (required for a delta).
+        #[arg(long, value_name = "PATH")]
+        base: Option<PathBuf>,
     },
     /// Pack a site directory into a deterministic .ompb bundle (canonical CBOR + signed manifest).
     ///
@@ -273,10 +283,15 @@ enum PagesCommand {
     /// TEST-ONLY `test_key.seed_hex` fixture path remains for deterministic offline tests. If no
     /// bridge is reachable, the command fails with an actionable message; it never reads identity
     /// files or seeds.
+    ///
+    /// With `--delta-from <base.ompb>`, packs the target and writes only the canonical v0.9 page
+    /// delta (`.ompd`, `application/openmesh-page-delta+cbor`): the embedded signed target
+    /// manifest plus exactly the changed page blocks. The target must be newer than the verified
+    /// base, and an update that would need an asset or image block is refused (use a full pack).
     Pack {
         /// Site directory with site.json and its authoring pages.
         site_dir: PathBuf,
-        /// Output bundle path (conventionally .ompb).
+        /// Output bundle path (conventionally .ompb, or .ompd with --delta-from).
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
         /// Target radio profile whose attachment cap every block must fit.
@@ -285,14 +300,18 @@ enum PagesCommand {
         /// Region used with --profile for the effective attachment cap.
         #[arg(long, default_value = "EU868", value_name = "REGION")]
         region: String,
+        /// Write a canonical page delta from this verified .ompb base bundle instead of a bundle.
+        #[arg(long, value_name = "BASE_OMPB")]
+        delta_from: Option<PathBuf>,
     },
-    /// Publish a packed .ompb bundle to the bridge page store.
+    /// Publish a packed .ompb bundle or a .ompd page delta to the bridge page store.
     ///
-    /// Uploads the bundle to POST /api/pages/publish with the bearer token. This is a write, so
-    /// it asks for confirmation unless --yes is given. HTTP 400/401/409/413/422 are translated
-    /// into actionable messages. The token is never printed.
+    /// Uploads a bundle to POST /api/pages/publish or a delta to POST /api/pages/delta with the
+    /// bearer token. This is a write, so it asks for confirmation unless --yes is given. HTTP
+    /// 400/401/404/409/413/422 are translated into actionable messages. The token is never
+    /// printed and no identity file is read.
     Publish {
-        /// Packed .ompb bundle.
+        /// Packed .ompb bundle or canonical .ompd page delta.
         bundle: PathBuf,
         /// Skip the interactive confirmation (required when stdin is not a terminal).
         #[arg(long)]
@@ -2353,13 +2372,18 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
             path,
             profile,
             region,
-        } => pages_validate(path, profile.as_deref(), region),
+            base,
+        } => pages_validate(path, profile.as_deref(), region, base.as_deref()),
         PagesCommand::Pack {
             site_dir,
             out,
             profile,
             region,
-        } => pages_pack(cli, site_dir, out, profile, region).await,
+            delta_from,
+        } => match delta_from {
+            Some(base) => pages_pack_delta(cli, site_dir, out, base, profile, region).await,
+            None => pages_pack(cli, site_dir, out, profile, region).await,
+        },
         PagesCommand::Publish { bundle, yes } => pages_publish(cli, bundle, *yes).await,
         PagesCommand::Browse { address } => pages_browse(cli, address).await,
         PagesCommand::Sites => pages_sites(cli).await,
@@ -2406,7 +2430,12 @@ struct LoadedBundle {
     profile: Option<String>,
 }
 
-fn pages_validate(path: &Path, profile: Option<&str>, region: &str) -> Result<u8> {
+fn pages_validate(
+    path: &Path,
+    profile: Option<&str>,
+    region: &str,
+    base: Option<&Path>,
+) -> Result<u8> {
     let cap = match profile {
         Some(name) => {
             let (profile, region) = page_profile(name, region)?;
@@ -2415,12 +2444,19 @@ fn pages_validate(path: &Path, profile: Option<&str>, region: &str) -> Result<u8
         None => None,
     };
     if path.is_dir() {
+        if base.is_some() {
+            bail!(
+                "--base is only meaningful for a page delta file; {} is a site directory",
+                path.display()
+            );
+        }
         validate_site_dir(path, cap)
     } else if path.is_file() {
-        validate_page_file(path, cap)
+        validate_page_file(path, cap, base)
     } else {
         bail!(
-            "{}: no such file or directory (expected a page file, .ompb bundle or site directory)",
+            "{}: no such file or directory (expected a page file, .ompb bundle, .ompd delta or \
+             site directory)",
             path.display()
         )
     }
@@ -2523,9 +2559,34 @@ fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
     }
 }
 
-fn validate_page_file(path: &Path, cap: Option<usize>) -> Result<u8> {
+fn validate_page_file(path: &Path, cap: Option<usize>, base: Option<&Path>) -> Result<u8> {
     let bytes =
         std::fs::read(path).with_context(|| format!("reading page file {}", path.display()))?;
+
+    // A delta is its own CBOR envelope, not a page/manifest/bundle. Probe it before the generic
+    // readers; a `.ompd` extension makes a decode failure a clear delta error instead of a
+    // confusing page error.
+    match PageDelta::decode(&bytes) {
+        Ok(delta) => return validate_delta_file(path, &bytes, &delta, base, cap),
+        Err(error) if is_delta_path(path) => {
+            bail!(
+                "{}: not a valid page delta ({}): {error:#}",
+                path.display(),
+                MIME_PAGE_DELTA_CBOR
+            )
+        }
+        Err(_) => {}
+    }
+    if let Some(base) = base {
+        bail!(
+            "{}: --base {} was given, but this file is not a page delta (.ompd, {}); --base only \
+             validates a delta against the packed base version it updates",
+            path.display(),
+            base.display(),
+            MIME_PAGE_DELTA_CBOR
+        );
+    }
+
     if let Some(value) = try_parse_bundle_value(&bytes) {
         let bundle = validate_bundle_value(&value, cap)
             .with_context(|| format!("{}: invalid .ompb bundle", path.display()))?;
@@ -2606,6 +2667,168 @@ fn validate_page_file(path: &Path, cap: Option<usize>) -> Result<u8> {
             Err(page_error)
         }
     }
+}
+
+/// True when a path uses the proposed local page-delta extension (`.ompd`).
+fn is_delta_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ompd"))
+}
+
+/// Load and verify the signed base version a delta applies to.
+fn load_verified_base(path: &Path) -> Result<(LoadedBundle, VerifiedManifest)> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading base bundle {}", path.display()))?;
+    let value = try_parse_bundle_value(&bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}: not an .ompb bundle written by `openmesh-cli pages pack` (a delta base must be \
+             the packed version it updates)",
+            path.display()
+        )
+    })?;
+    let bundle = validate_bundle_value(&value, None)
+        .with_context(|| format!("{}: refusing to use an invalid base bundle", path.display()))?;
+    let verified =
+        verify_manifest(&bundle.manifest_bytes, &bundle.body.site).with_context(|| {
+            format!(
+                "{}: base bundle manifest signature/body check failed",
+                path.display()
+            )
+        })?;
+    Ok((bundle, verified))
+}
+
+/// Validate a page delta against its packed base and report the applied version and block sets.
+fn validate_delta_file(
+    path: &Path,
+    bytes: &[u8],
+    delta: &PageDelta,
+    base_path: Option<&Path>,
+    cap: Option<usize>,
+) -> Result<u8> {
+    let Some(base_path) = base_path else {
+        bail!(
+            "{}: this is an OMPage page delta ({}), but a delta has no base of its own; pass \
+             --base <base.ompb> with the packed version it updates, or publish it to a bridge \
+             that already has that version",
+            path.display(),
+            MIME_PAGE_DELTA_CBOR
+        );
+    };
+    if let Some(cap) = cap
+        && bytes.len() > cap
+    {
+        bail!(
+            "{}: delta envelope is {} B, over the transport cap of {} B for this profile; send \
+             the full target manifest and changed blocks instead, or choose a faster profile",
+            path.display(),
+            bytes.len(),
+            cap
+        );
+    }
+
+    let (base_bundle, base) = load_verified_base(base_path)?;
+    let cached_blocks: Vec<BlockId> = base_bundle.blocks.iter().map(|block| block.block).collect();
+    let applied = delta
+        .apply(&base.body.site, &base, &cached_blocks)
+        .with_context(|| {
+            format!(
+                "{}: page delta does not apply to base bundle {} (site {}, v{})",
+                path.display(),
+                base_path.display(),
+                base.body.site.to_hex(),
+                base.body.version
+            )
+        })?;
+    let carried_payload: usize = delta.blocks.iter().map(|block| block.bytes.len()).sum();
+    println!(
+        "valid: {} (page delta v{}, site {}, v{} -> v{}, delta {}, embedded manifest {}, \
+         carried payload {})",
+        path.display(),
+        delta.v,
+        applied.manifest.body.site.to_hex(),
+        delta.from_version,
+        applied.manifest.body.version,
+        util::format_bytes(bytes.len()),
+        util::format_bytes(delta.manifest.len()),
+        util::format_bytes(carried_payload)
+    );
+    println!(
+        "applied: {} updated, {} added, {} removed page(s); {} reused block(s), {} stale block(s)",
+        applied.version.updated.len(),
+        applied.version.added.len(),
+        applied.version.removed.len(),
+        applied.version.reused_blocks.len(),
+        applied.version.stale_blocks.len()
+    );
+    for block in &delta.blocks {
+        match applied
+            .manifest
+            .body
+            .pages
+            .iter()
+            .find(|entry| entry.block == block.block)
+        {
+            Some(entry) => println!(
+                "  carried {:>6}  {}  {}",
+                util::format_bytes(block.bytes.len()),
+                block.block.to_hex(),
+                entry.path
+            ),
+            None => println!(
+                "  carried {:>6}  {}",
+                util::format_bytes(block.bytes.len()),
+                block.block.to_hex()
+            ),
+        }
+    }
+    for entry in &applied.version.updated {
+        println!(
+            "  updated {:>6}  {}  {}",
+            util::format_bytes(entry.size as usize),
+            entry.block.to_hex(),
+            entry.path
+        );
+    }
+    for entry in &applied.version.added {
+        println!(
+            "  added   {:>6}  {}  {}",
+            util::format_bytes(entry.size as usize),
+            entry.block.to_hex(),
+            entry.path
+        );
+    }
+    for path in &applied.version.removed {
+        println!("  removed           {path}");
+    }
+    for block in applied.stale_blocks() {
+        let size = base
+            .body
+            .pages
+            .iter()
+            .find(|entry| entry.block == *block)
+            .map(|entry| entry.size)
+            .or_else(|| {
+                base.body
+                    .assets
+                    .iter()
+                    .find(|entry| entry.block == *block)
+                    .map(|entry| entry.size)
+            });
+        match size {
+            Some(size) => println!(
+                "  stale   {:>6}  {}  (evictable after the manifest swap)",
+                util::format_bytes(size as usize),
+                block.to_hex()
+            ),
+            None => println!(
+                "  stale           {}  (evictable after the manifest swap)",
+                block.to_hex()
+            ),
+        }
+    }
+    Ok(0)
 }
 
 fn report_page_issues(path: &Path, page: &Page) -> Result<()> {
@@ -3236,23 +3459,17 @@ async fn sign_manifest_via_bridge(cli: &Cli, manifest: &ManifestBody) -> Result<
     Ok(parsed)
 }
 
-async fn pages_pack(
+/// Sign the target manifest: the checked-in TEST-ONLY key path or the bridge authoring key.
+///
+/// Shared by `pages pack` and `pages pack --delta-from` so both produce the same signed v1
+/// manifest (no new signing domain, pages-deltas.md §5).
+async fn sign_target_manifest(
     cli: &Cli,
     site_dir: &Path,
-    out: &Path,
-    profile_name: &str,
-    region_name: &str,
-) -> Result<u8> {
-    if !site_dir.is_dir() {
-        bail!(
-            "{}: site directory does not exist (expected site.json and its page files)",
-            site_dir.display()
-        );
-    }
-    let (profile, region) = page_profile(profile_name, region_name)?;
-    let cap = util::max_attachment_bytes(profile, region);
-    let (descriptor, pages, mut manifest, envelope) =
-        build_site_from_descriptor(site_dir, None, None)?;
+    descriptor: &SiteDescriptor,
+    mut manifest: ManifestBody,
+    envelope: Option<ManifestEnvelope>,
+) -> Result<(ManifestBody, ManifestEnvelope)> {
     let envelope = match envelope {
         Some(envelope) => {
             // Checked-in TEST-ONLY fixture path: deterministic and fully offline.
@@ -3286,6 +3503,27 @@ async fn pages_pack(
             sign_manifest_via_bridge(cli, &manifest).await?
         }
     };
+    Ok((manifest, envelope))
+}
+
+async fn pages_pack(
+    cli: &Cli,
+    site_dir: &Path,
+    out: &Path,
+    profile_name: &str,
+    region_name: &str,
+) -> Result<u8> {
+    if !site_dir.is_dir() {
+        bail!(
+            "{}: site directory does not exist (expected site.json and its page files)",
+            site_dir.display()
+        );
+    }
+    let (profile, region) = page_profile(profile_name, region_name)?;
+    let cap = util::max_attachment_bytes(profile, region);
+    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None, None)?;
+    let (manifest, envelope) =
+        sign_target_manifest(cli, site_dir, &descriptor, manifest, envelope).await?;
 
     for page in &pages {
         if page.bytes.len() > cap {
@@ -3375,6 +3613,267 @@ async fn pages_pack(
              for a real site"
         );
     }
+    Ok(0)
+}
+
+/// Pack a v0.9 page delta (`--delta-from`): the signed target manifest plus exactly the changed
+/// page blocks, bound to the verified base version.
+///
+/// This is the authoring half of pages-deltas.md §8.4: it loads and verifies the base `.ompb`,
+/// packs the target deterministically through the same signing path as [`pages_pack`], diffs the
+/// two manifests with [`VersionManifest`], and writes canonical delta CBOR (`.ompd`,
+/// [`MIME_PAGE_DELTA_CBOR`]). It refuses a non-newer target and any update that would need an
+/// asset/image block; a delta has no signature of its own and adds no signing domain.
+async fn pages_pack_delta(
+    cli: &Cli,
+    site_dir: &Path,
+    out: &Path,
+    base_path: &Path,
+    profile_name: &str,
+    region_name: &str,
+) -> Result<u8> {
+    if !site_dir.is_dir() {
+        bail!(
+            "{}: site directory does not exist (expected site.json and its page files)",
+            site_dir.display()
+        );
+    }
+    let (profile, region) = page_profile(profile_name, region_name)?;
+    let cap = util::max_attachment_bytes(profile, region);
+    let (base_bundle, base) = load_verified_base(base_path)?;
+    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None, None)?;
+    let (manifest, envelope) =
+        sign_target_manifest(cli, site_dir, &descriptor, manifest, envelope).await?;
+
+    for page in &pages {
+        if page.bytes.len() > cap {
+            bail!(
+                "{}: page '{}' is {} B, over the {} B transport cap for profile {} in {}; \
+                 trim the page, remove blocks, or pack for a faster profile",
+                page.source.display(),
+                page.path,
+                page.bytes.len(),
+                cap,
+                profile.name,
+                region.name
+            );
+        }
+    }
+    if envelope.size() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
+        bail!(
+            "manifest envelope is {} B, over the hard limit of {} B; remove or shorten page \
+             titles/paths",
+            envelope.size(),
+            limits::MAX_MANIFEST_ENVELOPE_BYTES
+        );
+    }
+
+    let manifest_bytes = envelope.to_bytes();
+    let target = verify_manifest(&manifest_bytes, &manifest.site)
+        .context("the packed target manifest does not verify against its site key")?;
+    if target.body.site != base.body.site {
+        bail!(
+            "the target site {} is not the base bundle's site {}; a delta cannot change the site \
+             key",
+            target.body.site.to_hex(),
+            base.body.site.to_hex()
+        );
+    }
+    if target.body.version <= base.body.version {
+        bail!(
+            "target site version {} is not newer than the base bundle version {}; a page delta \
+             only moves a cached site forward (rollback refused). Bump site.json version and \
+             pack again.",
+            target.body.version,
+            base.body.version
+        );
+    }
+
+    let diff = VersionManifest::diff(&base.body, &target.body);
+    let page_blocks: std::collections::HashSet<BlockId> =
+        target.body.pages.iter().map(|entry| entry.block).collect();
+    if let Some(block) = diff
+        .carried_blocks
+        .iter()
+        .find(|block| !page_blocks.contains(block))
+    {
+        bail!(
+            "the update from v{} to v{} would carry block {}, which the target manifest \
+             references only as an asset/image block. v0.9 page deltas are page-level only; \
+             send the full target manifest and the asset block instead.",
+            base.body.version,
+            target.body.version,
+            block.to_hex()
+        );
+    }
+
+    let mut carried = Vec::with_capacity(diff.carried_blocks.len());
+    for block in &diff.carried_blocks {
+        let page = pages.iter().find(|page| page.block == *block).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the target manifest references block {} but the packed target has no page with \
+                 those bytes; refusing to emit an incomplete delta",
+                block.to_hex()
+            )
+        })?;
+        carried.push(
+            DeltaBlock::new(page.bytes.clone())
+                .with_context(|| format!("page '{}' does not fit a page delta", page.path))?,
+        );
+    }
+    let delta = PageDelta::from_manifests(&base, &target, carried).with_context(|| {
+        format!(
+            "cannot build a delta from v{} to v{} for site {}",
+            base.body.version,
+            target.body.version,
+            target.body.site.to_hex()
+        )
+    })?;
+    let delta_bytes = delta
+        .canonical_bytes()
+        .context("encoding the canonical page delta")?;
+    if delta_bytes.len() > cap {
+        bail!(
+            "the delta envelope is {} B, over the {} B transport cap for profile {} in {}; send \
+             the full target manifest and the changed blocks as ordinary resources, or pack for \
+             a faster profile",
+            delta_bytes.len(),
+            cap,
+            profile.name,
+            region.name
+        );
+    }
+
+    // Self-check exactly what a receiver will do: the delta must apply to this base bundle and
+    // must carry no more and no less than the target's new page blocks.
+    let cached_blocks: Vec<BlockId> = base_bundle.blocks.iter().map(|block| block.block).collect();
+    let applied = delta
+        .apply(&base.body.site, &base, &cached_blocks)
+        .context("the packed delta does not apply to the base bundle it was built from")?;
+    std::fs::write(out, &delta_bytes)
+        .with_context(|| format!("writing page delta {}", out.display()))?;
+
+    println!(
+        "packed page delta site {} v{} -> v{} ({} updated, {} added, {} removed page(s))",
+        target.body.site.to_hex(),
+        base.body.version,
+        target.body.version,
+        applied.version.updated.len(),
+        applied.version.added.len(),
+        applied.version.removed.len()
+    );
+    println!(
+        "base {}: v{}, manifest envelope {}, {} block(s), body {}",
+        base_path.display(),
+        base.body.version,
+        util::format_bytes(base_bundle.manifest_bytes.len()),
+        base_bundle.blocks.len(),
+        base.body_hash.to_hex()
+    );
+    for block in &delta.blocks {
+        match target
+            .body
+            .pages
+            .iter()
+            .find(|entry| entry.block == block.block)
+        {
+            Some(entry) => println!(
+                "  carried {:>6}  {}  {}",
+                util::format_bytes(block.bytes.len()),
+                block.block.to_hex(),
+                entry.path
+            ),
+            None => println!(
+                "  carried {:>6}  {}",
+                util::format_bytes(block.bytes.len()),
+                block.block.to_hex()
+            ),
+        }
+    }
+    println!(
+        "  reused  {} block(s) already in the base; {} stale block(s) after the swap",
+        applied.version.reused_blocks.len(),
+        applied.version.stale_blocks.len()
+    );
+    for block in applied.stale_blocks() {
+        println!(
+            "  stale           {}  (evictable after the swap)",
+            block.to_hex()
+        );
+    }
+    println!(
+        "delta {} ({}), id {}, embedded target manifest {}",
+        util::format_bytes(delta_bytes.len()),
+        MIME_PAGE_DELTA_CBOR,
+        delta.id()?.to_hex(),
+        util::format_bytes(delta.manifest.len())
+    );
+
+    let carried_payload: usize = delta.blocks.iter().map(|block| block.bytes.len()).sum();
+    let overhead = delta_bytes
+        .len()
+        .saturating_sub(carried_payload + delta.manifest.len());
+    let full_transfer = delta.manifest.len()
+        + target
+            .body
+            .pages
+            .iter()
+            .map(|entry| entry.size as usize)
+            .sum::<usize>()
+        + target
+            .body
+            .assets
+            .iter()
+            .map(|entry| entry.size as usize)
+            .sum::<usize>();
+    let saving = full_transfer.saturating_sub(delta_bytes.len());
+    let percent = saving
+        .saturating_mul(100)
+        .checked_div(full_transfer)
+        .unwrap_or(0);
+    let in_band = (TYPICAL_DELTA_PAYLOAD_MIN_BYTES..=TYPICAL_DELTA_PAYLOAD_MAX_BYTES)
+        .contains(&carried_payload);
+    println!(
+        "carried payload {} B vs envelope {} B: manifest {} B + carried {} B + overhead {} B",
+        carried_payload,
+        delta_bytes.len(),
+        delta.manifest.len(),
+        carried_payload,
+        overhead
+    );
+    println!(
+        "full v{} transfer {} ({} B) -> saving {} ({} B, ~{} %); carried payload {} the {}-{} B \
+         typical band, whole envelope {} 1 KiB",
+        target.body.version,
+        util::format_bytes(full_transfer),
+        full_transfer,
+        util::format_bytes(saving),
+        saving,
+        percent,
+        if in_band { "is within" } else { "is outside" },
+        TYPICAL_DELTA_PAYLOAD_MIN_BYTES,
+        TYPICAL_DELTA_PAYLOAD_MAX_BYTES,
+        if delta_bytes.len() < 1024 {
+            "is under"
+        } else {
+            "is over"
+        }
+    );
+    println!(
+        "delta envelope {} B, hard max {} B; profile cap {} B ({} / {})",
+        delta_bytes.len(),
+        delta_limits::MAX_DELTA_BYTES,
+        cap,
+        profile.name,
+        region.name
+    );
+    if descriptor.test_key_warning.is_some() || descriptor.test_key.is_some() {
+        eprintln!(
+            "warning: this delta was signed with the TEST-ONLY key from site.json; never use it \
+             for a real site"
+        );
+    }
+    println!("delta -> {}", out.display());
     Ok(0)
 }
 
@@ -3824,9 +4323,22 @@ fn validate_bundle_value(value: &Value, cap: Option<usize>) -> Result<LoadedBund
 async fn pages_publish(cli: &Cli, bundle_path: &Path, yes: bool) -> Result<u8> {
     let bundle_bytes = std::fs::read(bundle_path)
         .with_context(|| format!("reading bundle {}", bundle_path.display()))?;
+    match PageDelta::decode(&bundle_bytes) {
+        Ok(delta) => {
+            return pages_publish_delta(cli, bundle_path, &bundle_bytes, &delta, yes).await;
+        }
+        Err(error) if is_delta_path(bundle_path) => {
+            bail!(
+                "{}: not a valid page delta ({}): {error:#}",
+                bundle_path.display(),
+                MIME_PAGE_DELTA_CBOR
+            )
+        }
+        Err(_) => {}
+    }
     let value = try_parse_bundle_value(&bundle_bytes).ok_or_else(|| {
         anyhow::anyhow!(
-            "{}: not an .ompb bundle written by `openmesh-cli pages pack`",
+            "{}: not an .ompb bundle written by `openmesh-cli pages pack` or a .ompd page delta",
             bundle_path.display()
         )
     })?;
@@ -3930,6 +4442,162 @@ async fn pages_publish(cli: &Cli, bundle_path: &Path, yes: bool) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+/// Publish a `.ompd` page delta to `POST /api/pages/delta` (pages-deltas.md §8.4).
+///
+/// The request is exactly `{confirm:true, delta:"<base64 canonical PageDelta>"}`; the bridge
+/// applies it to its own cached base. The embedded target manifest is verified locally first
+/// (public key only) so a corrupt file never reaches the bridge. No identity file is read.
+async fn pages_publish_delta(
+    cli: &Cli,
+    path: &Path,
+    bytes: &[u8],
+    delta: &PageDelta,
+    yes: bool,
+) -> Result<u8> {
+    let envelope = ManifestEnvelope::from_bytes(&delta.manifest)
+        .context("page delta does not embed a canonical manifest envelope")?;
+    let body: ManifestBody =
+        cbor_from_bytes(&envelope.body).context("page delta embedded manifest body is invalid")?;
+    let site = body.site;
+    let target = delta.verify(&site).with_context(|| {
+        format!(
+            "{}: page delta target failed local verification",
+            path.display()
+        )
+    })?;
+    let token = resolve_token(cli)?;
+    if !yes {
+        confirm_action(&format!(
+            "Publish page delta for site {} v{} -> v{} ({} carried block(s), {}) to {}?",
+            site.to_hex(),
+            delta.from_version,
+            target.body.version,
+            delta.blocks.len(),
+            util::format_bytes(bytes.len()),
+            api_base(cli)
+        ))?;
+    }
+    let request = json!({
+        "confirm": true,
+        "delta": base64_encode(bytes),
+    });
+    let encoded_body =
+        serde_json::to_vec(&request).context("encoding the delta publish request")?;
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let response = http_request(
+        "POST",
+        &api_base(cli),
+        "/api/pages/delta",
+        &token,
+        Some("application/json"),
+        &headers,
+        &encoded_body,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(delta_publish_error(response.status, &response, &token));
+    }
+    let value = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        let detail = redact_secret(&bridge_error_detail(&response), &token);
+        if detail.is_empty() {
+            bail!("the bridge did not apply the page delta");
+        }
+        bail!("the bridge did not apply the page delta: {detail}");
+    }
+    let applied = value.get("applied").cloned().unwrap_or(Value::Null);
+    let local_site = site.to_hex();
+    let site = value
+        .get("site")
+        .and_then(Value::as_str)
+        .unwrap_or(&local_site);
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(target.body.version);
+    let index = value
+        .get("index")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| target.body.index.as_str());
+    let wire_bytes = value
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(encoded_body.len() as u64);
+    println!(
+        "published page delta site {site} v{} -> v{version} (index '{index}', {} request, {} on \
+         the wire)",
+        delta.from_version,
+        util::format_bytes(encoded_body.len()),
+        util::format_bytes(wire_bytes as usize)
+    );
+    println!(
+        "applied: {} updated, {} added, {} removed page(s); {} reused block(s), {} stale block(s)",
+        applied_field_count(&applied, "updated"),
+        applied_field_count(&applied, "added"),
+        applied_field_count(&applied, "removed"),
+        applied_field_count(&applied, "reused"),
+        applied_field_count(&applied, "stale")
+    );
+    if let Some(updated) = applied.get("updated").and_then(Value::as_array) {
+        for path in updated.iter().filter_map(Value::as_str) {
+            println!("  updated {path}");
+        }
+    }
+    if let Some(stale) = applied.get("stale").and_then(Value::as_array) {
+        for block in stale.iter().filter_map(Value::as_str) {
+            println!("  stale   {block}");
+        }
+    }
+    Ok(0)
+}
+
+/// Count an `applied` field whether the bridge sends an integer or a list.
+fn applied_field_count(applied: &Value, field: &str) -> u64 {
+    match applied.get(field) {
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+        Some(Value::Array(items)) => items.len() as u64,
+        _ => 0,
+    }
+}
+
+/// Translate a non-2xx delta publish response into an actionable error. Never echoes the token.
+fn delta_publish_error(status: u16, response: &HttpResponse, token: &str) -> anyhow::Error {
+    let detail = redact_secret(&bridge_error_detail(response), token);
+    let hint = match status {
+        400 => {
+            "the bridge rejected the delta request as malformed (bad base64/CBOR, or the embedded \
+             target manifest failed verification)"
+        }
+        401 => {
+            "authentication failed; pass --token/--token-file or set OPENMESH_TOKEN \
+                (the token is never printed)"
+        }
+        404 | 405 => {
+            "this bridge has no /api/pages/delta endpoint (v0.9 delta ingest is missing; upgrade \
+             the bridge)"
+        }
+        409 => {
+            "the bridge could not apply the delta to its cached version (stale base, rollback or \
+             same-version equivocation); repack the delta from the bridge's current version"
+        }
+        413 => {
+            "the delta is larger than the bridge request/page-store limit; publish the full \
+             target bundle or a smaller update"
+        }
+        422 => "the bridge failed verification of the delta's target manifest or carried blocks",
+        _ => "the bridge returned an unexpected error",
+    };
+    if detail.is_empty() {
+        anyhow::anyhow!("delta publish failed with HTTP {status}: {hint}")
+    } else {
+        anyhow::anyhow!("delta publish failed with HTTP {status}: {hint}\nbridge said: {detail}")
+    }
 }
 
 /// Shape the documented JSON publish request: confirm plus base64 manifest/blocks.
@@ -5965,6 +6633,14 @@ mod tests {
         repo_root().join("content/pages/fixtures/text-site")
     }
 
+    fn fixture_delta_site() -> PathBuf {
+        repo_root().join("content/pages/fixtures/delta-site")
+    }
+
+    fn fixture_delta() -> PathBuf {
+        fixture_delta_site().join("delta.cbor")
+    }
+
     fn fixture_site_key() -> String {
         "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220".to_string()
     }
@@ -6028,7 +6704,7 @@ mod tests {
             { "type": "link", "text": "web", "to": "https://example.com" }
         ]);
         std::fs::write(&path, page_json(blocks)).expect("write bad page");
-        let error = pages_validate(&path, None, "EU868").expect_err("must reject");
+        let error = pages_validate(&path, None, "EU868", None).expect_err("must reject");
         let text = format!("{error:#}");
         assert!(text.contains("bad.json"), "{text}");
         assert!(text.contains("block 0 (paragraph)"), "{text}");
@@ -6038,10 +6714,10 @@ mod tests {
 
         // The checked-in fixture page is valid.
         let fixture_page = fixture_site().join("pages/index.json");
-        assert!(pages_validate(&fixture_page, None, "EU868").is_ok());
+        assert!(pages_validate(&fixture_page, None, "EU868", None).is_ok());
 
         let missing = dir.join("nope.json");
-        let error = pages_validate(&missing, None, "EU868").expect_err("missing path");
+        let error = pages_validate(&missing, None, "EU868", None).expect_err("missing path");
         assert!(format!("{error:#}").contains("no such file"));
     }
 
@@ -6077,8 +6753,13 @@ mod tests {
         assert!(!out.exists(), "a rejected pack must not write a bundle");
 
         // A page file is rejected by `validate --profile` too.
-        let error = pages_validate(&dir.join("pages/index.json"), Some("LONG_SLOW"), "EU868")
-            .expect_err("cap");
+        let error = pages_validate(
+            &dir.join("pages/index.json"),
+            Some("LONG_SLOW"),
+            "EU868",
+            None,
+        )
+        .expect_err("cap");
         assert!(format!("{error:#}").contains("transport cap"));
     }
 
@@ -6138,6 +6819,355 @@ mod tests {
             assert_eq!(bundle_block.bytes, fixture_block);
             assert_eq!(bundle_block.mime, MIME_PAGE_CBOR);
         }
+    }
+
+    #[tokio::test]
+    async fn pages_delta_pack_matches_the_checked_in_fixture_and_is_deterministic() {
+        let dir = TempDir::new("delta-pack");
+        let base = dir.join("base.ompb");
+        let first = dir.join("first.ompd");
+        let second = dir.join("second.ompd");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &fixture_site(), &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the v7 base");
+        pages_pack_delta(
+            &cli,
+            &fixture_delta_site(),
+            &first,
+            &base,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect("pack the v7 -> v8 delta");
+        pages_pack_delta(
+            &cli,
+            &fixture_delta_site(),
+            &second,
+            &base,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect("pack the delta again");
+
+        let first_bytes = std::fs::read(&first).expect("read first delta");
+        let second_bytes = std::fs::read(&second).expect("read second delta");
+        assert_eq!(
+            first_bytes, second_bytes,
+            "delta pack output must be deterministic"
+        );
+        assert_eq!(
+            first_bytes,
+            std::fs::read(fixture_delta()).expect("checked-in delta fixture"),
+            "delta pack must reproduce content/pages/fixtures/delta-site/delta.cbor byte-for-byte"
+        );
+
+        let delta = PageDelta::decode(&first_bytes).expect("canonical delta");
+        assert_eq!(delta.from_version, 7);
+        assert_eq!(
+            delta.manifest,
+            std::fs::read(fixture_delta_site().join("manifest-envelope.cbor"))
+                .expect("fixture target envelope"),
+            "the delta embeds the exact signed target manifest"
+        );
+        assert_eq!(delta.blocks.len(), 1, "only the changed page is carried");
+        assert_eq!(
+            delta.blocks[0].bytes,
+            std::fs::read(fixture_delta_site().join("blocks/index.cbor"))
+                .expect("fixture carried block")
+        );
+        assert_eq!(delta.size().unwrap(), 1003);
+        assert_eq!(delta.blocks[0].bytes.len(), 291);
+
+        // The same file validates against the packed base with or without the profile cap.
+        assert!(
+            pages_validate(&first, None, "EU868", Some(&base)).is_ok(),
+            "delta must validate against its base"
+        );
+        assert!(
+            pages_validate(&first, Some("MEDIUM_FAST"), "EU868", Some(&base)).is_ok(),
+            "delta must fit the MEDIUM_FAST cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_delta_pack_refuses_rollbacks_and_asset_or_image_changes() {
+        let dir = TempDir::new("delta-refuse");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+
+        // A v8 base cannot receive a v7 target delta: version numbers only move forward.
+        let newer_base = dir.join("newer-base.ompb");
+        pages_pack(
+            &cli,
+            &fixture_delta_site(),
+            &newer_base,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect("pack the v8 base");
+        let rollback_out = dir.join("rollback.ompd");
+        let error = pages_pack_delta(
+            &cli,
+            &fixture_site(),
+            &rollback_out,
+            &newer_base,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect_err("rollback must be refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("not newer"), "{text}");
+        assert!(text.contains("rollback refused"), "{text}");
+        assert!(
+            !rollback_out.exists(),
+            "a refused delta must not be written"
+        );
+
+        let base = dir.join("base.ompb");
+        pages_pack(&cli, &fixture_site(), &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the v7 base");
+
+        // A page image block is not packable in v0.8 and cannot be reached by a page delta.
+        let image_site = dir.join("image-site");
+        std::fs::create_dir_all(image_site.join("pages")).expect("create pages dir");
+        std::fs::write(
+            image_site.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 9,
+                "updated_ms": 1_767_312_000_000u64,
+                "index": "index",
+                "test_key": { "seed_hex": "54".repeat(32), "warning": "TEST ONLY" },
+                "pages": [{ "path": "index", "title": "With image", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write image site.json");
+        std::fs::write(
+            image_site.join("pages/index.json"),
+            page_json(json!([
+                { "type": "paragraph", "text": "image follows" },
+                { "type": "image", "block": "11".repeat(32), "alt": "map" }
+            ])),
+        )
+        .expect("write image page");
+        let image_out = dir.join("image.ompd");
+        let error = pages_pack_delta(&cli, &image_site, &image_out, &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect_err("image blocks must be refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("images are not supported"), "{text}");
+        assert!(!image_out.exists());
+
+        // An asset-only change is likewise not representable as a v0.9 page delta.
+        let asset_site = dir.join("asset-site");
+        std::fs::create_dir_all(asset_site.join("pages")).expect("create pages dir");
+        std::fs::write(
+            asset_site.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 9,
+                "updated_ms": 1_767_312_000_000u64,
+                "index": "index",
+                "test_key": { "seed_hex": "54".repeat(32), "warning": "TEST ONLY" },
+                "assets": [{ "block": "22".repeat(32), "mime": "image/png", "size": 1 }],
+                "pages": [{ "path": "index", "title": "With asset", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write asset site.json");
+        std::fs::write(
+            asset_site.join("pages/index.json"),
+            page_json(json!([{ "type": "paragraph", "text": "asset site" }])),
+        )
+        .expect("write asset page");
+        let asset_out = dir.join("asset.ompd");
+        let error = pages_pack_delta(&cli, &asset_site, &asset_out, &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect_err("asset blocks must be refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("asset"), "{text}");
+        assert!(!asset_out.exists());
+    }
+
+    #[tokio::test]
+    async fn pages_validate_delta_requires_and_checks_its_base() {
+        let dir = TempDir::new("delta-validate");
+        let base = dir.join("base.ompb");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &fixture_site(), &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the v7 base");
+        let delta = fixture_delta();
+
+        let error = pages_validate(&delta, None, "EU868", None)
+            .expect_err("a delta needs its base to be validated");
+        let text = format!("{error:#}");
+        assert!(text.contains("page delta"), "{text}");
+        assert!(text.contains("--base"), "{text}");
+        assert!(text.contains("base.ompb"), "{text}");
+
+        // A non-delta file with --base is a user error, not silently ignored.
+        let error = pages_validate(
+            &fixture_site().join("pages/index.json"),
+            None,
+            "EU868",
+            Some(&base),
+        )
+        .expect_err("--base only applies to deltas");
+        assert!(
+            format!("{error:#}").contains("not a page delta"),
+            "{error:#}"
+        );
+        assert!(
+            pages_validate(
+                &fixture_site().join("pages/index.json"),
+                None,
+                "EU868",
+                None
+            )
+            .is_ok(),
+            "existing validate inputs keep working"
+        );
+
+        // The same bytes against a newer base are a base-binding failure, not a panic.
+        let wrong_base = dir.join("wrong-base.ompb");
+        pages_pack(
+            &cli,
+            &fixture_delta_site(),
+            &wrong_base,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect("pack the v8 base");
+        let error = pages_validate(&delta, None, "EU868", Some(&wrong_base))
+            .expect_err("a v7 -> v8 delta cannot apply to a v8 cache");
+        assert!(format!("{error:#}").contains("does not apply"), "{error:#}");
+
+        // The LONG_SLOW cap admits the 1003 B fixture delta but a profile cap is applied.
+        assert!(pages_validate(&delta, Some("LONG_SLOW"), "EU868", Some(&base)).is_ok());
+    }
+
+    #[test]
+    fn pages_delta_publish_errors_are_actionable_and_never_include_the_token() {
+        let response = HttpResponse {
+            status: 409,
+            content_type: "application/json".into(),
+            body: br#"{"error":"conflict","message":"base version mismatch"}"#.to_vec(),
+        };
+        for (status, needle) in [
+            (400, "malformed"),
+            (401, "authentication failed"),
+            (404, "/api/pages/delta"),
+            (409, "cached version"),
+            (413, "limit"),
+            (422, "verification"),
+        ] {
+            let error = format!(
+                "{:#}",
+                delta_publish_error(status, &response, "MARKER_TOKEN")
+            );
+            assert!(error.contains(needle), "HTTP {status}: {error}");
+            assert!(!error.contains("MARKER_TOKEN"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_publish_delta_shapes_the_bridge_request_against_a_local_server() {
+        let dir = TempDir::new("delta-publish");
+        let delta_path = dir.join("site.ompd");
+        std::fs::copy(fixture_delta(), &delta_path).expect("copy fixture delta");
+        let delta_bytes = std::fs::read(&delta_path).expect("delta bytes");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let request = read_http_request(&mut socket).await;
+            let body = json!({
+                "ok": true,
+                "site": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+                "version": 8,
+                "index": "index",
+                "applied": {"updated": 1, "added": 0, "removed": 0, "reused": 4, "stale": 1},
+                "bytes": 1003
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            sender.send(request).expect("send request");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "publish",
+            delta_path.to_str().expect("delta path"),
+            "--yes",
+        ]);
+        assert_eq!(
+            pages_publish(&cli, &delta_path, true)
+                .await
+                .expect("publish delta"),
+            0
+        );
+        let request = receiver.await.expect("request bytes");
+        server.await.expect("server");
+
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        let head = String::from_utf8_lossy(&request[..head_end]);
+        let body = &request[head_end + 4..];
+        assert!(
+            head.starts_with("POST /api/pages/delta HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{head}"
+        );
+        assert!(head.contains("Content-Type: application/json"), "{head}");
+        assert!(head.contains("X-OpenMesh-Client: cli"), "{head}");
+        assert!(!body.windows(12).any(|window| window == b"MARKER_TOKEN"));
+
+        let request_body: Value = serde_json::from_slice(body).expect("delta publish JSON");
+        let object = request_body.as_object().expect("request object");
+        assert_eq!(
+            object.len(),
+            2,
+            "the delta request is exactly confirm + delta: {request_body}"
+        );
+        assert_eq!(request_body["confirm"], json!(true));
+        assert!(
+            request_body.get("manifest").is_none() && request_body.get("blocks").is_none(),
+            "a delta is not a bundle publish request"
+        );
+        let delta = request_body["delta"].as_str().expect("delta base64");
+        assert_eq!(
+            base64_decode(delta).expect("delta bytes"),
+            delta_bytes,
+            "the bridge receives the canonical delta bytes"
+        );
     }
 
     #[tokio::test]
