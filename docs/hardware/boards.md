@@ -38,6 +38,28 @@ store-and-forward on repeaters, USB/BLE companion link, GNSS NMEA parsing, batte
 telemetry and region duty-cycle budgeting. Store-and-forward is enabled by default on repeaters
 and gateways only (it needs the larger flash/queue budget and mains/solar power).
 
+**Opt-in page cache (v0.9 working tree).** The firmware can additionally cache public OMPage
+blocks/manifests and answer flow-C requests, but only after `pages.cache=1` is set and never for
+direct or private-channel content. The cache unit is a 2 KiB slot. The compiled ceiling is derived
+from the documented flash size (1/64 of flash, capped at 64 KiB, rounded down to 4 KiB); the runtime
+`pages.max_bytes` can only lower it. These are **size-policy** ceilings, not flash-wear or endurance
+measurements (endurance is hardware QA). Contract:
+[pages-repeater-cache.md §3](../design/pages-repeater-cache.md#3-cache-unit-and-per-board-limits).
+
+| Board | Documented flash | Page-cache ceiling | Slots (2 KiB) | Default cache |
+| --- | --- | --- | --- | --- |
+| T1000-E | 1 MiB internal | 16 KiB | 8 | off |
+| RAK4631 solar | 1 MiB internal | 16 KiB | 8 | off |
+| Seeed Solar P1 | 2 MiB QSPI | 32 KiB | 16 | off |
+| Heltec Tracker | 8 MiB | 64 KiB | 32 | off |
+
+The cache shares `InternalFS`/LittleFS with the identity, config, sequence and store blobs. On the
+nRF52 boards the application partition and SoftDevice leave less usable flash than the raw 1 MiB,
+which is why the ceiling is deliberately small and opt-in. The firmware storage backend does not
+use the Seeed P1's 2 MiB QSPI or the Heltec module's 8 MiB in v0.9, so those ceilings are a
+conservative fraction of the documented total rather than a claim that the whole part is
+cacheable. Enabling the cache does not change the board's role or its store-and-forward quota.
+
 > **First article (2026-11-26/27):** the Seeed T1000-E and RAK WisBlock 4631 now build locally with
 > PlatformIO, flash via UF2/nrfutil, boot, report `radio=ok`, answer the USB companion
 > Ping/Hello/Stats, and pass a two-node RF test in both directions on their product images
@@ -452,7 +474,7 @@ Prices are indicative and change; verify region/band before ordering.
 | Role | Boards | Behaviour |
 | --- | --- | --- |
 | `tracker` | T1000-E, Heltec Tracker | Announces every 30 min, shares GNSS position every 5 min (channel + gateway fallback), low-power aware, BLE/USB companion. |
-| `repeater` | RAK solar, Seeed Solar P1 | Announces every 60 min, floods all floodable frames with TTL−1, stores encrypted envelopes for offline peers (72 h / capacity-bounded), no position sharing. |
+| `repeater` | RAK solar, Seeed Solar P1 | Announces every 60 min, floods all floodable frames with TTL−1, stores encrypted envelopes for offline peers (72 h / capacity-bounded), no position sharing. Optionally caches public page blocks (`pages.cache=1`, off by default) and serves flow-C requests from them. |
 | `gateway` | Seeed Solar P1, RAK (optional) | Repeater + telemetry beacons to a status channel; WiFi/Ethernet bridge support is v0.2+ (ESP32 WiFi/BLE hardware present). |
 | `client` | any board via companion `ConfigSet node.class=client` | Companion-attached node; app owns messaging. |
 

@@ -35,6 +35,7 @@
     "openmesh/om_dedup.h",
     "openmesh/om_region.h",
     "openmesh/om_store.h",
+    "openmesh/om_pages.h",
     "openmesh/om_companion.h",
     "openmesh/om_gps.h",
     "openmesh/om_power.h",

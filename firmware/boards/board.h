@@ -209,6 +209,16 @@ inline const BoardUx* boardUxForBoard(const char* id) {
     return nullptr;
 }
 
+// Page-cache capacity ceiling per board class (v0.9, opt-in, default off). Derived from the
+// documented flash size, not from flash-wear measurements: 1/64 of flash, capped at 64 KiB and
+// rounded down to a whole 4 KiB step. This is a conservative policy ceiling; endurance and
+// write amplification remain hardware QA (docs/design/pages-repeater-cache.md §4).
+constexpr uint32_t pageCacheBytesForFlash(uint32_t flash_bytes) {
+    uint32_t bytes = flash_bytes / 64u;
+    if (bytes > 65536u) bytes = 65536u;
+    return (bytes / 4096u) * 4096u;
+}
+
 struct Board {
     const char* id = "";
     const char* display_name = "";

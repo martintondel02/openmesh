@@ -19,6 +19,17 @@
 
 namespace om {
 
+// Storage backend injected by the board HAL (LittleFS on ESP32, InternalFileSystem on nRF52,
+// in-memory on host). Defined here (not om_engine.h) so the page cache can use it without
+// depending on the engine.
+class StorageBackend {
+public:
+    virtual ~StorageBackend() = default;
+    virtual bool load(const char* name, uint8_t* out, size_t capacity, size_t& len) = 0;
+    virtual bool save(const char* name, const uint8_t* data, size_t len) = 0;
+    virtual bool remove(const char* name) = 0;
+};
+
 struct StoredEnvelope {
     bool used = false;
     NodeId dst{};

@@ -89,6 +89,15 @@ int main(int argc, char** argv) {
     RUN_TEST(test_indicator_config_v2_migration);
     RUN_TEST(test_board_indicator_capabilities);
 
+    // v0.9 opt-in repeater / room-server page cache
+    RUN_TEST(test_page_cache_put_get_lru_quota_dedup);
+    RUN_TEST(test_page_cache_persistence_and_restart);
+    RUN_TEST(test_page_cache_disabled_noop);
+    RUN_TEST(test_page_flow_c_request_policy);
+    RUN_TEST(test_page_cache_engine_public_channel_and_flow_c);
+    RUN_TEST(test_page_config_v4_migration);
+    RUN_TEST(test_board_page_cache_budget);
+
     // Golden vectors
     RUN_TEST(test_vectors_frame);
     RUN_TEST(test_vectors_identity);

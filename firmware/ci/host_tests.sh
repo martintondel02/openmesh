@@ -68,6 +68,11 @@ for f in "${sources[@]}"; do
   objects+=("$obj")
 done
 
+# Compile-only check: a board with no page cache (insufficient flash / disabled feature) still
+# builds the cache core and no-ops at runtime.
+echo "==> compiling the no-page-cache configuration"
+$CXX "${CXXFLAGS[@]}" -DOM_PAGE_CACHE_BYTES=0 -c "$LIB/src/om_pages.cpp" -o "$OUT/no_page_cache.o"
+
 $CXX -o "$OUT/test_protocol" "${objects[@]}" "${LDFLAGS[@]}"
 echo "==> running firmware protocol tests"
 cd "$ROOT"

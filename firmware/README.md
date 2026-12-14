@@ -122,7 +122,7 @@ passes.
 | Role | Selected by | Behaviour |
 | --- | --- | --- |
 | `tracker` | board default on T1000-E / Heltec, or `node.class=tracker` | Announces every 30 min ±10 %, shares GNSS position every 5 min (channel, falling back to a direct message to a known gateway/repeater because a signed `GroupMessage` usually exceeds one frame), telemetry every 15 min, low-battery policy, USB/BLE companion. |
-| `repeater` | board default on RAK solar / Seeed solar | Announces every 60 min, floods every floodable frame with TTL−1, retains encrypted `Data`/`Resource` envelopes for unicast destinations (72 h / 48 envelopes), offer-want replay, no position sharing. |
+| `repeater` | board default on RAK solar / Seeed solar | Announces every 60 min, floods every floodable frame with TTL−1, retains encrypted `Data`/`Resource` envelopes for unicast destinations (72 h / 48 envelopes), offer-want replay, no position sharing. With the opt-in v0.9 page cache it can also cache and re-serve public page blocks (§3.3). |
 | `gateway` | `node.class=gateway` | Repeater plus telemetry beacons. WiFi/Ethernet bridging is v0.2+; the ESP32-S3 hardware is present. |
 | `client` | companion `ConfigSet` | Radio as a modem: app owns messaging; radio still relays/announces in standalone mode. |
 
@@ -253,11 +253,12 @@ persisted configuration is loaded, so a saved `ui.quiet=1` keeps the node dark a
 `ui.heartbeat=0` disables only the idle heartbeat (a 10 ms flash every 10 s) and leaves event
 patterns untouched.
 
-**Persistence.** `om_cfg.bin` bumps to **v4**: one UI flags byte (bit0 `ui.led`, bit1 `ui.sound`,
-bit2 `ui.quiet`, bit3 `ui.heartbeat`) after the v3 `mesh.relay` byte and before the CRC32. The
-loader accepts **90-byte v2, 91-byte v3 and 92-byte v4 files** (total file bytes including the
-4-byte CRC32; bodies are 86/87/88 bytes), so v2/v3 configs survive and the UI keys keep their board
-defaults. The in-tree loader never accepted v1; v1 is not claimed.
+**Persistence.** `om_cfg.bin` is **v5** in the v0.9 working tree: after the v4 UI flags byte come
+the page-cache keys (enable byte, `u32` `pages.max_bytes`, `u32` `pages.ttl`), then the CRC32. The
+loader accepts **90-byte v2, 91-byte v3, 92-byte v4 and 101-byte v5 files** (total file bytes
+including the 4-byte CRC32; bodies 86/87/88/97 bytes), so older configs survive: the v2–v4 page
+keys keep their board/bootstrap defaults (cache off, quota = compiled cap, TTL 0). The in-tree
+loader never accepted v1; v1 is not claimed.
 
 **Board limits.** The firmware cannot invent a colour the hardware does not have and never claims
 to. The T1000-E has **one physical indicator with two GPIO channels**: green (P0.24) and red
@@ -280,6 +281,43 @@ matrix: [docs/hardware/boards.md §2.5](../docs/hardware/boards.md).
 message is unchanged (generic CBOR entries array); the firmware's internal Config decode capacity
 is raised 12 → 15 so a response can carry the implemented 15-key set. User-facing wording lives in
 the help topic [Lights, sounds and button feedback](../content/help/hardware-indicators.md).
+
+---
+
+## 3.3 Opt-in repeater / room-server page cache (v0.9 working tree)
+
+> **Status:** v0.9 working tree. The firmware version string is still `0.8.0`; no wire/vector change.
+> Contract: [docs/design/pages-repeater-cache.md](../docs/design/pages-repeater-cache.md).
+
+A repeater or room server can cache public OMPage blocks and signed manifests, and answer flow-C
+requests (`OM/page/1 root <site>` / `OM/page/1 block <block>`) from flash. The cache is **off by
+default** and never stores private content:
+
+* **Ingest** happens only when `pages.cache=1`, the resource is an Attachment page-MIME resource
+  (manifest or page) that arrived on a channel the firmware marks **public**, the sealed blob hash
+  matches, the blob decrypts and (manifests only) the Ed25519 site signature verifies. Direct
+  messages and private channels are never cached. The built-in default channel is marked public at
+  boot; companion-added channels stay private.
+* **Unit and quota:** one 2 KiB slot per page document or manifest. Per-board compiled ceilings are
+  derived from the documented flash size (1 MiB → 16 KiB / 8 slots, 2 MiB → 32 KiB / 16 slots,
+  8 MiB → 64 KiB / 32 slots) and `pages.max_bytes` can only lower them. The cache lives on
+  `InternalFS`/LittleFS (internal flash); the Seeed P1's 2 MiB QSPI and the Heltec module's 8 MiB
+  are not used by that backend, so those figures are conservative fractions of the documented
+  total. This is a size policy, not a flash-wear measurement; endurance remains hardware QA.
+* **LRU + dedup:** content-addressed blocks are stored once; eviction is least-recently-used.
+  `pages.ttl` (seconds, default 0) adds optional age expiry. Persistence is per-block blobs plus a
+  small CRC-checked index; every block write is read back and compared before it can be indexed.
+* **Flow C:** only cached public manifests/blocks are served, rate-limited to 1 req/s and 60/min
+  per sender, with no crawling or proxying. Responses use the ordinary direct resource path
+  (manifest + paced 180-byte chunks, window/complete ACKs) and respect the duty-cycle token bucket
+  and companion-priority policy (serving pauses while an app is attached/active). A miss is silent.
+* **Clearing:** `Engine::clearPageCache()` is the factory-reset hook; disabling the cache stops
+  ingest/serving but does not erase it. v0.9 firmware has no separate factory-reset companion
+  command (the companion `Reset` type only reboots).
+
+The cache core is Arduino-free (`lib/openmesh/om_pages.{h,cpp}`) and host-tested; a build with
+`OM_PAGE_CACHE_BYTES=0` compiles it out and no-ops. New `Stats` entries: `pages_blocks`,
+`pages_bytes`, `pages_served`, `pages_evictions`.
 
 ---
 
@@ -381,6 +419,9 @@ Configuration keys accepted through `ConfigSet` (one key/value per message):
 | `ui.sound` | `0`/`1` | buzzer chirps; default `0` on every board — sound is opt-in until bench-verified (§3.2) |
 | `ui.quiet` | `0`/`1` | silent mode: all light and sound off, pending patterns cleared |
 | `ui.heartbeat` | `0`/`1` | idle heartbeat only; off by default on the solar boards |
+| `pages.cache` | `0`/`1` | opt-in page cache (default `0`); rejected if the build has no cache capacity |
+| `pages.max_bytes` | `0..compiled cap` | runtime quota in bytes; above the per-board cap is rejected, `0` disables; below one 2 KiB slot rounds up |
+| `pages.ttl` | seconds `0..31536000` | optional age expiry on top of LRU (default `0` = LRU only; the age clock restarts at boot) |
 
 The default channel (`OM_DEFAULT_CHANNEL_NAME`, default `openmesh-public`) is derived from a
 well-known string and is **public by design**; it makes out-of-the-box mesh testing work. Add a
@@ -417,7 +458,8 @@ select it in `platformio.ini`, add the board to `apps/flasher/boards.json` and `
 
 `ci/build.yml` (copy to `.github/workflows/firmware.yml`) runs:
 
-* `host-tests`: `ci/host_tests.sh` plus `pio test -e native` on Ubuntu;
+* `host-tests`: `ci/host_tests.sh` plus `pio test -e native` on Ubuntu (the script also compiles
+  `om_pages.cpp` with `OM_PAGE_CACHE_BYTES=0` to prove the no-cache build);
 * `build`: a PlatformIO matrix for the four board environments, uploading `.uf2`/`.bin`/`.hex`
   artifacts;
 * release jobs can attach the artifacts as `openmesh-<board>.uf2` and
@@ -428,7 +470,7 @@ select it in `platformio.ini`, add the board to `apps/flasher/boards.json` and `
 
 
 > **Verification status:** the portable protocol core is validated on host against all golden
-> vectors (64 cases / 4 140 assertions) and the native PlatformIO env. All four hardware-target
+> vectors (71 cases / 4 275 assertions) and the native PlatformIO env. All four hardware-target
 > PlatformIO builds succeed locally (`t1000e`, `rak4631_solar`, `seeed_solar`, `heltec_tracker`);
 > the four-board matrix in CI (`ci/build.yml`) is the required gate. Hardware bring-up remains a
 > board-by-board gate; see §8.1 and §9.
@@ -509,9 +551,11 @@ These are tracked for v0.1.x/M1 and are worth reading before trusting the firmwa
    overhead, so a position usually exceeds 218 bytes. v0.1 falls back to a direct AEAD message to
    a known gateway/repeater (which fits) instead of implementing chunked `long_text` resources for
    positions. Proper resource fallback is M1.
-8. **Firmware does not reassemble resources.** `Resource` frames are forwarded and surfaced to
-   the companion app (which owns reassembly/ARQ); the radio never decrypts chunks, matching the
-   spec's relay model.
+8. **Firmware resource reassembly is page-cache-only.** General `Resource` frames are still
+   forwarded and surfaced to the companion app, which owns media reassembly/ARQ. The v0.9 page
+   cache is the one exception: when enabled, it reassembles page-MIME resources that arrive on a
+   public channel, verifies and decrypts them, and sends resource window/complete ACKs. Direct or
+   private-channel resources are never reassembled or cached by the radio.
 9. **Wall-clock timestamps** are boot-relative until the platform provides a real time source;
    GNSS date/time parsing is not wired into `setWallTime` yet. Companion/bridge-supplied
    timestamps are unaffected.
@@ -521,6 +565,14 @@ These are tracked for v0.1.x/M1 and are worth reading before trusting the firmwa
 11. **Store queue flash wear.** The queue is persisted every 5 minutes when dirty (13.4 KiB
     rewrite). Repeaters with high envelope turnover may rewrite frequently; long-term this wants
     an append-only log with wear levelling. v0.1 documents the trade-off rather than solving it.
+11a. **Page-cache flash wear is unmeasured.** A cached page block is written once (plus a small
+    CRC-checked index when the entry set changes); hits never write. Repeated add/evict cycles,
+    write amplification and endurance are hardware-QA items. v0.9 sets a size ceiling from the
+    documented flash size only and makes no wear-cycle claim. Bridge-pushed *direct* public sites
+    are also not cached: only public-channel page resources are admitted (v1.0 allowlist).
+    Block admission is per verified resource, not yet gated on a cached manifest, so a public-
+    channel sender can consume cache slots up to the quota/LRU bound; manifest-gated admission is
+    a v1.0 hardening item.
 12. **Regulatory override surfaces.** The firmware companion accepts override fields without the
     typed acknowledgement required by the bridge/CLI/UI (local physical-access trust boundary).
     The warning is surfaced as a serial log line, a companion `Event` and `Stats.override_active`;

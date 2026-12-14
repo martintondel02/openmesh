@@ -15,6 +15,7 @@
 #include "openmesh/om_gps.h"
 #include "openmesh/om_identity.h"
 #include "openmesh/om_messages.h"
+#include "openmesh/om_pages.h"
 #include "openmesh/om_power.h"
 #include "openmesh/om_region.h"
 #include "openmesh/om_store.h"
@@ -38,22 +39,17 @@
 
 namespace om {
 
-// Storage backend injected by the board HAL (LittleFS on ESP32, InternalFileSystem on nRF52,
-// in-memory on host).
-class StorageBackend {
-public:
-    virtual ~StorageBackend() = default;
-    virtual bool load(const char* name, uint8_t* out, size_t capacity, size_t& len) = 0;
-    virtual bool save(const char* name, const uint8_t* data, size_t len) = 0;
-    virtual bool remove(const char* name) = 0;
-};
-
 struct ChannelConfig {
     char name[16]{};
     uint8_t name_len = 0;
     uint8_t psk[32]{};
     NodeId id{};
     bool used = false;
+    // Local trust decision: true only for a channel whose PSK is deliberately published (the
+    // firmware's documented default channel or the canonical Public Mesh channel). Page resources
+    // are cached only when they arrive on such a channel (v0.9 repeater page cache). This is not
+    // wire metadata: a private channel is never marked public by an incoming frame.
+    bool public_channel = false;
 };
 
 struct EngineConfig {
@@ -84,6 +80,12 @@ struct EngineConfig {
     bool ui_sound = false;     // ui.sound: buzzer chirps
     bool ui_quiet = false;     // ui.quiet: silent mode (light and sound off)
     bool ui_heartbeat = false; // ui.heartbeat: idle indicator heartbeat
+    // Opt-in repeater/room-server page cache (v0.9). Off by default. `pages_max_bytes` is clamped
+    // to the compiled per-board capacity (OM_PAGE_CACHE_BYTES); 0 means no cache. The cache only
+    // ever holds page resources observed on a channel marked public (ChannelConfig.public_channel).
+    bool pages_cache = false;
+    uint32_t pages_max_bytes = (uint32_t)OM_PAGE_CACHE_BYTES;
+    uint32_t pages_ttl_seconds = 0;  // 0 = LRU only, no age-based expiry
     uint32_t announce_interval_ms = (uint32_t)kAnnounceIntervalClientMs;
     uint32_t telemetry_interval_ms = 900000;  // 15 min for infrastructure nodes
 };
@@ -271,7 +273,10 @@ public:
 
     // --- Configuration / introspection -----------------------------------------------------
     bool applyConfig(const char* key, const char* value);
-    void setChannel(const char* name, const uint8_t psk[32]);
+    // The third argument marks a channel whose PSK is deliberately published (the documented
+    // default channel, or the canonical Public Mesh channel). Only such channels are eligible for
+    // page-cache ingest; this is a local trust decision, never derived from a frame.
+    void setChannel(const char* name, const uint8_t psk[32], bool public_channel = false);
     void clearChannels();
     const EngineConfig& config() const { return config_; }
     EngineConfig& mutableConfig() { return config_; }
@@ -282,6 +287,13 @@ public:
     EventQueue& events() { return events_; }
     const StoreQueue& store() const { return store_; }
     StoreQueue& mutableStore() { return store_; }
+    const PageCache& pages() const { return pages_; }
+    PageCache& mutablePages() { return pages_; }
+    // Persists dirty page-cache metadata/blocks and the factory-reset clear hook (wired by the
+    // board/main loop; there is no separate firmware factory-reset command in v0.9).
+    bool savePages(uint64_t now_ms);
+    bool pagesDirty() const { return pages_.dirty(); }
+    bool clearPageCache(uint64_t now_ms);
     // --- Regulatory policy ------------------------------------------------------------------
     bool overrideActive() const { return override_active_; }
     const char* overrideWarning() const {
@@ -333,6 +345,18 @@ private:
     void pushError(const char* detail);
     int channelIndex(const NodeId& id) const;
     bool channelIsValid(int index) const;
+    bool channelIsPublic(int index) const;
+    // --- v0.9 page cache / flow C -----------------------------------------------------------
+    // A page resource transfer is cached only when it arrived on a public channel. One incoming
+    // page transfer is reassembled at a time (bounded RAM); a later manifest replaces it.
+    void maybeBeginPageAssembly(const Frame& frame, const ResourceManifest& manifest,
+                                int channel_index, uint64_t now_ms);
+    void handlePageChunk(const Frame& frame, int channel_index, uint64_t now_ms);
+    void completePageAssembly(uint64_t now_ms);
+    void sendPageWindowAck(AckKind kind, bool complete, uint64_t now_ms);
+    void startPageServe(const NodeId& peer, const PageCacheReply& reply, uint64_t now_ms);
+    void tickPageServe(uint64_t now_ms);
+    void handlePageServeAck(const NodeId& from, const Ack& ack, uint64_t now_ms);
     uint32_t jitter(uint32_t interval_ms);
     uint32_t nextRandomId();
     // Recomputes budget configuration, effective power clamp and the override-active flag after
@@ -399,6 +423,52 @@ private:
     uint64_t last_gps_position_ms_ = 0;
     bool started_ = false;
     uint8_t save_scratch_[StoreQueue::kSerializedSize]{};
+
+    // --- v0.9 page cache --------------------------------------------------------------------
+    PageCache pages_{};
+    // Decrypted page plaintext scratch, kept off the 4 KiB nRF52 loop stack.
+    uint8_t page_plain_[kPageSlotBytes]{};
+    static constexpr size_t kPageServeMaxChunks = 16;
+    struct PageAssemblyState {
+        bool active = false;
+        NodeId src{};
+        int channel_index = -1;
+        uint32_t res_id = 0;
+        uint32_t msg_id = 0;
+        uint16_t total_len = 0;
+        uint16_t chunk_bytes = 0;
+        uint16_t chunk_count = 0;
+        uint8_t sha256[32]{};
+        bool is_manifest = false;
+        uint8_t blob[kPageBlobBytes]{};
+        uint32_t received_mask = 0;  // chunk_count <= 16
+        uint16_t received_count = 0;
+        uint8_t since_ack = 0;
+        uint64_t started_ms = 0;
+    } assembly_{};
+    struct PageServeState {
+        bool active = false;
+        NodeId peer{};
+        PublicIdentity peer_ident{};
+        uint32_t msg_id = 0;
+        uint32_t res_id = 0;
+        uint16_t total_len = 0;
+        uint16_t chunk_bytes = 0;
+        uint16_t chunk_count = 0;
+        uint8_t manifest[160]{};
+        uint16_t manifest_len = 0;
+        bool manifest_sent = false;
+        uint32_t sent_mask = 0;
+        uint32_t acked_mask = 0;
+        uint32_t seqs[kPageServeMaxChunks]{};
+        uint64_t started_ms = 0;
+        uint64_t last_batch_ms = 0;
+        uint64_t last_progress_ms = 0;
+        uint8_t retries = 0;
+        bool is_manifest = false;
+        uint8_t blob[kPageBlobBytes]{};
+    } serve_{};
+    uint64_t last_pages_save_ms_ = 0;
 };
 
 }  // namespace om

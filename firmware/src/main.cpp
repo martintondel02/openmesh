@@ -247,7 +247,10 @@ void configureEngine() {
     g_engine.begin(g_identity, config, hal::randomBytes, nullptr, &g_storage);
     uint8_t channel_psk[32];
     defaultChannelPsk(OM_DEFAULT_CHANNEL_NAME, channel_psk);
-    g_engine.setChannel(OM_DEFAULT_CHANNEL_NAME, channel_psk);
+    // The documented default channel is deliberately public (well-known PSK, see firmware/README
+    // and docs/hardware/boards.md). Only channels marked public are eligible for page-cache
+    // ingest; companion-added channels stay private unless the boot code marks them.
+    g_engine.setChannel(OM_DEFAULT_CHANNEL_NAME, channel_psk, /*public_channel=*/true);
     size_t store_len = 0;
     if (g_storage.load(kStoreFile, g_store_buffer, sizeof(g_store_buffer), store_len)) {
         g_engine.loadStoreBuffer(g_store_buffer, store_len, millis());

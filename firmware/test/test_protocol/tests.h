@@ -76,6 +76,15 @@ void test_indicator_cooldown_and_queue_bounds();
 void test_indicator_config_v2_migration();
 void test_board_indicator_capabilities();
 
+// v0.9 opt-in repeater / room-server page cache.
+void test_page_cache_put_get_lru_quota_dedup();
+void test_page_cache_persistence_and_restart();
+void test_page_cache_disabled_noop();
+void test_page_flow_c_request_policy();
+void test_page_cache_engine_public_channel_and_flow_c();
+void test_page_config_v4_migration();
+void test_board_page_cache_budget();
+
 // Golden-vector replay (protocol/vectors/*.json; skipped when absent).
 void test_vectors_frame();
 void test_vectors_identity();

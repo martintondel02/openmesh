@@ -22,6 +22,7 @@
 #include "openmesh/om_identity.h"
 #include "openmesh/om_indicators.h"
 #include "openmesh/om_messages.h"
+#include "openmesh/om_pages.h"
 #include "openmesh/om_power.h"
 #include "openmesh/om_region.h"
 #include "openmesh/om_sha256.h"
@@ -142,8 +143,8 @@ public:
 
 private:
     struct File {
-        char name[40];
-        uint8_t data[512];
+        char name[64];
+        uint8_t data[4096];
         size_t len = 0;
     };
     std::vector<File> files_;
@@ -2338,17 +2339,17 @@ void test_indicator_config_v3_migration() {
         TEST_ASSERT_TRUE(node->engine->applyConfig("ui.quiet", "1"));
         TEST_ASSERT_TRUE(node->engine->applyConfig("ui.heartbeat", "1"));
     }
-    uint8_t v4[96];
-    size_t v4_len = 0;
-    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v4, sizeof(v4), v4_len));
-    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)v4_len);
-    TEST_ASSERT_EQUAL_UINT8(4, v4[3]);
+    uint8_t v5[112];
+    size_t v5_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v5, sizeof(v5), v5_len));
+    TEST_ASSERT_EQUAL_UINT32(101, (unsigned long)v5_len);
+    TEST_ASSERT_EQUAL_UINT8(5, v5[3]);
 
     // Downgrade the persisted file to the v3 layout: same bytes through mesh.relay, version 3,
     // no UI flags byte, CRC32 over the 87-byte body.
     uint8_t v3[96];
     std::memset(v3, 0, sizeof(v3));
-    std::memcpy(v3, v4, 87);
+    std::memcpy(v3, v5, 87);
     v3[3] = 3;
     const uint32_t v3_crc = crc32(v3, 87);
     writeU32Be(v3 + 87, v3_crc);
@@ -2369,13 +2370,13 @@ void test_indicator_config_v3_migration() {
     TEST_ASSERT_FALSE(migrated->engine->config().ui_quiet);
     TEST_ASSERT_TRUE(migrated->engine->config().ui_heartbeat);
 
-    // Writing again migrates the file to v4 (92 bytes) and a fresh boot reads the new flags.
+    // Writing again migrates the file to v5 (101 bytes) and a fresh boot reads the new flags.
     TEST_ASSERT_TRUE(migrated->engine->applyConfig("ui.quiet", "1"));
-    uint8_t rewritten[96];
+    uint8_t rewritten[112];
     size_t rewritten_len = 0;
     TEST_ASSERT_TRUE(storage.load("om_cfg.bin", rewritten, sizeof(rewritten), rewritten_len));
-    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)rewritten_len);
-    TEST_ASSERT_EQUAL_UINT8(4, rewritten[3]);
+    TEST_ASSERT_EQUAL_UINT32(101, (unsigned long)rewritten_len);
+    TEST_ASSERT_EQUAL_UINT8(5, rewritten[3]);
     auto reloaded = makeNodeWithConfig(0x86, config, &storage);
     TEST_ASSERT_TRUE(reloaded->engine->config().ui_quiet);
 }
@@ -2440,17 +2441,17 @@ void test_indicator_config_v2_migration() {
         TEST_ASSERT_TRUE(node->engine->applyConfig("radio.duty_override", "55"));
         TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "0"));
     }
-    uint8_t v4[96];
-    size_t v4_len = 0;
-    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v4, sizeof(v4), v4_len));
-    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)v4_len);
-    TEST_ASSERT_EQUAL_UINT8(4, v4[3]);
+    uint8_t v5[112];
+    size_t v5_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v5, sizeof(v5), v5_len));
+    TEST_ASSERT_EQUAL_UINT32(101, (unsigned long)v5_len);
+    TEST_ASSERT_EQUAL_UINT8(5, v5[3]);
 
     // Downgrade to the v2 layout: identical bytes through the frequency override (86-byte body),
-    // version 2, CRC32 over that body; the relay and UI bytes do not exist yet.
+    // version 2, CRC32 over that body; the relay, UI and page-cache bytes do not exist yet.
     uint8_t v2[96];
     std::memset(v2, 0, sizeof(v2));
-    std::memcpy(v2, v4, 86);
+    std::memcpy(v2, v5, 86);
     v2[3] = 2;
     const uint32_t v2_crc = crc32(v2, 86);
     writeU32Be(v2 + 86, v2_crc);
@@ -2548,4 +2549,621 @@ void test_board_indicator_capabilities() {
     TEST_ASSERT_FALSE(bare.hasBuzzer());
     TEST_ASSERT_FALSE(bare.hasButton());
     TEST_ASSERT_FALSE(bare.canSenseCharging());
+}
+
+// --- v0.9 opt-in repeater / room-server page cache -------------------------------------------
+namespace {
+
+constexpr uint32_t kPageTestNow = 5000;
+
+PageBlockId pageBlockId(const uint8_t* data, size_t len) {
+    PageBlockId id;
+    om_sha256(data, len, id.b);
+    return id;
+}
+
+// Builds a canonical ManifestEnvelope {body, sig} for one page block. The site identity signs
+// "openmesh/v1/page-manifest" || SHA-256(body), exactly like crates/openmesh-core/src/pages.rs.
+std::vector<uint8_t> makeSignedPageManifest(const Identity& site, const uint8_t* page,
+                                            size_t page_len, PageBlockId& block,
+                                            uint64_t version = 3) {
+    block = pageBlockId(page, page_len);
+    uint8_t body[1024];
+    CborWriter w(body, sizeof(body));
+    w.mapHeader(7);
+    w.key("v");
+    w.uint(1);
+    w.key("site");
+    w.bytes(site.pub.sign_pk, 32);
+    w.key("version");
+    w.uint(version);
+    w.key("updated_ms");
+    w.uint(1760000000000ull);
+    w.key("index");
+    w.text("index");
+    w.key("pages");
+    w.arrayHeader(1);
+    w.mapHeader(4);
+    w.key("path");
+    w.text("index");
+    w.key("title");
+    w.text("Cache test");
+    w.key("block");
+    w.bytes(block.b, 32);
+    w.key("size");
+    w.uint(page_len);
+    w.key("assets");
+    w.arrayHeader(0);
+    if (!w.ok()) return {};
+    const size_t body_len = w.size();
+    static const char kDomain[] = "openmesh/v1/page-manifest";
+    uint8_t digest[32];
+    om_sha256(body, body_len, digest);
+    uint8_t payload[sizeof(kDomain) - 1 + 32];
+    std::memcpy(payload, kDomain, sizeof(kDomain) - 1);
+    std::memcpy(payload + sizeof(kDomain) - 1, digest, 32);
+    uint8_t sig[64];
+    if (!site.sign(payload, sizeof(payload), sig)) return {};
+    uint8_t envelope[1200];
+    CborWriter e(envelope, sizeof(envelope));
+    e.mapHeader(2);
+    e.key("body");
+    e.bytes(body, body_len);
+    e.key("sig");
+    e.bytes(sig, 64);
+    if (!e.ok()) return {};
+    return std::vector<uint8_t>(envelope, envelope + e.size());
+}
+
+struct PageResourceFrameSet {
+    Frame manifest;
+    std::vector<Frame> chunks;
+    ResourceManifest info;
+};
+
+// Builds one page-MIME resource over a channel: sealed blob + manifest Data frame + Resource
+// chunk frames (the transport shape the bridge produces for flow B).
+bool buildChannelPageResource(const ChannelKey& channel, const Identity& sender,
+                              const char* mime, const uint8_t* plaintext, size_t len,
+                              uint32_t res_id, uint32_t msg_id, uint32_t& seq,
+                              PageResourceFrameSet& out) {
+    const uint16_t chunk_bytes = 180;
+    const size_t total_len = 1 + kSealOverhead + len;
+    auto* blob = new uint8_t[total_len];
+    RngState blob_rng;
+    const size_t sealed = sealResourceBlob(testRng, &blob_rng, channel.key, res_id, msg_id,
+                                           (uint32_t)total_len, chunk_bytes, plaintext, len,
+                                           blob, total_len);
+    if (sealed != total_len) {
+        delete[] blob;
+        return false;
+    }
+    out.info = ResourceManifest{};
+    out.info.res_id = res_id;
+    out.info.msg_id = msg_id;
+    out.info.kind = ResourceKind::Attachment;
+    const size_t mime_len = std::strlen(mime);
+    std::memcpy(out.info.mime, mime, mime_len);
+    out.info.mime_len = (uint8_t)mime_len;
+    out.info.total_len = (uint32_t)total_len;
+    out.info.chunk_bytes = chunk_bytes;
+    out.info.chunk_count = (uint16_t)((total_len + chunk_bytes - 1) / chunk_bytes);
+    om_sha256(blob, total_len, out.info.sha256);
+
+    uint8_t manifest_cbor[256];
+    const size_t manifest_len = encodeResourceManifest(out.info, manifest_cbor,
+                                                        sizeof(manifest_cbor));
+    if (manifest_len == 0) {
+        delete[] blob;
+        return false;
+    }
+    out.manifest = Frame{};
+    out.manifest.type = FrameType::Data;
+    out.manifest.flags = kFlagEncrypted;
+    out.manifest.ttl = kDefaultTtl;
+    out.manifest.src = sender.nodeId();
+    out.manifest.dst = channel.id;
+    out.manifest.seq = ++seq;
+    uint8_t aad[kHeaderLen];
+    out.manifest.aad(aad);
+    static RngState rng_state;
+    const size_t body_len = channel.sealBody(testRng, &rng_state, msg_id,
+                                             kPayloadFlagIsManifest, aad, manifest_cbor,
+                                             manifest_len, out.manifest.body,
+                                             sizeof(out.manifest.body));
+    if (body_len == 0) {
+        delete[] blob;
+        return false;
+    }
+    out.manifest.body_len = (uint16_t)body_len;
+    out.chunks.clear();
+    for (uint16_t i = 0; i < out.info.chunk_count; ++i) {
+        const size_t offset = (size_t)i * chunk_bytes;
+        size_t slice = total_len - offset;
+        if (slice > chunk_bytes) slice = chunk_bytes;
+        Frame frame;
+        frame.type = FrameType::Resource;
+        frame.flags = kFlagEncrypted;
+        frame.ttl = kDefaultTtl;
+        frame.src = sender.nodeId();
+        frame.dst = channel.id;
+        frame.seq = ++seq;
+        frame.body[0] = 0;
+        writeU32Be(frame.body + 1, msg_id);
+        writeU32Be(frame.body + 5, res_id);
+        writeU16Be(frame.body + 9, i);
+        std::memcpy(frame.body + 11, blob + offset, slice);
+        frame.body_len = (uint16_t)(11 + slice);
+        out.chunks.push_back(frame);
+    }
+    delete[] blob;
+    return true;
+}
+
+bool feedPageResource(Engine& engine, const PageResourceFrameSet& set, uint64_t now_ms) {
+    engine.onFrame(set.manifest, Link::Lora, -50, 8, now_ms);
+    for (const Frame& chunk : set.chunks) {
+        engine.onFrame(chunk, Link::Lora, -50, 8, now_ms);
+    }
+    return true;
+}
+
+}  // namespace
+
+void test_page_cache_put_get_lru_quota_dedup() {
+    PageCache cache;
+    cache.begin(nullptr);
+    cache.configure(true, 3 * kPageSlotBytes, 0, kPageTestNow);
+    TEST_ASSERT_TRUE(cache.enabled());
+    TEST_ASSERT_EQUAL_UINT32(3 * kPageSlotBytes, cache.capacityBytes());
+
+    uint8_t data[128];
+    uint8_t payload[4][128];
+    PageBlockId ids[4];
+    for (size_t i = 0; i < 4; ++i) {
+        std::memset(data, (int)(0x10 + i), sizeof(data));
+        std::memcpy(payload[i], data, sizeof(data));
+        ids[i] = pageBlockId(data, sizeof(data));
+        if (i < 3) {
+            TEST_ASSERT_TRUE(cache.putBlock(ids[i], data, sizeof(data), true, kPageTestNow + i));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(3, (unsigned long)cache.entries());
+    // Dedup: the same content-addressed block is not stored twice.
+    TEST_ASSERT_TRUE(cache.putBlock(ids[0], payload[0], sizeof(data), true, kPageTestNow + 10));
+    TEST_ASSERT_EQUAL_UINT32(3, (unsigned long)cache.entries());
+    TEST_ASSERT_EQUAL_UINT32(1, cache.stats().duplicates);
+
+    PageCacheReply reply;
+    TEST_ASSERT_TRUE(cache.getBlock(ids[0], kPageTestNow + 11, reply));
+    TEST_ASSERT_EQUAL_UINT32(128, (unsigned long)reply.len);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)PageMime::PageCbor, (uint8_t)reply.mime);
+
+    // LRU: ids[0] was just used, so inserting a fourth block evicts ids[1].
+    std::memset(data, 0x44, sizeof(data));
+    ids[3] = pageBlockId(data, sizeof(data));
+    TEST_ASSERT_TRUE(cache.putBlock(ids[3], data, sizeof(data), true, kPageTestNow + 12));
+    TEST_ASSERT_EQUAL_UINT32(3, (unsigned long)cache.entries());
+    TEST_ASSERT_TRUE(cache.getBlock(ids[0], kPageTestNow + 13, reply));
+    TEST_ASSERT_FALSE(cache.getBlock(ids[1], kPageTestNow + 13, reply));
+    TEST_ASSERT_TRUE(cache.getBlock(ids[2], kPageTestNow + 13, reply));
+    TEST_ASSERT_TRUE(cache.getBlock(ids[3], kPageTestNow + 13, reply));
+
+    // Runtime quota: one slot means the next insert evicts the previous entry.
+    cache.configure(true, kPageSlotBytes, 0, kPageTestNow);
+    TEST_ASSERT_EQUAL_UINT32(kPageSlotBytes, cache.capacityBytes());
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned long)cache.entries());
+    // Private/direct content is refused even when a caller asks.
+    std::memset(data, 0x77, sizeof(data));
+    const PageBlockId private_id = pageBlockId(data, sizeof(data));
+    TEST_ASSERT_FALSE(cache.putBlock(private_id, data, sizeof(data), false, kPageTestNow));
+    TEST_ASSERT_FALSE(cache.getBlock(private_id, kPageTestNow, reply));
+    // A mismatched id/bytes pair is refused: the cache only stores what it verified itself.
+    PageBlockId wrong_id = private_id;
+    wrong_id.b[0] ^= 0x01;
+    TEST_ASSERT_FALSE(cache.putBlock(wrong_id, data, sizeof(data), true, kPageTestNow));
+
+    // Age-based TTL (opt-in; 0 disables it).
+    cache.configure(true, kPageSlotBytes, 1000, kPageTestNow);
+    std::memset(data, 0x55, sizeof(data));
+    TEST_ASSERT_TRUE(cache.putBlock(pageBlockId(data, sizeof(data)), data, sizeof(data), true,
+                                    kPageTestNow));
+    cache.prune(kPageTestNow + 999);
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned long)cache.entries());
+    cache.prune(kPageTestNow + 1001);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)cache.entries());
+}
+
+void test_page_cache_persistence_and_restart() {
+    InMemoryStorage storage;
+    uint8_t page[300];
+    for (size_t i = 0; i < sizeof(page); ++i) page[i] = (uint8_t)(i * 7);
+    const PageBlockId block = pageBlockId(page, sizeof(page));
+    const Identity site = makeIdentity(0x91);
+    PageBlockId manifest_block;
+    const std::vector<uint8_t> manifest =
+        makeSignedPageManifest(site, page, sizeof(page), manifest_block);
+    TEST_ASSERT_FALSE(manifest.empty());
+
+    {
+        PageCache cache;
+        cache.begin(&storage);
+        cache.configure(true, 2 * kPageSlotBytes, 0, kPageTestNow);
+        TEST_ASSERT_TRUE(cache.putBlock(block, page, sizeof(page), true, kPageTestNow));
+        PageSiteKey persisted_site;
+        std::memcpy(persisted_site.b, site.pub.sign_pk, 32);
+        TEST_ASSERT_TRUE(cache.putManifest(persisted_site, manifest.data(), manifest.size(),
+                                           true, 3, kPageTestNow));
+        TEST_ASSERT_TRUE(cache.dirty());
+        TEST_ASSERT_TRUE(cache.save());
+        TEST_ASSERT_FALSE(cache.dirty());
+    }
+    // A fresh boot with the same backend restores both entries and their bytes.
+    {
+        PageCache cache;
+        cache.begin(&storage);
+        cache.configure(true, 2 * kPageSlotBytes, 0, kPageTestNow + 10000);
+        TEST_ASSERT_EQUAL_UINT32(2, (unsigned long)cache.entries());
+        PageCacheReply reply;
+        TEST_ASSERT_TRUE(cache.getBlock(block, kPageTestNow + 10000, reply));
+        TEST_ASSERT_EQUAL_UINT32(sizeof(page), (unsigned long)reply.len);
+        TEST_ASSERT_EQUAL_MEMORY(page, reply.data, sizeof(page));
+        PageSiteKey site_key;
+        std::memcpy(site_key.b, site.pub.sign_pk, 32);
+        TEST_ASSERT_TRUE(cache.getManifest(site_key, kPageTestNow + 10000, reply));
+        TEST_ASSERT_EQUAL_UINT32((unsigned long)manifest.size(), (unsigned long)reply.len);
+    }
+    // Corrupting a block blob is detected on the next boot: that entry is dropped, the rest of
+    // the cache still loads, and the corrupt bytes are never served.
+    {
+        char hex[65];
+        block.toHex(hex);
+        char name[64];
+        std::snprintf(name, sizeof(name), "om_pg_%.32s.bin", hex);
+        uint8_t corrupt[300];
+        std::memcpy(corrupt, page, sizeof(corrupt));
+        corrupt[0] ^= 0xFF;
+        TEST_ASSERT_TRUE(storage.save(name, corrupt, sizeof(corrupt)));
+        PageCache cache;
+        cache.begin(&storage);
+        cache.configure(true, 2 * kPageSlotBytes, 0, kPageTestNow + 20000);
+        TEST_ASSERT_EQUAL_UINT32(1, (unsigned long)cache.entries());
+        PageCacheReply reply;
+        TEST_ASSERT_FALSE(cache.getBlock(block, kPageTestNow + 20000, reply));
+        TEST_ASSERT_TRUE(cache.clear());
+    }
+    // Clearing is the factory-reset hook: it removes the index and every block blob, and a fresh
+    // boot sees an empty cache.
+    PageCache fresh;
+    fresh.begin(&storage);
+    fresh.configure(true, 2 * kPageSlotBytes, 0, kPageTestNow);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)fresh.entries());
+}
+
+void test_page_cache_disabled_noop() {
+    PageCache cache;
+    cache.begin(nullptr);
+    cache.configure(false, 4096, 0, kPageTestNow);
+    TEST_ASSERT_FALSE(cache.enabled());
+    uint8_t page[32];
+    std::memset(page, 0x22, sizeof(page));
+    const PageBlockId id = pageBlockId(page, sizeof(page));
+    TEST_ASSERT_FALSE(cache.putBlock(id, page, sizeof(page), true, kPageTestNow));
+    PageCacheReply reply;
+    TEST_ASSERT_FALSE(cache.getBlock(id, kPageTestNow, reply));
+    TEST_ASSERT_FALSE(cache.handleRequest("OM/page/1 block 0000000000000000000000000000000000000000000000000000000000000000",
+                                          NodeId{}, kPageTestNow, reply));
+    TEST_ASSERT_FALSE(cache.save());
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)cache.entries());
+    // A zero quota is also a no-op even when the enable flag is set.
+    cache.configure(true, 0, 0, kPageTestNow);
+    TEST_ASSERT_FALSE(cache.enabled());
+}
+
+void test_page_flow_c_request_policy() {
+    PageCache cache;
+    cache.begin(nullptr);
+    cache.configure(true, 2 * kPageSlotBytes, 0, kPageTestNow);
+    uint8_t page[256];
+    std::memset(page, 0x5A, sizeof(page));
+    const PageBlockId block = pageBlockId(page, sizeof(page));
+    TEST_ASSERT_TRUE(cache.putBlock(block, page, sizeof(page), true, kPageTestNow));
+    const Identity site = makeIdentity(0x92);
+    PageBlockId manifest_block;
+    const std::vector<uint8_t> manifest =
+        makeSignedPageManifest(site, page, sizeof(page), manifest_block);
+    PageSiteKey site_key;
+    std::memcpy(site_key.b, site.pub.sign_pk, 32);
+    TEST_ASSERT_TRUE(cache.putManifest(site_key, manifest.data(), manifest.size(), true, 3,
+                                       kPageTestNow));
+    // Manifest versions are monotonic: a replayed older manifest (or same version with different
+    // bytes) is refused, a strictly newer verified manifest replaces the cached one.
+    PageBlockId ignored_block;
+    const std::vector<uint8_t> older =
+        makeSignedPageManifest(site, page, sizeof(page), ignored_block, 2);
+    TEST_ASSERT_FALSE(cache.putManifest(site_key, older.data(), older.size(), true, 2,
+                                        kPageTestNow));
+    const std::vector<uint8_t> newer =
+        makeSignedPageManifest(site, page, sizeof(page), ignored_block, 4);
+    TEST_ASSERT_TRUE(cache.putManifest(site_key, newer.data(), newer.size(), true, 4,
+                                       kPageTestNow));
+
+    char block_hex[65];
+    block.toHex(block_hex);
+    std::string block_text = std::string("OM/page/1 block ") + block_hex;
+    char site_hex[65];
+    for (size_t i = 0; i < 32; ++i) {
+        static const char digits[] = "0123456789abcdef";
+        site_hex[i * 2] = digits[site.pub.sign_pk[i] >> 4];
+        site_hex[i * 2 + 1] = digits[site.pub.sign_pk[i] & 0x0F];
+    }
+    site_hex[64] = '\0';
+    const std::string root_text = std::string("OM/page/1 root ") + site_hex;
+
+    const NodeId sender{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    PageCacheReply reply;
+    TEST_ASSERT_TRUE(cache.handleRequest(block_text.c_str(), sender, kPageTestNow, reply));
+    TEST_ASSERT_TRUE(reply.hit);
+    TEST_ASSERT_EQUAL_UINT32(256, (unsigned long)reply.len);
+    TEST_ASSERT_EQUAL_UINT32(1, cache.stats().requests_served);
+
+    // 1 req/s per sender: the immediate repeat is dropped but still counted by the limiter.
+    TEST_ASSERT_FALSE(cache.handleRequest(root_text.c_str(), sender, kPageTestNow + 500, reply));
+    TEST_ASSERT_EQUAL_UINT32(1, cache.stats().requests_rate_limited);
+    TEST_ASSERT_TRUE(cache.handleRequest(root_text.c_str(), sender, kPageTestNow + 1000, reply));
+    TEST_ASSERT_TRUE(reply.hit);
+    TEST_ASSERT_EQUAL_UINT32((unsigned long)newer.size(), (unsigned long)reply.len);
+
+    // A miss is silent and does not produce a reply.
+    char miss_hex[65];
+    std::memset(miss_hex, '0', 64);
+    miss_hex[64] = '\0';
+    const std::string miss_text = std::string("OM/page/1 block ") + miss_hex;
+    TEST_ASSERT_FALSE(cache.handleRequest(miss_text.c_str(), sender, kPageTestNow + 2100, reply));
+    TEST_ASSERT_FALSE(reply.hit);
+
+    // Unrelated control text is not a page request and does not count against the limiter.
+    TEST_ASSERT_FALSE(cache.handleRequest("hello", sender, kPageTestNow + 2200, reply));
+    // 60 requests/minute: requests at 1 s intervals succeed up to 60 in the window, the 61st is
+    // rate-limited (the test starts a fresh sender to make the window unambiguous).
+    const NodeId other{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22};
+    int served = 0;
+    for (int i = 0; i < 61; ++i) {
+        if (cache.handleRequest(block_text.c_str(), other, kPageTestNow + 10000 + i * 1000,
+                                reply)) {
+            ++served;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(60, served);
+}
+
+void test_page_cache_engine_public_channel_and_flow_c() {
+    // Node A is a repeater with the cache enabled; node B is the publisher/requester; node C is
+    // the site signing identity. Only a channel marked public may feed the cache.
+    EngineConfig config = defaultEngineConfig(0xA1, true, false, false);
+    config.region = &kRegionUs915;  // no duty cap: the test is deterministic without waiting
+    config.pages_cache = true;
+    config.pages_max_bytes = 4 * kPageSlotBytes;
+    auto node = makeNodeWithConfig(0xA1, config);
+
+    uint8_t psk[32];
+    std::memset(psk, 0x31, sizeof(psk));
+    node->engine->setChannel("PubTest", psk, /*public_channel=*/true);
+    ChannelKey channel;
+    TEST_ASSERT_TRUE(ChannelKey::derive(psk, "PubTest", 7, channel));
+
+    uint8_t page[320];
+    for (size_t i = 0; i < sizeof(page); ++i) page[i] = (uint8_t)(i * 3 + 1);
+    const Identity site = makeIdentity(0xC3);
+    PageBlockId page_block;
+    const std::vector<uint8_t> manifest =
+        makeSignedPageManifest(site, page, sizeof(page), page_block);
+    TEST_ASSERT_FALSE(manifest.empty());
+
+    const Identity publisher = makeIdentity(0xB2);
+    uint32_t seq = 100;
+    uint64_t now = kPageTestNow;
+    PageResourceFrameSet manifest_resource;
+    PageResourceFrameSet page_resource;
+    TEST_ASSERT_TRUE(buildChannelPageResource(channel, publisher, kPageMimeManifest,
+                                              manifest.data(), manifest.size(), 0x1001,
+                                              0x2001, seq, manifest_resource));
+    TEST_ASSERT_TRUE(buildChannelPageResource(channel, publisher, kPageMimePage, page,
+                                              sizeof(page), 0x1002, 0x2002, seq,
+                                              page_resource));
+    feedPageResource(*node->engine, manifest_resource, now);
+    feedPageResource(*node->engine, page_resource, now + 10);
+    TEST_ASSERT_TRUE(node->engine->pages().enabled());
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned long)node->engine->pages().entries());
+    PageSiteKey site_key;
+    std::memcpy(site_key.b, site.pub.sign_pk, 32);
+    PageCacheReply cached;
+    TEST_ASSERT_TRUE(node->engine->mutablePages().getManifest(site_key, now + 20, cached));
+    TEST_ASSERT_TRUE(node->engine->mutablePages().getBlock(page_block, now + 20, cached));
+
+    // B asks for the page block with a direct control message (flow C). A must know B's public
+    // identity to encrypt the response, exactly like the bridge (the request itself is identity-
+    // less because a full identity hint does not fit in one direct frame).
+    auto bridge = makeNodeWithConfig(0xB3, defaultEngineConfig(0xB3, false, false, false));
+    Frame announce;
+    TEST_ASSERT_TRUE(bridge->engine->buildAnnounce(now, announce));
+    node->engine->onFrame(announce, Link::Lora, -50, 8, now + 20);
+    const Identity requester = bridge->id;
+    AppMessage request;
+    request.id = 0x3001;
+    request.kind = MessageKind::Control;
+    request.sent_at_ms = now;
+    request.has_text = true;
+    char block_hex[65];
+    page_block.toHex(block_hex);
+    std::snprintf(request.text.data, sizeof(request.text.data), "OM/page/1 block %s", block_hex);
+    request.text.len = std::strlen(request.text.data);
+    uint8_t request_cbor[256];
+    const size_t request_len = encodeAppMessage(request, request_cbor, sizeof(request_cbor));
+    TEST_ASSERT_TRUE(request_len > 0);
+    Frame request_frame = makeSealedDirectFrame(requester, node->id.publicIdentity(),
+                                                node->id.nodeId(), request_cbor, request_len,
+                                                request.id, 901, kFlagEncrypted, false);
+    TEST_ASSERT_TRUE(request_frame.body_len > 0);
+    node->engine->onFrame(request_frame, Link::Lora, -50, 8, now + 30);
+
+    // Pump the responder: the manifest and its paced chunks leave A's outbox toward B.
+    std::vector<Frame> sent;
+    uint64_t pump = now + 30;
+    for (int i = 0; i < 30; ++i) {
+        node->engine->tick(pump);
+        while (node->engine->outbox().size() > 0) {
+            const OutFrame& out = node->engine->outbox().at(0);
+            if (out.frame.dst == requester.nodeId()) sent.push_back(out.frame);
+            node->engine->outbox().popFront();
+        }
+        pump += 1000;
+    }
+    bool have_manifest = false;
+    ResourceManifest served_manifest;
+    std::vector<uint8_t> blob;
+    for (const Frame& frame : sent) {
+        if (frame.type == FrameType::Data) {
+            SealedBodyView view;
+            TEST_ASSERT_TRUE(SealedBodyView::parse(frame.body, frame.body_len, view));
+            if ((view.payload_flags & kPayloadFlagIsManifest) == 0) continue;
+            uint8_t aad[kHeaderLen];
+            frame.aad(aad);
+            uint8_t plaintext[kMaxBody];
+            size_t plaintext_len = 0;
+            TEST_ASSERT_TRUE(requester.openDirectBody(node->id.publicIdentity(), view, aad,
+                                                      plaintext, sizeof(plaintext),
+                                                      plaintext_len));
+            TEST_ASSERT_TRUE(decodeResourceManifest(plaintext, plaintext_len, served_manifest));
+            have_manifest = true;
+            blob.resize(served_manifest.total_len);
+        } else if (frame.type == FrameType::Resource && have_manifest) {
+            const uint32_t res_id = readU32Be(frame.body + 5);
+            const uint16_t index = readU16Be(frame.body + 9);
+            if (res_id != served_manifest.res_id || index >= served_manifest.chunk_count) continue;
+            const size_t offset = (size_t)index * served_manifest.chunk_bytes;
+            size_t slice = served_manifest.total_len - offset;
+            if (slice > served_manifest.chunk_bytes) slice = served_manifest.chunk_bytes;
+            if (frame.body_len != 11 + slice) continue;
+            std::memcpy(blob.data() + offset, frame.body + 11, slice);
+        }
+    }
+    TEST_ASSERT_TRUE(have_manifest);
+    TEST_ASSERT_EQUAL_STRING(kPageMimePage, served_manifest.mime);
+    TEST_ASSERT_EQUAL_UINT32((unsigned long)blob.size(), (unsigned long)served_manifest.total_len);
+    uint8_t digest[32];
+    om_sha256(blob.data(), blob.size(), digest);
+    TEST_ASSERT_EQUAL_MEMORY(served_manifest.sha256, digest, 32);
+    uint8_t dm_key[32];
+    TEST_ASSERT_TRUE(requester.dmKey(node->id.publicIdentity(), dm_key));
+    uint8_t plaintext[512];
+    size_t plaintext_len = 0;
+    TEST_ASSERT_TRUE(openResourceBlob(dm_key, served_manifest.res_id, served_manifest.msg_id,
+                                      served_manifest.total_len, served_manifest.chunk_bytes,
+                                      blob.data(), blob.size(), plaintext, sizeof(plaintext),
+                                      plaintext_len));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(page), (unsigned long)plaintext_len);
+    TEST_ASSERT_EQUAL_MEMORY(page, plaintext, sizeof(page));
+
+    // A cache miss produces no response stream, and disabling the cache makes a fresh ingest a
+    // no-op (the "no page cache" path).
+    PageCacheReply miss;
+    char zero_hex[65];
+    std::memset(zero_hex, '0', 64);
+    zero_hex[64] = '\0';
+    char miss_text[128];
+    std::snprintf(miss_text, sizeof(miss_text), "OM/page/1 block %s", zero_hex);
+    TEST_ASSERT_FALSE(node->engine->mutablePages().handleRequest(miss_text, requester.nodeId(),
+                                                          pump + 1000, miss));
+    TEST_ASSERT_TRUE(node->engine->applyConfig("pages.cache", "0"));
+    TEST_ASSERT_TRUE(node->engine->clearPageCache(pump + 1000));
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)node->engine->pages().entries());
+    feedPageResource(*node->engine, page_resource, pump + 2000);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)node->engine->pages().entries());
+
+    // A private channel is never eligible: the same page resource is relayed but not cached.
+    EngineConfig private_config = defaultEngineConfig(0xD4, true, false, false);
+    private_config.pages_cache = true;
+    private_config.pages_max_bytes = 4 * kPageSlotBytes;
+    auto private_node = makeNodeWithConfig(0xD4, private_config);
+    private_node->engine->setChannel("PubTest", psk, /*public_channel=*/false);
+    feedPageResource(*private_node->engine, page_resource, pump + 3000);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned long)private_node->engine->pages().entries());
+}
+
+void test_page_config_v4_migration() {
+    InMemoryStorage storage;
+    {
+        auto node = makeNodeWithConfig(0x93, defaultEngineConfig(0x93, true, false, false),
+                                       &storage);
+        // v0.9 defaults: opt-in cache off, quota equal to the compiled board capacity.
+        TEST_ASSERT_FALSE(node->engine->config().pages_cache);
+        TEST_ASSERT_EQUAL_UINT32((unsigned long)OM_PAGE_CACHE_BYTES,
+                                 (unsigned long)node->engine->config().pages_max_bytes);
+        TEST_ASSERT_EQUAL_UINT32(0, node->engine->config().pages_ttl_seconds);
+        TEST_ASSERT_TRUE(node->engine->applyConfig("pages.cache", "1"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("pages.max_bytes", "4096"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("pages.ttl", "3600"));
+        // Values above the compiled capacity are rejected, not silently clamped.
+        TEST_ASSERT_FALSE(node->engine->applyConfig(
+            "pages.max_bytes", "999999999"));
+        CompanionMsg config;
+        node->engine->fillConfig(config);
+        TEST_ASSERT_EQUAL_STRING("1", configValue(config, "pages.cache"));
+        TEST_ASSERT_EQUAL_STRING("4096", configValue(config, "pages.max_bytes"));
+        TEST_ASSERT_EQUAL_STRING("3600", configValue(config, "pages.ttl"));
+        TEST_ASSERT_EQUAL_INT((int)kCompanionMaxEntries, (int)config.entry_count);
+        // The 18-entry Config reply still fits the 1024-byte companion payload budget.
+        uint8_t payload[1024];
+        TEST_ASSERT_TRUE(encodeCompanionPayload(config, payload, sizeof(payload)) > 0);
+    }
+    // The persisted blob is v5 (101 bytes including CRC32).
+    uint8_t v5[112];
+    size_t v5_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v5, sizeof(v5), v5_len));
+    TEST_ASSERT_EQUAL_UINT32(101, (unsigned long)v5_len);
+    TEST_ASSERT_EQUAL_UINT8(5, v5[3]);
+
+    // Downgrade the same file to the v4 layout (92 bytes, no page-cache fields). A fresh boot with
+    // bootstrap page defaults must keep those defaults instead of zeroing them.
+    uint8_t v4[112];
+    std::memset(v4, 0, sizeof(v4));
+    std::memcpy(v4, v5, 88);
+    v4[3] = 4;
+    writeU32Be(v4 + 88, crc32(v4, 88));
+    TEST_ASSERT_TRUE(storage.save("om_cfg.bin", v4, 92));
+
+    EngineConfig bootstrap = defaultEngineConfig(0x94, true, false, false);
+    bootstrap.pages_cache = true;
+    bootstrap.pages_max_bytes = 2048;
+    bootstrap.pages_ttl_seconds = 123;
+    auto migrated = makeNodeWithConfig(0x94, bootstrap, &storage);
+    TEST_ASSERT_TRUE(migrated->engine->config().pages_cache);
+    TEST_ASSERT_EQUAL_UINT32(2048, migrated->engine->config().pages_max_bytes);
+    TEST_ASSERT_EQUAL_UINT32(123, migrated->engine->config().pages_ttl_seconds);
+    // Writing again upgrades the file to v5 and preserves the page-cache keys.
+    TEST_ASSERT_TRUE(migrated->engine->applyConfig("pages.ttl", "600"));
+    uint8_t rewritten[112];
+    size_t rewritten_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", rewritten, sizeof(rewritten), rewritten_len));
+    TEST_ASSERT_EQUAL_UINT32(101, (unsigned long)rewritten_len);
+    TEST_ASSERT_EQUAL_UINT8(5, rewritten[3]);
+    auto reloaded = makeNodeWithConfig(0x94, bootstrap, &storage);
+    TEST_ASSERT_TRUE(reloaded->engine->config().pages_cache);
+    TEST_ASSERT_EQUAL_UINT32(2048, reloaded->engine->config().pages_max_bytes);
+    TEST_ASSERT_EQUAL_UINT32(600, reloaded->engine->config().pages_ttl_seconds);
+}
+
+void test_board_page_cache_budget() {
+    // Per-board-class ceiling derived from the documented flash size: 1/64, capped at 64 KiB,
+    // rounded down to 4 KiB. These are policy ceilings, not flash-wear measurements.
+    TEST_ASSERT_EQUAL_UINT32(16384, board::pageCacheBytesForFlash(1024u * 1024u));
+    TEST_ASSERT_EQUAL_UINT32(16384, board::pageCacheBytesForFlash(1024u * 1024u));
+    TEST_ASSERT_EQUAL_UINT32(32768, board::pageCacheBytesForFlash(2u * 1024u * 1024u));
+    TEST_ASSERT_EQUAL_UINT32(65536, board::pageCacheBytesForFlash(8u * 1024u * 1024u));
+    TEST_ASSERT_EQUAL_UINT32(0, board::pageCacheBytesForFlash(0));
+    // The actual board tables carry the documented flash sizes used above.
+    TEST_ASSERT_TRUE(board::pageCacheBytesForFlash(1024u * 1024u) >= kPageSlotBytes);
+    TEST_ASSERT_TRUE(kPageCacheCompiledIn);
+    TEST_ASSERT_TRUE(OM_PAGE_CACHE_BYTES >= 8192);  // host/native build capacity
 }

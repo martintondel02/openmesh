@@ -127,7 +127,10 @@ bool Engine::begin(const Identity& identity, const EngineConfig& config, RngFn r
     if (config_.relay_role) config_.caps |= kCapRelay;
     if (config_.store_role) config_.caps |= kCapStore;
     recomputeRegulatoryPolicy();
+    pages_.begin(storage_);
     loadPersistedConfig();
+    pages_.configure(config_.pages_cache, config_.pages_max_bytes,
+                     config_.pages_ttl_seconds * 1000u, 0);
     loadStore(0);
     return true;
 }
@@ -142,7 +145,10 @@ void Engine::start(uint64_t now_ms) {
     last_offer_scan_ms_ = now_ms;
 }
 
-void Engine::stop() { started_ = false; }
+void Engine::stop() {
+    started_ = false;
+    if (pages_.dirty()) pages_.save();
+}
 
 uint32_t Engine::jitter(uint32_t interval_ms) {
     if (rng_ == nullptr) return 0;
@@ -290,6 +296,7 @@ void Engine::onFrame(const Frame& frame, Link link, int16_t rssi, int16_t snr, u
             break;
         case FrameType::Resource:
             if (isStorable(frame.type) && !for_me && !for_my_channel) maybeStore(frame, now_ms);
+            if (for_my_channel) handlePageChunk(frame, channelIndex(frame.dst), now_ms);
             maybeRelay(frame, now_ms);
             break;
         case FrameType::StoreOffer:
@@ -456,7 +463,7 @@ void Engine::deliverDirect(const Frame& frame, Link link, int16_t rssi, int16_t 
             return;
         }
         ++stats_.acks_rx;
-        (void)ack;
+        handlePageServeAck(frame.src, ack, now_ms);
         maybeOfferTo(frame.src, false, now_ms);
         return;
     }
@@ -477,6 +484,18 @@ void Engine::deliverDirect(const Frame& frame, Link link, int16_t rssi, int16_t 
     if (!decodeAppMessage(plaintext, plaintext_len, message)) {
         ++stats_.malformed;
         return;
+    }
+    // Flow-C page request (pages.md §6.3): answered from the public page cache only; never a proxy.
+    if (message.kind == MessageKind::Control && message.has_text) {
+        char text[193];
+        const size_t text_len = message.text.len < sizeof(text) - 1 ? message.text.len
+                                                                    : sizeof(text) - 1;
+        std::memcpy(text, message.text.data, text_len);
+        text[text_len] = '\0';
+        PageCacheReply reply;
+        if (pages_.handleRequest(text, frame.src, now_ms, reply)) {
+            startPageServe(frame.src, reply, now_ms);
+        }
     }
     // Application-layer replay suppression by (src, msg_ref) (PROTOCOL.md §7.1).
     bool first_delivery = true;
@@ -540,6 +559,15 @@ void Engine::deliverChannel(const Frame& frame, Link link, int16_t rssi, int16_t
         return;
     }
     if (body.payload_flags & kPayloadFlagIsAck) return;  // ACKs are direct-only
+    if (body.payload_flags & kPayloadFlagIsManifest) {
+        ResourceManifest manifest;
+        if (!decodeResourceManifest(plaintext, plaintext_len, manifest)) {
+            ++stats_.malformed;
+            return;
+        }
+        maybeBeginPageAssembly(frame, manifest, idx, now_ms);
+        return;
+    }
     GroupMessageView group;
     if (!decodeGroupMessage(plaintext, plaintext_len, group)) {
         ++stats_.malformed;
@@ -989,6 +1017,12 @@ void Engine::tick(uint64_t now_ms) {
         buildTelemetry(telemetry, now_ms, frame);
         next_telemetry_ms_ = now_ms + config_.telemetry_interval_ms;
     }
+    pages_.prune(now_ms);
+    tickPageServe(now_ms);
+    if (now_ms - last_pages_save_ms_ >= 300000u) {
+        last_pages_save_ms_ = now_ms;
+        if (pages_.dirty()) pages_.save();
+    }
     // Store offers: scan peers at most every 30 s to keep the loop cheap.
     if (config_.store_role && now_ms - last_offer_scan_ms_ >= 30000u) {
         last_offer_scan_ms_ = now_ms;
@@ -1158,6 +1192,11 @@ void Engine::fillConfig(CompanionMsg& msg) const {
     add("radio.duty_override", signed_tmp);
     u64ToText(config_.frequency_override_khz, tmp, sizeof(tmp));
     add("radio.frequency", tmp);
+    add("pages.cache", config_.pages_cache ? "1" : "0");
+    u64ToText(config_.pages_max_bytes, tmp, sizeof(tmp));
+    add("pages.max_bytes", tmp);
+    u64ToText(config_.pages_ttl_seconds, tmp, sizeof(tmp));
+    add("pages.ttl", tmp);
 }
 
 void Engine::fillStats(CompanionMsg& msg) const {
@@ -1182,6 +1221,10 @@ void Engine::fillStats(CompanionMsg& msg) const {
     add("duty_pct", (uint64_t)(int64_t)effectiveDutyPctValue());
     add("tx_power_dbm", (uint64_t)(int64_t)config_.tx_power_dbm);
     add("frequency_khz", (uint64_t)effectiveFrequencyKhzValue());
+    add("pages_blocks", (uint64_t)pages_.entries());
+    add("pages_bytes", (uint64_t)pages_.usedBytes());
+    add("pages_served", (uint64_t)pages_.stats().requests_served);
+    add("pages_evictions", (uint64_t)pages_.stats().evictions);
 }
 
 // --- Config ---------------------------------------------------------------------------------
@@ -1290,9 +1333,47 @@ bool Engine::applyConfig(const char* key, const char* value) {
     } else if (eq(key, "ui.heartbeat")) {
         config_.ui_heartbeat = std::strcmp(value, "1") == 0;
         accepted = true;
+    } else if (eq(key, "pages.cache")) {
+        const bool on = std::strcmp(value, "1") == 0;
+        if (on && !kPageCacheCompiledIn) return false;  // this build/board has no page cache
+        config_.pages_cache = on;
+        // A zero quota cannot hold a page; enabling restores the compiled default rather than
+        // reporting an enabled cache that would silently store nothing.
+        if (on && config_.pages_max_bytes == 0) {
+            config_.pages_max_bytes = (uint32_t)OM_PAGE_CACHE_BYTES;
+        }
+        accepted = true;
+    } else if (eq(key, "pages.max_bytes")) {
+        const long v = std::strtol(value, nullptr, 10);
+        if (v < 0) return false;
+        if ((uint32_t)OM_PAGE_CACHE_BYTES > 0 && v > (long)OM_PAGE_CACHE_BYTES) return false;
+        uint32_t bytes = (uint32_t)v;
+        if (bytes > 0 && bytes < (uint32_t)kPageSlotBytes) bytes = (uint32_t)kPageSlotBytes;
+        config_.pages_max_bytes = bytes;
+        if (bytes == 0) config_.pages_cache = false;  // a zero quota means no cache
+        accepted = true;
+    } else if (eq(key, "pages.ttl")) {
+        const long v = std::strtol(value, nullptr, 10);
+        // Seconds. 0 disables age-based expiry; the upper bound keeps the 32-bit ms conversion
+        // sane (365 days). LRU still bounds the cache when TTL is 0.
+        if (v < 0 || v > 31536000L) return false;
+        config_.pages_ttl_seconds = (uint32_t)v;
+        accepted = true;
     }
     if (!accepted) return false;
     if (policy_changed) recomputeRegulatoryPolicy();
+    if (key[0] == 'p' && std::strncmp(key, "pages.", 6) == 0) {
+        pages_.configure(config_.pages_cache, config_.pages_max_bytes,
+                         config_.pages_ttl_seconds * 1000u, 0);
+        if (!config_.pages_cache) {
+            // Turning the cache off stops ingest and serving; it is not an erase. Abort any
+            // in-flight page response/reassembly and persist dirty metadata so a reboot sees a
+            // consistent quota.
+            serve_ = PageServeState{};
+            assembly_ = PageAssemblyState{};
+            pages_.save();
+        }
+    }
     persistConfig();
     return true;
 }
@@ -1320,15 +1401,15 @@ void Engine::recomputeRegulatoryPolicy() {
 
 bool Engine::persistConfig() {
     if (storage_ == nullptr) return false;
-    uint8_t buf[96];
+    uint8_t buf[112];
     std::memset(buf, 0, sizeof(buf));
     size_t off = 0;
     buf[off++] = 'O';
     buf[off++] = 'M';
     buf[off++] = 'C';
-    // v4 adds the ui.* indicator flags; v2 and v3 blobs still load and keep the board defaults
-    // for the ui.* keys.
-    buf[off++] = 4;
+    // v5 adds the opt-in page-cache settings (pages.cache/max_bytes/ttl) after the v4 UI flags.
+    // v2-v4 blobs still load and keep the board/bootstrap defaults for the missing keys.
+    buf[off++] = 5;
     auto putName = [&](const char* name, size_t max_len) {
         const size_t n = name != nullptr ? std::strlen(name) : 0;
         const size_t take = n < max_len ? n : max_len - 1;
@@ -1358,6 +1439,12 @@ bool Engine::persistConfig() {
     if (config_.ui_quiet) ui_flags |= 1u << 2;
     if (config_.ui_heartbeat) ui_flags |= 1u << 3;
     buf[off++] = ui_flags;
+    // v5: page cache (opt-in, default off).
+    buf[off++] = config_.pages_cache ? 1 : 0;
+    writeU32Be(buf + off, config_.pages_max_bytes);
+    off += 4;
+    writeU32Be(buf + off, config_.pages_ttl_seconds);
+    off += 4;
     writeU32Be(buf + off, crc32(buf, off));
     off += 4;
     return storage_->save(configFileName(), buf, off);
@@ -1365,13 +1452,14 @@ bool Engine::persistConfig() {
 
 void Engine::loadPersistedConfig() {
     if (storage_ == nullptr) return;
-    uint8_t buf[96];
+    uint8_t buf[112];
     size_t len = 0;
     if (!storage_->load(configFileName(), buf, sizeof(buf), len) || len < 80) return;
     if (buf[0] != 'O' || buf[1] != 'M' || buf[2] != 'C') return;
     const uint8_t version = buf[3];
-    if (version != 2 && version != 3 && version != 4) return;
-    const size_t min_len = version >= 4 ? 92 : (version == 3 ? 91 : 90);
+    if (version < 2 || version > 5) return;
+    const size_t min_len =
+        version >= 5 ? 101 : (version == 4 ? 92 : (version == 3 ? 91 : 90));
     if (len < min_len) return;
     const uint32_t expected_crc = readU32Be(buf + len - 4);
     if (crc32(buf, len - 4) != expected_crc) return;
@@ -1409,6 +1497,26 @@ void Engine::loadPersistedConfig() {
         config_.ui_quiet = (ui_flags & (1u << 2)) != 0;
         config_.ui_heartbeat = (ui_flags & (1u << 3)) != 0;
     }
+    if (version >= 5 && off + 9 <= len - 4) {
+        config_.pages_cache = buf[off++] != 0;
+        config_.pages_max_bytes = readU32Be(buf + off);
+        off += 4;
+        config_.pages_ttl_seconds = readU32Be(buf + off);
+        off += 4;
+    }
+    // Validate/clamp persisted page-cache values; a corrupt or older file can never enlarge the
+    // compiled cache or make a disabled cache serve.
+    if (config_.pages_max_bytes > (uint32_t)OM_PAGE_CACHE_BYTES) {
+        config_.pages_max_bytes = (uint32_t)OM_PAGE_CACHE_BYTES;
+    }
+    if (config_.pages_max_bytes > 0 && config_.pages_max_bytes < (uint32_t)kPageSlotBytes) {
+        config_.pages_max_bytes = (uint32_t)kPageSlotBytes;
+    }
+    if (!kPageCacheCompiledIn) {
+        config_.pages_cache = false;
+        config_.pages_max_bytes = 0;
+    }
+    if (config_.pages_ttl_seconds > 31536000u) config_.pages_ttl_seconds = 31536000u;
     if (region != nullptr) config_.region = region;
     if (profile != nullptr && profileFitsRegion(*profile, *config_.region)) {
         config_.profile = profile;
@@ -1426,15 +1534,19 @@ void Engine::loadPersistedConfig() {
     if (config_.store_role) config_.caps |= kCapStore;
     else config_.caps &= (uint16_t)~kCapStore;
     recomputeRegulatoryPolicy();
+    pages_.configure(config_.pages_cache, config_.pages_max_bytes,
+                     config_.pages_ttl_seconds * 1000u, 0);
 }
 
-void Engine::setChannel(const char* name, const uint8_t psk[32]) {
+void Engine::setChannel(const char* name, const uint8_t psk[32], bool public_channel) {
     if (name == nullptr) return;
     const size_t name_len = std::strlen(name);
     for (size_t i = 0; i < OM_CHANNEL_CAPACITY; ++i) {
         if (channels_[i].used && std::strncmp(channels_[i].name, name, sizeof(channels_[i].name)) == 0) {
-            // Update the PSK in place.
+            // Update the PSK in place. A local public marking is sticky: a later re-key does not
+            // silently turn a private channel public, and an unmarked update does not demote one.
             std::memcpy(channels_[i].psk, psk, 32);
+            channels_[i].public_channel = channels_[i].public_channel || public_channel;
             ChannelKey key;
             ChannelKey::derive(channels_[i].psk, channels_[i].name, channels_[i].name_len, key);
             channels_[i].id = key.id;
@@ -1444,6 +1556,7 @@ void Engine::setChannel(const char* name, const uint8_t psk[32]) {
     for (size_t i = 0; i < OM_CHANNEL_CAPACITY; ++i) {
         if (!channels_[i].used) {
             channels_[i].used = true;
+            channels_[i].public_channel = public_channel;
             copyName(channels_[i].name, sizeof(channels_[i].name), name, name_len);
             channels_[i].name_len = (uint8_t)std::strlen(channels_[i].name);
             std::memcpy(channels_[i].psk, psk, 32);
@@ -1469,6 +1582,335 @@ int Engine::channelIndex(const NodeId& id) const {
 
 bool Engine::channelIsValid(int index) const {
     return index >= 0 && index < (int)OM_CHANNEL_CAPACITY && channels_[index].used;
+}
+
+bool Engine::channelIsPublic(int index) const {
+    return channelIsValid(index) && channels_[index].public_channel;
+}
+
+// --- v0.9 page cache and flow C -------------------------------------------------------------
+bool Engine::savePages(uint64_t now_ms) {
+    (void)now_ms;
+    last_pages_save_ms_ = now_ms;
+    return !pages_.dirty() || pages_.save();
+}
+
+bool Engine::clearPageCache(uint64_t now_ms) {
+    last_pages_save_ms_ = now_ms;
+    serve_ = PageServeState{};
+    assembly_ = PageAssemblyState{};
+    return pages_.clear();
+}
+
+void Engine::maybeBeginPageAssembly(const Frame& frame, const ResourceManifest& manifest,
+                                    int channel_index, uint64_t now_ms) {
+    if (!pages_.enabled() || !channelIsPublic(channel_index)) return;
+    if (manifest.kind != ResourceKind::Attachment) return;
+    char mime[49];
+    const size_t mime_len = manifest.mime_len < sizeof(mime) - 1 ? manifest.mime_len
+                                                                  : sizeof(mime) - 1;
+    std::memcpy(mime, manifest.mime, mime_len);
+    mime[mime_len] = '\0';
+    const bool is_manifest = std::strcmp(mime, kPageMimeManifest) == 0;
+    if (!is_manifest && std::strcmp(mime, kPageMimePage) != 0) return;
+    if (manifest.total_len == 0 || manifest.total_len > kPageBlobBytes) return;
+    if (manifest.chunk_bytes == 0 || manifest.chunk_bytes > kMaxBody - 11) return;
+    if (manifest.chunk_count == 0 || manifest.chunk_count > kPageServeMaxChunks) return;
+    const size_t expected = (manifest.total_len + manifest.chunk_bytes - 1) /
+                            manifest.chunk_bytes;
+    if (expected != manifest.chunk_count) return;
+    if (assembly_.active && assembly_.src == frame.src && assembly_.res_id == manifest.res_id &&
+        assembly_.channel_index == channel_index) {
+        return;  // duplicate manifest for the transfer already being assembled
+    }
+    assembly_ = PageAssemblyState{};
+    assembly_.active = true;
+    assembly_.src = frame.src;
+    assembly_.channel_index = channel_index;
+    assembly_.res_id = manifest.res_id;
+    assembly_.msg_id = manifest.msg_id;
+    assembly_.total_len = (uint16_t)manifest.total_len;
+    assembly_.chunk_bytes = manifest.chunk_bytes;
+    assembly_.chunk_count = manifest.chunk_count;
+    std::memcpy(assembly_.sha256, manifest.sha256, 32);
+    assembly_.is_manifest = is_manifest;
+    assembly_.started_ms = now_ms;
+}
+
+void Engine::sendPageWindowAck(AckKind kind, bool complete, uint64_t now_ms) {
+    if (!assembly_.active) return;
+    Ack ack;
+    ack.kind = kind;
+    ack.msg_id = assembly_.msg_id;
+    ack.has_res_id = true;
+    ack.res_id = assembly_.res_id;
+    ack.timestamp_ms = wallNow(now_ms);
+    if (!complete) {
+        uint16_t next = assembly_.chunk_count;
+        for (uint16_t i = 0; i < assembly_.chunk_count; ++i) {
+            if ((assembly_.received_mask & (1u << i)) == 0) {
+                next = i;
+                break;
+            }
+        }
+        uint32_t bitmap = 0;
+        for (uint16_t bit = 0; bit < 32; ++bit) {
+            const uint32_t idx = (uint32_t)next + 1u + bit;
+            if (idx < assembly_.chunk_count &&
+                (assembly_.received_mask & (1u << idx)) != 0) {
+                bitmap |= 1u << bit;
+            }
+        }
+        ack.has_next_expected = true;
+        ack.next_expected = next;
+        ack.has_bitmap = true;
+        ack.bitmap = bitmap;
+    }
+    Frame frame;
+    buildAck(assembly_.src, ack, now_ms, frame);
+}
+
+void Engine::handlePageChunk(const Frame& frame, int channel_index, uint64_t now_ms) {
+    if (!assembly_.active || assembly_.channel_index != channel_index) return;
+    if (!(assembly_.src == frame.src)) return;
+    if (frame.body_len < 11) return;
+    if (frame.body[0] != 0) return;  // payload_flags MUST be zero for resource chunks
+    const uint32_t res_id = readU32Be(frame.body + 5);
+    if (res_id != assembly_.res_id) return;
+    const uint16_t index = readU16Be(frame.body + 9);
+    if (index >= assembly_.chunk_count) return;
+    const size_t offset = (size_t)index * assembly_.chunk_bytes;
+    if (offset >= assembly_.total_len) return;
+    size_t slice_len = assembly_.total_len - offset;
+    if (slice_len > assembly_.chunk_bytes) slice_len = assembly_.chunk_bytes;
+    if (frame.body_len != 11 + slice_len) return;
+    const uint32_t bit = 1u << index;
+    if ((assembly_.received_mask & bit) != 0) return;  // duplicate chunk
+    std::memcpy(assembly_.blob + offset, frame.body + 11, slice_len);
+    assembly_.received_mask |= bit;
+    ++assembly_.received_count;
+    ++assembly_.since_ack;
+    if (assembly_.received_count == assembly_.chunk_count) {
+        completePageAssembly(now_ms);
+    } else if (assembly_.since_ack >= 8) {
+        assembly_.since_ack = 0;
+        sendPageWindowAck(AckKind::ResourceWindow, false, now_ms);
+    }
+}
+
+void Engine::completePageAssembly(uint64_t now_ms) {
+    if (!assembly_.active) return;
+    uint8_t digest[32];
+    om_sha256(assembly_.blob, assembly_.total_len, digest);
+    if (std::memcmp(digest, assembly_.sha256, 32) != 0) {
+        ++stats_.malformed;
+        assembly_ = PageAssemblyState{};
+        return;
+    }
+    ChannelKey channel;
+    if (!channelIsValid(assembly_.channel_index) ||
+        !ChannelKey::derive(channels_[assembly_.channel_index].psk,
+                            channels_[assembly_.channel_index].name,
+                            channels_[assembly_.channel_index].name_len, channel)) {
+        assembly_ = PageAssemblyState{};
+        return;
+    }
+    uint8_t* plaintext = page_plain_;
+    size_t plaintext_len = 0;
+    if (!openResourceBlob(channel.key, assembly_.res_id, assembly_.msg_id, assembly_.total_len,
+                          assembly_.chunk_bytes, assembly_.blob, assembly_.total_len, plaintext,
+                          kPageSlotBytes, plaintext_len)) {
+        ++stats_.decrypt_errors;
+        assembly_ = PageAssemblyState{};
+        return;
+    }
+    bool stored = false;
+    if (assembly_.is_manifest) {
+        PageManifestInfo info;
+        if (verifyPageManifest(identity_, plaintext, plaintext_len, info)) {
+            stored = pages_.putManifest(info.site, plaintext, plaintext_len,
+                                        /*public_content=*/true, info.version, now_ms);
+        }
+    } else {
+        PageBlockId id;
+        om_sha256(plaintext, plaintext_len, id.b);
+        stored = pages_.putBlock(id, plaintext, plaintext_len, /*public_content=*/true, now_ms);
+    }
+    if (stored) sendPageWindowAck(AckKind::ResourceComplete, true, now_ms);
+    assembly_ = PageAssemblyState{};
+}
+
+void Engine::startPageServe(const NodeId& peer, const PageCacheReply& reply, uint64_t now_ms) {
+    (void)now_ms;
+    if (!pages_.enabled() || serve_.active || !reply.hit || reply.data == nullptr ||
+        reply.len == 0 || reply.len > kPageSlotBytes) {
+        return;
+    }
+    const PeerInfo* info = findPeer(peer);
+    if (info == nullptr || !info->ident.isSelfConsistent()) return;
+    uint8_t dm_key[32];
+    if (!identity_.dmKey(info->ident, dm_key)) return;
+    const uint16_t chunk_bytes = 180;
+    const size_t total_len = 1 + kSealOverhead + reply.len;
+    const uint16_t chunk_count = (uint16_t)((total_len + chunk_bytes - 1) / chunk_bytes);
+    if (chunk_count == 0 || chunk_count > kPageServeMaxChunks) return;
+    serve_ = PageServeState{};
+    serve_.peer = peer;
+    serve_.peer_ident = info->ident;
+    serve_.msg_id = nextRandomId();
+    serve_.res_id = nextRandomId();
+    if (serve_.msg_id == 0) serve_.msg_id = 1;
+    if (serve_.res_id == 0) serve_.res_id = 1;
+    serve_.total_len = (uint16_t)total_len;
+    serve_.chunk_bytes = chunk_bytes;
+    serve_.chunk_count = chunk_count;
+    serve_.is_manifest = reply.mime == PageMime::ManifestCbor;
+    const size_t sealed = sealResourceBlob(rng_, rng_ctx_, dm_key, serve_.res_id, serve_.msg_id,
+                                           serve_.total_len, serve_.chunk_bytes, reply.data,
+                                           reply.len, serve_.blob, sizeof(serve_.blob));
+    secureWipe(dm_key, sizeof(dm_key));
+    if (sealed != serve_.total_len) {
+        serve_ = PageServeState{};
+        return;
+    }
+    ResourceManifest manifest;
+    manifest.res_id = serve_.res_id;
+    manifest.msg_id = serve_.msg_id;
+    manifest.kind = ResourceKind::Attachment;
+    const char* mime = serve_.is_manifest ? kPageMimeManifest : kPageMimePage;
+    const size_t mime_len = std::strlen(mime);
+    std::memcpy(manifest.mime, mime, mime_len);
+    manifest.mime_len = (uint8_t)mime_len;
+    manifest.total_len = serve_.total_len;
+    manifest.chunk_bytes = serve_.chunk_bytes;
+    manifest.chunk_count = serve_.chunk_count;
+    om_sha256(serve_.blob, serve_.total_len, manifest.sha256);
+    const size_t manifest_len = encodeResourceManifest(manifest, serve_.manifest,
+                                                        sizeof(serve_.manifest));
+    if (manifest_len == 0) {
+        serve_ = PageServeState{};
+        return;
+    }
+    serve_.manifest_len = (uint16_t)manifest_len;
+    serve_.active = true;
+    serve_.started_ms = now_ms;
+    serve_.last_progress_ms = now_ms;
+}
+
+void Engine::handlePageServeAck(const NodeId& from, const Ack& ack, uint64_t now_ms) {
+    if (!serve_.active) return;
+    if (!(serve_.peer == from)) return;
+    const bool has_res = ack.has_res_id && ack.res_id == serve_.res_id;
+    if (!has_res || ack.msg_id != serve_.msg_id) return;
+    if (ack.kind == AckKind::ResourceComplete) {
+        serve_ = PageServeState{};
+        return;
+    }
+    if (ack.kind != AckKind::ResourceWindow || !ack.has_next_expected || !ack.has_bitmap) return;
+    const uint32_t before = serve_.acked_mask;
+    uint32_t acked = 0;
+    for (uint16_t i = 0; i < serve_.chunk_count; ++i) {
+        if (i < ack.next_expected) acked |= 1u << i;
+    }
+    for (uint16_t bit = 0; bit < 32; ++bit) {
+        const uint32_t idx = (uint32_t)ack.next_expected + 1u + bit;
+        if (idx < serve_.chunk_count && (ack.bitmap & (1u << bit)) != 0) acked |= 1u << idx;
+    }
+    serve_.acked_mask |= acked;
+    if (serve_.acked_mask != before) {
+        serve_.last_progress_ms = now_ms;
+        serve_.retries = 0;
+    }
+    const uint32_t all = (1u << serve_.chunk_count) - 1u;
+    if ((serve_.acked_mask & all) == all) serve_ = PageServeState{};
+}
+
+void Engine::tickPageServe(uint64_t now_ms) {
+    if (!serve_.active) return;
+    if (now_ms - serve_.started_ms > 180000u) {
+        serve_ = PageServeState{};  // bounded best-effort transfer
+        return;
+    }
+    // Phone-first policy: never spend airtime on a background page response while a companion
+    // link is attached or has just been active. It resumes when the app is quiet.
+    if (companion_link_active_ || companionActive(now_ms)) return;
+    if (!serve_.manifest_sent) {
+        Frame frame;
+        frame.type = FrameType::Data;
+        frame.flags = kFlagEncrypted;
+        frame.ttl = config_.default_ttl;
+        frame.src = identity_.nodeId();
+        frame.dst = serve_.peer;
+        frame.seq = ++seq_;
+        uint8_t aad[kHeaderLen];
+        frame.aad(aad);
+        const size_t body_len = identity_.sealDirectBody(
+            rng_, rng_ctx_, serve_.peer_ident, serve_.msg_id, kPayloadFlagIsManifest, false, aad,
+            serve_.manifest, serve_.manifest_len, frame.body, sizeof(frame.body));
+        if (body_len == 0) {
+            serve_ = PageServeState{};
+            return;
+        }
+        frame.body_len = (uint16_t)body_len;
+        if (queueTx(frame, true, NodeId::zero(), now_ms)) {
+            serve_.manifest_sent = true;
+            serve_.last_batch_ms = now_ms;
+            serve_.last_progress_ms = now_ms;
+        }
+        return;
+    }
+    if (now_ms - serve_.last_batch_ms < 1000u) return;
+
+    const uint32_t all = (1u << serve_.chunk_count) - 1u;
+    uint16_t release[kPageServeMaxChunks];
+    size_t release_count = 0;
+    for (uint16_t i = 0; i < serve_.chunk_count && release_count < 2; ++i) {
+        if ((serve_.sent_mask & (1u << i)) == 0) release[release_count++] = i;
+    }
+    if (release_count == 0) {
+        if (now_ms - serve_.last_progress_ms < 3000u) return;
+        for (uint16_t i = 0; i < serve_.chunk_count && release_count < 2; ++i) {
+            if ((serve_.sent_mask & (1u << i)) != 0 && (serve_.acked_mask & (1u << i)) == 0) {
+                release[release_count++] = i;
+            }
+        }
+        if (release_count == 0) return;
+        if (++serve_.retries > 6) {
+            serve_ = PageServeState{};  // no acknowledged progress after repeated repair attempts
+            return;
+        }
+    }
+    bool queued_any = false;
+    for (size_t r = 0; r < release_count; ++r) {
+        const uint16_t index = release[r];
+        const size_t offset = (size_t)index * serve_.chunk_bytes;
+        size_t slice_len = serve_.total_len - offset;
+        if (slice_len > serve_.chunk_bytes) slice_len = serve_.chunk_bytes;
+        Frame frame;
+        frame.type = FrameType::Resource;
+        frame.flags = kFlagEncrypted;
+        frame.ttl = config_.default_ttl;
+        frame.src = identity_.nodeId();
+        frame.dst = serve_.peer;
+        const uint32_t bit = 1u << index;
+        if ((serve_.sent_mask & bit) == 0) {
+            frame.seq = ++seq_;
+            serve_.seqs[index] = frame.seq;
+        } else {
+            frame.seq = serve_.seqs[index];  // byte-identical retransmission
+        }
+        frame.body[0] = 0;
+        writeU32Be(frame.body + 1, serve_.msg_id);
+        writeU32Be(frame.body + 5, serve_.res_id);
+        writeU16Be(frame.body + 9, index);
+        std::memcpy(frame.body + 11, serve_.blob + offset, slice_len);
+        frame.body_len = (uint16_t)(11 + slice_len);
+        if (!queueTx(frame, true, NodeId::zero(), now_ms)) break;
+        serve_.sent_mask |= bit;
+        queued_any = true;
+    }
+    if (queued_any) serve_.last_batch_ms = now_ms;
+    if ((serve_.acked_mask & all) == all) serve_ = PageServeState{};
 }
 
 }  // namespace om

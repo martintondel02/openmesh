@@ -49,10 +49,10 @@ struct CompanionEntry {
 };
 
 // Config/Stats entry capacity of the decoded message. The wire format is a generic CBOR entries
-// array with no schema limit; this is the firmware-side decode capacity. It is 15 so the Config
-// reply can carry the 11 protocol keys plus the 4 ui.* indicator keys inside the 1024-byte
-// companion payload budget.
-constexpr size_t kCompanionMaxEntries = 15;
+// array with no schema limit; this is the firmware-side decode capacity. It is 18 so the Config
+// reply can carry the 15 protocol/indicator keys plus the 3 v0.9 page-cache keys inside the
+// 1024-byte companion payload budget.
+constexpr size_t kCompanionMaxEntries = 18;
 
 struct CompanionMsg {
     CompanionType type = CompanionType::Ping;
