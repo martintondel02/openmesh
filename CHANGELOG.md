@@ -31,6 +31,11 @@ explicitly.
 - Docs: the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
   (accepted by the owner on 2026-12-14, all ten decisions recorded) and
   [`docs/design/pages.md`](docs/design/pages.md).
+- Core: the OMPage v1 document format — ten declarative block types with strict UTF-8/limit/link
+  validation, deterministic canonical CBOR, SHA-256 content addressing, signed site manifests
+  (`openmesh/v1/page-manifest`), rollback/same-version-equivocation classification, and a checked-in
+  five-page golden fixture site in [`content/pages/`](content/pages/). No OMP/1 wire change and no
+  new resource kind: pages ride the existing Attachment MIME path.
 
 ## [0.7.2] - 2026-12-13
 

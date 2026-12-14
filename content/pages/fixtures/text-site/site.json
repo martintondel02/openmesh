@@ -1,0 +1,17 @@
+{
+  "$comment": "TEST FIXTURE - deterministic key, never a real identity. Regenerate with the ignored pages_fixtures test; see README.md.",
+  "test_key": {
+    "warning": "TEST ONLY: deterministic seed 0x54 repeated 32 times. Never use this key for a real site.",
+    "seed_hex": "5454545454545454545454545454545454545454545454545454545454545454"
+  },
+  "version": 7,
+  "updated_ms": 1767225600000,
+  "index": "index",
+  "pages": [
+    { "path": "index", "title": "Trail notes", "file": "pages/index.json" },
+    { "path": "about", "title": "About this site", "file": "pages/about.json" },
+    { "path": "notes", "title": "Field notes", "file": "pages/notes.json" },
+    { "path": "visit", "title": "Visiting", "file": "pages/visit.json" },
+    { "path": "contact", "title": "Contact", "file": "pages/contact.json" }
+  ]
+}

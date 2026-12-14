@@ -1,0 +1,2406 @@
+//! OMPage v1: signed, content-addressed declarative pages carried as attachment resources.
+//!
+//! The normative contract is `docs/design/pages.md` (v0.8) and ADR-0013. This module is IO-free
+//! and deliberately independent of the radio layer and of the OMP/1 wire format: a page document
+//! or a site manifest is an opaque payload on the existing attachment resource path, distinguished
+//! only by its MIME type ([`MIME_PAGE_CBOR`] and friends). Nothing in this module inspects a frame,
+//! a resource kind or a resource manifest, and nothing here depends on the radio profile.
+//!
+//! # Format
+//!
+//! * Authoring form: JSON (`application/openmesh-page+json`), see [`Page::from_json`].
+//! * Wire form: canonical CBOR (`application/openmesh-page+cbor`): definite lengths, schema field
+//!   order, integers only, no tags, no floats. [`Page::to_cbor`] is the packer encoder and is
+//!   deterministic: the same document always produces the same bytes and block id.
+//! * Content addressing: `block = SHA-256(exact transported bytes)`, see [`block_id`]. The same
+//!   page encoded as JSON and as CBOR has two different block ids by design (pages.md §4.4).
+//! * A site is a full 32-byte Ed25519 public key ([`SiteKey`], 64 lowercase hex characters in
+//!   `om://` addresses) plus a signed manifest ([`ManifestBody`]) binding page paths to block ids
+//!   and a monotonic version. The signature domain is [`MANIFEST_SIGNING_DOMAIN`].
+//!
+//! # Validation split
+//!
+//! [`Page::validate`] is the strict packer check: every limit, text safety, link targets and
+//! supported blocks. [`Page::from_cbor`] / [`Page::from_json`] are the reader path: they reject
+//! unknown format versions and unsafe or oversized text, skip unknown block types (counted by
+//! [`Page::unsupported_blocks`]) and leave blocked external link targets visible to the renderer
+//! through [`Page::blocked_links`], as required by pages.md §4.5 and §4.6.
+//!
+//! Golden fixtures live under `content/pages/` (replayed by
+//! `crates/openmesh-core/tests/pages_fixtures.rs`); they are page fixtures, not OMP/1 protocol
+//! vectors.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::str::FromStr;
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+
+use crate::crypto::Identity;
+use crate::error::{Error, Result};
+use crate::services::{cbor_bytes, cbor_from_bytes};
+
+/// OMPage document format major version implemented by this module (pages.md §4.1).
+pub const PAGE_FORMAT_VERSION: u32 = 1;
+
+/// Site manifest format major version implemented by this module (pages.md §5.2).
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// Signing domain for a site manifest (pages.md §5.3, ADR-0013).
+///
+/// The signed payload is `MANIFEST_SIGNING_DOMAIN || SHA-256(body_bytes)`, 25 + 32 = 57 bytes.
+pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"openmesh/v1/page-manifest";
+
+/// MIME type of a signed manifest envelope (pages.md §6.1).
+pub const MIME_PAGE_MANIFEST_CBOR: &str = "application/openmesh-page-manifest+cbor";
+
+/// MIME type of a page document in canonical CBOR, the default bundle encoding.
+pub const MIME_PAGE_CBOR: &str = "application/openmesh-page+cbor";
+
+/// MIME type of a page document in the JSON authoring/interchange form.
+pub const MIME_PAGE_JSON: &str = "application/openmesh-page+json";
+
+/// MIME type of the local `.ompb` authoring container; never a wire object in v0.8.
+pub const MIME_PAGE_BUNDLE_CBOR: &str = "application/openmesh-page-bundle+cbor";
+
+/// Normative OMPage v1 limits (pages.md §4.2, §5.2).
+///
+/// These are schema limits and are independent of the radio profile. Transport caps
+/// (`util::max_attachment_bytes`) are applied by the packer, never here.
+pub mod limits {
+    /// Maximum blocks in one page document.
+    pub const MAX_BLOCKS_PER_PAGE: usize = 64;
+    /// Maximum characters in a `heading` text.
+    pub const MAX_HEADING_CHARS: usize = 120;
+    /// Maximum characters in a `paragraph` text.
+    pub const MAX_PARAGRAPH_CHARS: usize = 1_000;
+    /// Maximum items in a `list`.
+    pub const MAX_LIST_ITEMS: usize = 20;
+    /// Maximum characters in one `list` item.
+    pub const MAX_LIST_ITEM_CHARS: usize = 200;
+    /// Maximum characters in a `quote` text.
+    pub const MAX_QUOTE_CHARS: usize = 1_000;
+    /// Maximum characters in a `quote` attribution.
+    pub const MAX_ATTRIBUTION_CHARS: usize = 80;
+    /// Maximum characters in a `code` text.
+    pub const MAX_CODE_CHARS: usize = 2_000;
+    /// Maximum characters in a `code` language tag.
+    pub const MAX_CODE_LANG_CHARS: usize = 16;
+    /// Minimum columns in a `table`.
+    pub const MIN_TABLE_COLUMNS: usize = 2;
+    /// Maximum columns in a `table`.
+    pub const MAX_TABLE_COLUMNS: usize = 4;
+    /// Minimum rows in a `table`.
+    pub const MIN_TABLE_ROWS: usize = 1;
+    /// Maximum rows in a `table`.
+    pub const MAX_TABLE_ROWS: usize = 16;
+    /// Maximum characters in one `table` cell.
+    pub const MAX_TABLE_CELL_CHARS: usize = 120;
+    /// Maximum characters in an `image` alt text.
+    pub const MAX_IMAGE_ALT_CHARS: usize = 160;
+    /// Maximum characters in a `link` text.
+    pub const MAX_LINK_TEXT_CHARS: usize = 80;
+    /// Maximum characters in a `callout` title.
+    pub const MAX_CALLOUT_TITLE_CHARS: usize = 80;
+    /// Maximum characters in a `callout` text.
+    pub const MAX_CALLOUT_TEXT_CHARS: usize = 500;
+    /// Maximum pages in one site manifest (v1).
+    pub const MAX_PAGES_PER_SITE: usize = 8;
+    /// Maximum assets in one site manifest (v1; unused in v0.8).
+    pub const MAX_ASSETS_PER_SITE: usize = 16;
+    /// Target size of a page document; a packer warning threshold, not a hard cap.
+    pub const PAGE_TARGET_BYTES: usize = 2_048;
+    /// Target size of a manifest envelope; a packer warning threshold, not a hard cap.
+    pub const MANIFEST_TARGET_BYTES: usize = 1_024;
+    /// Hard maximum size of a manifest envelope (pages.md §4.2).
+    pub const MAX_MANIFEST_ENVELOPE_BYTES: usize = 2_048;
+    /// Maximum byte length of a page path.
+    pub const MAX_PAGE_PATH_BYTES: usize = 64;
+    /// Maximum characters in one page-path segment.
+    pub const MAX_PAGE_PATH_SEGMENT_CHARS: usize = 32;
+    /// Maximum characters in a canonical `om://` address (64 + 6 + 1 + 64).
+    pub const MAX_ADDRESS_CHARS: usize = 135;
+}
+
+/// Returns true when `mime` is one of the OMPage MIME types.
+///
+/// This is the bridge routing rule from pages.md §6.1: resources whose MIME starts with
+/// `application/openmesh-page` belong to the page store, never to a chat attachment bubble.
+pub fn is_page_mime(mime: &str) -> bool {
+    mime.starts_with("application/openmesh-page")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small wire types: site key, block id, page path, address, channel hint.
+// ---------------------------------------------------------------------------------------------
+
+/// A site key: the full 32-byte Ed25519 public key that signs a site's manifest.
+///
+/// Addresses carry it as 64 lowercase hex characters (pages.md §5.1). Only the full key is
+/// accepted: a shortened fingerprint, `0x` prefix, base64 or checksummed form is rejected.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SiteKey([u8; 32]);
+
+impl SiteKey {
+    /// Wrap 32 raw public-key bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw 32 public-key bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// The site key of an [`Identity`] (its Ed25519 signing key).
+    pub fn from_identity(identity: &Identity) -> Self {
+        Self(identity.public().sign_pk)
+    }
+
+    /// Parse 64 hex characters, trimming surrounding whitespace and lowercasing input
+    /// (pages.md §5.1 normalization rules).
+    pub fn from_hex(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.len() != 64 {
+            return Err(Error::Malformed(
+                "site key must be 64 hex characters (the full 32-byte Ed25519 public key)",
+            ));
+        }
+        let bytes = hex::decode(trimmed).map_err(|_| Error::Malformed("site key is not hex"))?;
+        let key: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Malformed("site key must be 32 bytes"))?;
+        Ok(Self(key))
+    }
+
+    /// Lowercase hex rendering (identity of an address).
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+
+    /// Display-only short form: first 8 hex characters plus `…` (pages.md §5.1).
+    pub fn short_hex(&self) -> String {
+        format!("{}…", &self.to_hex()[..8])
+    }
+
+    /// Verify an Ed25519 signature made by this site key.
+    pub fn verify(&self, message: &[u8], signature: &[u8; 64]) -> Result<()> {
+        let key = VerifyingKey::from_bytes(&self.0).map_err(|_| Error::Signature)?;
+        key.verify(message, &Signature::from_bytes(signature))
+            .map_err(|_| Error::Signature)
+    }
+}
+
+impl fmt::Display for SiteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for SiteKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SiteKey({})", self.to_hex())
+    }
+}
+
+impl FromStr for SiteKey {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::from_hex(value)
+    }
+}
+
+impl Serialize for SiteKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SiteKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HexVisitor;
+            impl Visitor<'_> for HexVisitor {
+                type Value = SiteKey;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("64 lowercase hex characters")
+                }
+
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> core::result::Result<Self::Value, E> {
+                    SiteKey::from_hex(value).map_err(E::custom)
+                }
+            }
+            deserializer.deserialize_str(HexVisitor)
+        } else {
+            struct BytesVisitor;
+            impl Visitor<'_> for BytesVisitor {
+                type Value = SiteKey;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a 32-byte Ed25519 public key")
+                }
+
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> core::result::Result<Self::Value, E> {
+                    let key: [u8; 32] = value.try_into().map_err(E::custom)?;
+                    Ok(SiteKey(key))
+                }
+
+                fn visit_byte_buf<E: de::Error>(
+                    self,
+                    value: Vec<u8>,
+                ) -> core::result::Result<Self::Value, E> {
+                    self.visit_bytes(&value)
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+}
+
+/// A content-addressed block id: `SHA-256(block bytes)`.
+///
+/// The JSON rendering is 64 lowercase hex characters; the wire rendering is a 32-byte CBOR byte
+/// string (pages.md §4.4).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId([u8; 32]);
+
+impl BlockId {
+    /// Wrap 32 raw digest bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw digest bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Parse 64 hex characters (input case is tolerated; rendering is lowercase).
+    pub fn from_hex(input: &str) -> Result<Self> {
+        if input.len() != 64 {
+            return Err(Error::Malformed("block id must be 64 hex characters"));
+        }
+        let bytes = hex::decode(input).map_err(|_| Error::Malformed("block id is not hex"))?;
+        let digest: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Malformed("block id must be 32 bytes"))?;
+        Ok(Self(digest))
+    }
+
+    /// Lowercase hex rendering.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BlockId({})", self.to_hex())
+    }
+}
+
+impl FromStr for BlockId {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::from_hex(value)
+    }
+}
+
+impl Serialize for BlockId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HexVisitor;
+            impl Visitor<'_> for HexVisitor {
+                type Value = BlockId;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("64 lowercase hex characters")
+                }
+
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> core::result::Result<Self::Value, E> {
+                    BlockId::from_hex(value).map_err(E::custom)
+                }
+            }
+            deserializer.deserialize_str(HexVisitor)
+        } else {
+            struct BytesVisitor;
+            impl Visitor<'_> for BytesVisitor {
+                type Value = BlockId;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a 32-byte SHA-256 digest")
+                }
+
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> core::result::Result<Self::Value, E> {
+                    let digest: [u8; 32] = value.try_into().map_err(E::custom)?;
+                    Ok(BlockId(digest))
+                }
+
+                fn visit_byte_buf<E: de::Error>(
+                    self,
+                    value: Vec<u8>,
+                ) -> core::result::Result<Self::Value, E> {
+                    self.visit_bytes(&value)
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+}
+
+/// An 8-byte home-channel hint carried in a manifest.
+///
+/// JSON renders it as 16 hex characters; the wire form is a CBOR byte string (pages.md §5.2).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChannelHint([u8; 8]);
+
+impl ChannelHint {
+    /// Wrap 8 raw channel-id bytes.
+    pub fn from_bytes(bytes: [u8; 8]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw 8 bytes.
+    pub fn as_bytes(&self) -> &[u8; 8] {
+        &self.0
+    }
+
+    /// Lowercase hex rendering.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Display for ChannelHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for ChannelHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChannelHint({})", self.to_hex())
+    }
+}
+
+impl Serialize for ChannelHint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&self.to_hex())
+        } else {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChannelHint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            struct HexVisitor;
+            impl Visitor<'_> for HexVisitor {
+                type Value = ChannelHint;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("16 hex characters")
+                }
+
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> core::result::Result<Self::Value, E> {
+                    if value.len() != 16 {
+                        return Err(E::custom("channel hint must be 16 hex characters"));
+                    }
+                    let bytes = hex::decode(value).map_err(E::custom)?;
+                    let hint: [u8; 8] = bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| E::custom("channel hint must be 8 bytes"))?;
+                    Ok(ChannelHint(hint))
+                }
+            }
+            deserializer.deserialize_str(HexVisitor)
+        } else {
+            struct BytesVisitor;
+            impl Visitor<'_> for BytesVisitor {
+                type Value = ChannelHint;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an 8-byte channel id")
+                }
+
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> core::result::Result<Self::Value, E> {
+                    let hint: [u8; 8] = value.try_into().map_err(E::custom)?;
+                    Ok(ChannelHint(hint))
+                }
+
+                fn visit_byte_buf<E: de::Error>(
+                    self,
+                    value: Vec<u8>,
+                ) -> core::result::Result<Self::Value, E> {
+                    self.visit_bytes(&value)
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+}
+
+/// A validated same-site page path (`index`, `notes/2026`, …).
+///
+/// Grammar (pages.md §7.1): 1–64 bytes, `/`-separated segments of 1–32 characters from
+/// `[a-z0-9._-]`; a segment must not start with `.`; no empty segments, no trailing slash, no
+/// `..`, no percent-encoding, no query or fragment.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PagePath(String);
+
+impl PagePath {
+    /// Validate and wrap a page path.
+    pub fn parse(input: &str) -> Result<Self> {
+        validate_page_path(input)?;
+        Ok(Self(input.to_owned()))
+    }
+
+    /// Borrow the path as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PagePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for PagePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PagePath({:?})", self.0)
+    }
+}
+
+impl FromStr for PagePath {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for PagePath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PagePath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        struct PathVisitor;
+        impl Visitor<'_> for PathVisitor {
+            type Value = PagePath;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a page path")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> core::result::Result<Self::Value, E> {
+                PagePath::parse(value).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(PathVisitor)
+    }
+}
+
+/// Validate a page path against the pages.md §7.1 grammar.
+pub fn validate_page_path(path: &str) -> Result<()> {
+    if path.is_empty() {
+        return Err(Error::Malformed("page path is empty"));
+    }
+    if path.len() > limits::MAX_PAGE_PATH_BYTES {
+        return Err(Error::Malformed("page path is longer than 64 bytes"));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return Err(Error::Malformed(
+                "page path has an empty segment or a trailing slash",
+            ));
+        }
+        if segment.len() > limits::MAX_PAGE_PATH_SEGMENT_CHARS {
+            return Err(Error::Malformed(
+                "page path segment is longer than 32 characters",
+            ));
+        }
+        if segment.starts_with('.') {
+            return Err(Error::Malformed(
+                "page path segment must not start with a dot",
+            ));
+        }
+        if !segment
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Err(Error::Malformed(
+                "page path segment has a character outside [a-z0-9._-]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A parsed `om://<site-key>/<page-path>` mesh address (pages.md §7.1).
+///
+/// `path` is `None` for the forms `om://<site-key>` and `om://<site-key>/`, which normalize to
+/// the manifest's index page; use [`PageAddress::resolve`] with the manifest index path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageAddress {
+    /// Site key the page belongs to.
+    pub site: SiteKey,
+    /// Explicit page path, or `None` for the index form.
+    pub path: Option<PagePath>,
+}
+
+impl PageAddress {
+    /// Parse and normalize an `om://` address.
+    ///
+    /// The input is whitespace-trimmed, the site key is lowercased and the result is canonical:
+    /// only `om:` is accepted, page paths follow the §7.1 grammar, and `http(s)`/`data:`/`blob:`/
+    /// `javascript:` URLs are rejected.
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.len() > limits::MAX_ADDRESS_CHARS {
+            return Err(Error::Malformed("address is longer than 135 characters"));
+        }
+        let rest = trimmed
+            .strip_prefix("om://")
+            .ok_or(Error::Malformed("address must start with om://"))?;
+        let (key_part, path_part) = match rest.split_once('/') {
+            Some((key, path)) => (key, Some(path)),
+            None => (rest, None),
+        };
+        let site = SiteKey::from_hex(key_part)?;
+        let path = match path_part {
+            None | Some("") => None,
+            Some(path) => Some(PagePath::parse(path)?),
+        };
+        Ok(Self { site, path })
+    }
+
+    /// Resolve the address to a concrete page path, using the manifest's index path for the
+    /// bare-key forms.
+    pub fn resolve(&self, index: &PagePath) -> PagePath {
+        self.path.clone().unwrap_or_else(|| index.clone())
+    }
+
+    /// Canonical rendering. A parsed bare-key form renders without the trailing slash.
+    pub fn to_canonical(&self) -> String {
+        match &self.path {
+            Some(path) => format!("om://{}/{}", self.site, path),
+            None => format!("om://{}", self.site),
+        }
+    }
+}
+
+impl fmt::Display for PageAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_canonical())
+    }
+}
+
+impl FromStr for PageAddress {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// A validated link target (pages.md §4.6): a same-site path or another `om://` site page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// Another page in the same site.
+    Page(PagePath),
+    /// A page in another OMPage site, still rendered in-app.
+    Site(PageAddress),
+}
+
+/// Parse a `link.to` target, rejecting every scheme except `om:` (pages.md §4.6).
+pub fn parse_link_target(target: &str) -> Result<LinkTarget> {
+    if target.starts_with("om://") {
+        Ok(LinkTarget::Site(PageAddress::parse(target)?))
+    } else {
+        Ok(LinkTarget::Page(PagePath::parse(target)?))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text safety.
+// ---------------------------------------------------------------------------------------------
+
+/// Reject the control and bidi characters forbidden by pages.md §4.3.
+///
+/// C0 controls are rejected except `\t` and `\n`; C1 controls are rejected; the Unicode
+/// `Bidi_Control` set (ALM, LRM, RLM, the 202A–202E embeddings/overrides and the 2066–2069
+/// isolates) is rejected because it enables visual spoofing. `U+007F` (DEL) is a Unicode `Cc`
+/// control even though it is neither C0 nor C1, and is rejected too: it can never be legitimate
+/// page text. The contract does not forbid zero-width joiners/spaces (`U+200B`–`U+200D`), so they
+/// are accepted.
+fn check_text_safety(text: &str) -> Result<()> {
+    for character in text.chars() {
+        let forbidden = matches!(
+            character as u32,
+            0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F // C0 minus \t (0x09) and \n (0x0A)
+                | 0x7F // DEL (Unicode Cc)
+                | 0x80..=0x9F // C1
+                | 0x061C | 0x200E | 0x200F // ALM, LRM, RLM
+                | 0x202A..=0x202E // LRE, RLE, PDF, LRO, RLO
+                | 0x2066..=0x2069 // LRI, RLI, FSI, PDI
+        );
+        if forbidden {
+            return Err(Error::Malformed(
+                "page text contains a control or bidi character",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check safety plus a character limit (characters means Unicode scalar values).
+fn check_text(text: &str, max_chars: usize) -> Result<()> {
+    if text.chars().count() > max_chars {
+        return Err(Error::Malformed("page text exceeds its character limit"));
+    }
+    check_text_safety(text)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocks.
+// ---------------------------------------------------------------------------------------------
+
+/// How a `list` block numbers or bullets its items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListVariant {
+    /// Bulleted list.
+    Bullet,
+    /// Numbered list.
+    Number,
+}
+
+/// The tone of a `callout` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalloutVariant {
+    /// Neutral information.
+    Info,
+    /// Helpful tip.
+    Tip,
+    /// Warning.
+    Warning,
+}
+
+/// One OMPage v1 block (pages.md §4.2).
+///
+/// The serialized form is a map whose first key is `type`, followed by the block's fields in
+/// schema order. Unknown block types deserialize to [`Block::Unsupported`] and are skipped by
+/// readers, never interpreted (pages.md §4.5). The manual `Serialize` implementation emits a
+/// definite-length CBOR map, which the derived internally-tagged enum would not.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    /// Section heading, levels 1–4.
+    Heading {
+        /// Heading level, 1–4.
+        level: u8,
+        /// Heading text, at most 120 characters.
+        text: String,
+    },
+    /// Body paragraph.
+    Paragraph {
+        /// Paragraph text, at most 1 000 characters.
+        text: String,
+    },
+    /// Bulleted or numbered list.
+    List {
+        /// List style.
+        variant: ListVariant,
+        /// At most 20 items of at most 200 characters each.
+        items: Vec<String>,
+    },
+    /// Quotation with an optional attribution.
+    Quote {
+        /// Quotation text, at most 1 000 characters.
+        text: String,
+        /// Optional attribution, at most 80 characters.
+        #[serde(default)]
+        attribution: Option<String>,
+    },
+    /// Monospace code block, rendered as plain text and never executed.
+    Code {
+        /// Code text, at most 2 000 characters.
+        text: String,
+        /// Optional language tag, at most 16 characters.
+        #[serde(default)]
+        lang: Option<String>,
+    },
+    /// Table with 2–4 columns and 1–16 rows.
+    Table {
+        /// Column headings, 2–4 entries of at most 120 characters.
+        columns: Vec<String>,
+        /// Rows, 1–16 entries with exactly one cell per column.
+        rows: Vec<Vec<String>>,
+    },
+    /// Image reference; v0.8 packers reject image blocks (pages.md §4.2).
+    Image {
+        /// Block id of the image asset. The manifest lists the block.
+        block: BlockId,
+        /// Alternative text, at most 160 characters.
+        alt: String,
+        /// Optional caption. The contract sets no separate character limit; the document size
+        /// limit bounds it.
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    /// Link to a same-site page or another OMPage site.
+    Link {
+        /// Link text, at most 80 characters.
+        text: String,
+        /// Target: a same-site path or an `om://` address.
+        to: String,
+    },
+    /// Horizontal divider.
+    Divider,
+    /// Highlighted callout.
+    Callout {
+        /// Callout tone.
+        variant: CalloutVariant,
+        /// Optional title, at most 80 characters.
+        #[serde(default)]
+        title: Option<String>,
+        /// Callout text, at most 500 characters.
+        text: String,
+    },
+    /// A block type this implementation does not know. Readers skip it and count it; packers
+    /// never emit it.
+    #[serde(other)]
+    Unsupported,
+}
+
+impl Serialize for Block {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let (tag, field_count) = match self {
+            Block::Heading { .. } => ("heading", 3),
+            Block::Paragraph { .. } => ("paragraph", 2),
+            Block::List { .. } => ("list", 3),
+            Block::Quote { attribution, .. } => {
+                ("quote", if attribution.is_some() { 3 } else { 2 })
+            }
+            Block::Code { lang, .. } => ("code", if lang.is_some() { 3 } else { 2 }),
+            Block::Table { .. } => ("table", 3),
+            Block::Image { caption, .. } => ("image", if caption.is_some() { 4 } else { 3 }),
+            Block::Link { .. } => ("link", 3),
+            Block::Divider => ("divider", 1),
+            Block::Callout { title, .. } => ("callout", if title.is_some() { 4 } else { 3 }),
+            Block::Unsupported => ("unsupported", 1),
+        };
+
+        let mut map = serializer.serialize_map(Some(field_count))?;
+        map.serialize_entry("type", tag)?;
+        match self {
+            Block::Heading { level, text } => {
+                map.serialize_entry("level", level)?;
+                map.serialize_entry("text", text)?;
+            }
+            Block::Paragraph { text } => {
+                map.serialize_entry("text", text)?;
+            }
+            Block::List { variant, items } => {
+                map.serialize_entry("variant", variant)?;
+                map.serialize_entry("items", items)?;
+            }
+            Block::Quote { text, attribution } => {
+                map.serialize_entry("text", text)?;
+                if let Some(attribution) = attribution {
+                    map.serialize_entry("attribution", attribution)?;
+                }
+            }
+            Block::Code { text, lang } => {
+                map.serialize_entry("text", text)?;
+                if let Some(lang) = lang {
+                    map.serialize_entry("lang", lang)?;
+                }
+            }
+            Block::Table { columns, rows } => {
+                map.serialize_entry("columns", columns)?;
+                map.serialize_entry("rows", rows)?;
+            }
+            Block::Image {
+                block,
+                alt,
+                caption,
+            } => {
+                map.serialize_entry("block", block)?;
+                map.serialize_entry("alt", alt)?;
+                if let Some(caption) = caption {
+                    map.serialize_entry("caption", caption)?;
+                }
+            }
+            Block::Link { text, to } => {
+                map.serialize_entry("text", text)?;
+                map.serialize_entry("to", to)?;
+            }
+            Block::Divider => {}
+            Block::Callout {
+                variant,
+                title,
+                text,
+            } => {
+                map.serialize_entry("variant", variant)?;
+                if let Some(title) = title {
+                    map.serialize_entry("title", title)?;
+                }
+                map.serialize_entry("text", text)?;
+            }
+            Block::Unsupported => {}
+        }
+        map.end()
+    }
+}
+
+/// Validate one block. `strict` is true for the packer: blocked link targets and unsupported
+/// blocks are errors. In the reader path (`strict == false`) those are reported separately.
+fn validate_block(block: &Block, strict: bool) -> Result<()> {
+    match block {
+        Block::Heading { level, text } => {
+            if !(1..=4).contains(level) {
+                return Err(Error::Malformed("heading level must be 1-4"));
+            }
+            check_text(text, limits::MAX_HEADING_CHARS)?;
+        }
+        Block::Paragraph { text } => {
+            check_text(text, limits::MAX_PARAGRAPH_CHARS)?;
+        }
+        Block::List { variant: _, items } => {
+            if items.len() > limits::MAX_LIST_ITEMS {
+                return Err(Error::Malformed("list has more than 20 items"));
+            }
+            for item in items {
+                check_text(item, limits::MAX_LIST_ITEM_CHARS)?;
+            }
+        }
+        Block::Quote { text, attribution } => {
+            check_text(text, limits::MAX_QUOTE_CHARS)?;
+            if let Some(attribution) = attribution {
+                check_text(attribution, limits::MAX_ATTRIBUTION_CHARS)?;
+            }
+        }
+        Block::Code { text, lang } => {
+            check_text(text, limits::MAX_CODE_CHARS)?;
+            if let Some(lang) = lang {
+                check_text(lang, limits::MAX_CODE_LANG_CHARS)?;
+            }
+        }
+        Block::Table { columns, rows } => {
+            if !(limits::MIN_TABLE_COLUMNS..=limits::MAX_TABLE_COLUMNS).contains(&columns.len()) {
+                return Err(Error::Malformed("table must have 2-4 columns"));
+            }
+            if !(limits::MIN_TABLE_ROWS..=limits::MAX_TABLE_ROWS).contains(&rows.len()) {
+                return Err(Error::Malformed("table must have 1-16 rows"));
+            }
+            for column in columns {
+                check_text(column, limits::MAX_TABLE_CELL_CHARS)?;
+            }
+            for row in rows {
+                if row.len() != columns.len() {
+                    return Err(Error::Malformed(
+                        "table row length must match the column count",
+                    ));
+                }
+                for cell in row {
+                    check_text(cell, limits::MAX_TABLE_CELL_CHARS)?;
+                }
+            }
+        }
+        Block::Image {
+            block: _,
+            alt,
+            caption,
+        } => {
+            check_text(alt, limits::MAX_IMAGE_ALT_CHARS)?;
+            // The contract gives no caption limit; only the shared text-safety rules apply.
+            if let Some(caption) = caption {
+                check_text_safety(caption)?;
+            }
+        }
+        Block::Link { text, to } => {
+            check_text(text, limits::MAX_LINK_TEXT_CHARS)?;
+            check_text_safety(to)?;
+            if strict {
+                parse_link_target(to)?;
+            }
+        }
+        Block::Divider => {}
+        Block::Callout {
+            variant: _,
+            title,
+            text,
+        } => {
+            if let Some(title) = title {
+                check_text(title, limits::MAX_CALLOUT_TITLE_CHARS)?;
+            }
+            check_text(text, limits::MAX_CALLOUT_TEXT_CHARS)?;
+        }
+        Block::Unsupported => {
+            if strict {
+                return Err(Error::Malformed(
+                    "unsupported block type cannot be packed into a page document",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Page documents.
+// ---------------------------------------------------------------------------------------------
+
+/// The transport encoding of a page document. They are distinct blocks: the same page as JSON
+/// and as CBOR has different content addresses (pages.md §4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageEncoding {
+    /// Canonical CBOR, the default bundle encoding.
+    Cbor,
+    /// JSON authoring/interchange form.
+    Json,
+}
+
+impl PageEncoding {
+    /// The MIME type that must accompany bytes in this encoding.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Cbor => MIME_PAGE_CBOR,
+            Self::Json => MIME_PAGE_JSON,
+        }
+    }
+
+    /// Map a page MIME type back to its encoding.
+    pub fn from_mime(mime: &str) -> Result<Self> {
+        match mime {
+            MIME_PAGE_CBOR => Ok(Self::Cbor),
+            MIME_PAGE_JSON => Ok(Self::Json),
+            _ => Err(Error::Malformed("not an OMPage document MIME type")),
+        }
+    }
+}
+
+/// A page document: format version plus a flat block list (pages.md §4.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Page {
+    /// Format major version; must be [`PAGE_FORMAT_VERSION`].
+    pub v: u32,
+    /// Blocks in render order, at most [`limits::MAX_BLOCKS_PER_PAGE`].
+    pub blocks: Vec<Block>,
+}
+
+/// Only the format version, used to reject an unknown version before decoding the rest of a
+/// document (a future version may change every block shape).
+#[derive(Deserialize)]
+struct VersionProbe {
+    v: u32,
+}
+
+impl Page {
+    /// Create a v1 page from its blocks.
+    pub fn new(blocks: Vec<Block>) -> Self {
+        Self {
+            v: PAGE_FORMAT_VERSION,
+            blocks,
+        }
+    }
+
+    /// Strict packer validation: limits, text safety, link targets and supported blocks.
+    ///
+    /// Readers use [`Page::from_cbor`]/[`Page::from_json`] instead, which tolerate unknown block
+    /// types and blocked links as pages.md §4.5/§4.6 require.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_common(true)
+    }
+
+    /// Decode a canonical-CBOR page document, rejecting an unknown format version.
+    ///
+    /// Unknown block types are decoded as [`Block::Unsupported`] and counted; blocked external
+    /// link targets are kept and reported by [`Page::blocked_links`]. Limits and text safety are
+    /// still enforced as memory/render guards.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes, PageEncoding::Cbor)
+    }
+
+    /// Decode a JSON page document, with the same reader rules as [`Page::from_cbor`].
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes, PageEncoding::Json)
+    }
+
+    /// Decode a page document in the requested encoding.
+    pub fn decode(bytes: &[u8], encoding: PageEncoding) -> Result<Self> {
+        let probe: VersionProbe = match encoding {
+            PageEncoding::Cbor => cbor_from_bytes(bytes)?,
+            PageEncoding::Json => {
+                serde_json::from_slice(bytes).map_err(|error| Error::Codec(error.to_string()))?
+            }
+        };
+        if probe.v != PAGE_FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(
+                u8::try_from(probe.v).unwrap_or(u8::MAX),
+            ));
+        }
+        let page: Self = match encoding {
+            PageEncoding::Cbor => cbor_from_bytes(bytes)?,
+            PageEncoding::Json => {
+                serde_json::from_slice(bytes).map_err(|error| Error::Codec(error.to_string()))?
+            }
+        };
+        page.validate_common(false)?;
+        Ok(page)
+    }
+
+    /// Encode as canonical CBOR after strict validation. Deterministic.
+    pub fn to_cbor(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        Ok(cbor_bytes(self))
+    }
+
+    /// Encode as JSON after strict validation. Deterministic for the same document.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        serde_json::to_vec(self).map_err(|error| Error::Codec(error.to_string()))
+    }
+
+    /// Encode in the requested transport encoding after strict validation.
+    pub fn encode(&self, encoding: PageEncoding) -> Result<Vec<u8>> {
+        match encoding {
+            PageEncoding::Cbor => self.to_cbor(),
+            PageEncoding::Json => self.to_json(),
+        }
+    }
+
+    /// Block id of the page in the requested encoding.
+    pub fn block_id(&self, encoding: PageEncoding) -> Result<BlockId> {
+        Ok(block_id(&self.encode(encoding)?))
+    }
+
+    /// Encoded byte length in the requested encoding.
+    pub fn encoded_len(&self, encoding: PageEncoding) -> Result<usize> {
+        Ok(self.encode(encoding)?.len())
+    }
+
+    /// True when the encoded document is within the §4.2 target (a soft target, not a cap).
+    pub fn is_within_target(&self, encoding: PageEncoding) -> Result<bool> {
+        Ok(self.encoded_len(encoding)? <= limits::PAGE_TARGET_BYTES)
+    }
+
+    /// Number of blocks this implementation did not understand (skipped and counted).
+    pub fn unsupported_blocks(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| matches!(block, Block::Unsupported))
+            .count()
+    }
+
+    /// Indices of `link` blocks whose target is not an allowed same-site path or `om://` address.
+    pub fn blocked_links(&self) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| match block {
+                Block::Link { to, .. } if parse_link_target(to).is_err() => Some(index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn validate_common(&self, strict: bool) -> Result<()> {
+        if self.v != PAGE_FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(
+                u8::try_from(self.v).unwrap_or(u8::MAX),
+            ));
+        }
+        if self.blocks.len() > limits::MAX_BLOCKS_PER_PAGE {
+            return Err(Error::Malformed("page has more than 64 blocks"));
+        }
+        for block in &self.blocks {
+            validate_block(block, strict)?;
+        }
+        Ok(())
+    }
+}
+
+/// Compute the content address of a block: `SHA-256(exact bytes)`.
+pub fn block_id(bytes: &[u8]) -> BlockId {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    BlockId(digest)
+}
+
+/// Verify a received block against the manifest's expected block id.
+pub fn verify_block(bytes: &[u8], expected: &BlockId) -> Result<()> {
+    if block_id(bytes) != *expected {
+        return Err(Error::Malformed(
+            "block hash does not match the manifest entry",
+        ));
+    }
+    Ok(())
+}
+
+/// Packer policy for v0.8 (pages.md §4.2): image blocks and non-empty asset lists are not part of
+/// a v0.8 bundle, so `pages pack` must reject them. The v1 schema keeps the types for forward
+/// compatibility.
+pub fn validate_v08_pack(page: &Page, manifest: &ManifestBody) -> Result<()> {
+    page.validate()?;
+    validate_page_against_manifest(page, manifest)?;
+    if page
+        .blocks
+        .iter()
+        .any(|block| matches!(block, Block::Image { .. }))
+    {
+        return Err(Error::Unimplemented(
+            "v0.8 page bundles reject image blocks (image tiers are a v0.9 deliverable)",
+        ));
+    }
+    if !manifest.assets.is_empty() {
+        return Err(Error::Unimplemented(
+            "v0.8 page manifests carry an empty asset list",
+        ));
+    }
+    Ok(())
+}
+
+/// Check that every image block referenced by `page` is listed in the manifest's assets.
+pub fn validate_page_against_manifest(page: &Page, manifest: &ManifestBody) -> Result<()> {
+    for block in &page.blocks {
+        if let Block::Image { block, .. } = block {
+            if !manifest.allows_image_block(block) {
+                return Err(Error::Malformed(
+                    "image block is not listed in the manifest assets",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Site manifest.
+// ---------------------------------------------------------------------------------------------
+
+/// One page entry in a site manifest (pages.md §5.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageEntry {
+    /// Same-site page path.
+    pub path: PagePath,
+    /// Display title for site listings.
+    pub title: String,
+    /// Block id of the page document bytes.
+    pub block: BlockId,
+    /// Byte length of the page document.
+    pub size: u32,
+}
+
+/// One asset entry in a site manifest (pages.md §5.2). Unused in v0.8.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetEntry {
+    /// Block id of the asset bytes.
+    pub block: BlockId,
+    /// MIME type of the asset.
+    pub mime: String,
+    /// Byte length of the asset.
+    pub size: u32,
+}
+
+/// A site manifest body, signed through [`ManifestBody::sign`] (pages.md §5.2/§5.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestBody {
+    /// Manifest format version; must be [`MANIFEST_FORMAT_VERSION`].
+    pub v: u32,
+    /// Full 32-byte Ed25519 public key of the site; it signs this body.
+    pub site: SiteKey,
+    /// Monotonic per-site version, used for rollback and equivocation checks.
+    pub version: u64,
+    /// Author-asserted update time in Unix milliseconds; display metadata only.
+    pub updated_ms: u64,
+    /// Root page path; it must appear in `pages`.
+    pub index: PagePath,
+    /// Optional home-channel hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelHint>,
+    /// Page entries, at most [`limits::MAX_PAGES_PER_SITE`].
+    pub pages: Vec<PageEntry>,
+    /// Asset entries, at most [`limits::MAX_ASSETS_PER_SITE`]; empty in v0.8.
+    pub assets: Vec<AssetEntry>,
+}
+
+impl ManifestBody {
+    /// Create a manifest body with no channel hint and no assets.
+    pub fn new(
+        site: SiteKey,
+        version: u64,
+        updated_ms: u64,
+        index: PagePath,
+        pages: Vec<PageEntry>,
+    ) -> Self {
+        Self {
+            v: MANIFEST_FORMAT_VERSION,
+            site,
+            version,
+            updated_ms,
+            index,
+            channel: None,
+            pages,
+            assets: Vec::new(),
+        }
+    }
+
+    /// Validate the manifest structure and the v1 limits from pages.md §5.2.
+    pub fn validate(&self) -> Result<()> {
+        if self.v != MANIFEST_FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(
+                u8::try_from(self.v).unwrap_or(u8::MAX),
+            ));
+        }
+        if self.pages.len() > limits::MAX_PAGES_PER_SITE {
+            return Err(Error::Malformed("manifest has more than 8 pages"));
+        }
+        if self.assets.len() > limits::MAX_ASSETS_PER_SITE {
+            return Err(Error::Malformed("manifest has more than 16 assets"));
+        }
+        let mut paths = HashSet::with_capacity(self.pages.len());
+        for page in &self.pages {
+            if !paths.insert(page.path.as_str()) {
+                return Err(Error::Malformed("manifest has a duplicated page path"));
+            }
+        }
+        if !paths.contains(self.index.as_str()) {
+            return Err(Error::Malformed(
+                "manifest index page is missing from the page list",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonical-CBOR bytes of the body. Sign these exact bytes; the verifier hashes what it
+    /// received rather than re-encoding (pages.md §5.3).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        cbor_bytes(self)
+    }
+
+    /// Sign this body with the site identity and return the manifest envelope.
+    ///
+    /// The identity's Ed25519 public key must equal `self.site`.
+    pub fn sign(&self, identity: &Identity) -> Result<ManifestEnvelope> {
+        self.validate()?;
+        if self.site != SiteKey::from_identity(identity) {
+            return Err(Error::Malformed(
+                "manifest site key does not match the signing identity",
+            ));
+        }
+        let body = self.canonical_bytes();
+        let envelope = ManifestEnvelope {
+            sig: identity.sign(&manifest_signature_payload(&body)),
+            body,
+        };
+        if envelope.size() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
+            return Err(Error::PayloadTooLarge {
+                size: envelope.size(),
+                max: limits::MAX_MANIFEST_ENVELOPE_BYTES,
+            });
+        }
+        Ok(envelope)
+    }
+
+    /// Look up a page entry by path.
+    pub fn page(&self, path: &PagePath) -> Option<&PageEntry> {
+        self.pages.iter().find(|entry| &entry.path == path)
+    }
+
+    /// Look up an asset entry by block id.
+    pub fn asset(&self, block: &BlockId) -> Option<&AssetEntry> {
+        self.assets.iter().find(|entry| &entry.block == block)
+    }
+
+    /// Whether an image block is referenced by the manifest's asset list.
+    pub fn allows_image_block(&self, block: &BlockId) -> bool {
+        self.asset(block).is_some()
+    }
+}
+
+/// The signed manifest envelope: the exact body bytes plus the Ed25519 signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestEnvelope {
+    /// Exact canonical-CBOR body bytes; hashed and signed without re-encoding.
+    pub body: Vec<u8>,
+    /// Ed25519 signature over [`manifest_signature_payload`] of `body`.
+    pub sig: [u8; 64],
+}
+
+/// The CBOR shape of [`ManifestEnvelope`]: `{ body: bstr, sig: bstr .size 64 }`.
+#[derive(Serialize, Deserialize)]
+struct EnvelopeWire {
+    #[serde(with = "serde_bytes_vec")]
+    body: Vec<u8>,
+    #[serde(with = "serde_array64")]
+    sig: [u8; 64],
+}
+
+mod serde_bytes_vec {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a CBOR byte string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(value.to_vec())
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
+
+mod serde_array64 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a 64-byte Ed25519 signature")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<[u8; 64], E> {
+                value
+                    .try_into()
+                    .map_err(|_| E::custom("signature must be 64 bytes"))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<[u8; 64], E> {
+                self.visit_bytes(&value)
+            }
+        }
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
+
+impl ManifestEnvelope {
+    /// Encode the envelope as canonical CBOR.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        cbor_bytes(&EnvelopeWire {
+            body: self.body.clone(),
+            sig: self.sig,
+        })
+    }
+
+    /// Decode an envelope from CBOR. Unknown keys are tolerated; `body`/`sig` are required.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let wire: EnvelopeWire = cbor_from_bytes(bytes)?;
+        Ok(Self {
+            body: wire.body,
+            sig: wire.sig,
+        })
+    }
+
+    /// Content address of the envelope bytes (`SHA-256(body bytes)` is [`Self::body_hash`]).
+    pub fn envelope_id(&self) -> BlockId {
+        block_id(&self.to_bytes())
+    }
+
+    /// Content address of the exact body bytes.
+    pub fn body_hash(&self) -> BlockId {
+        block_id(&self.body)
+    }
+
+    /// Encoded envelope size in bytes.
+    pub fn size(&self) -> usize {
+        self.to_bytes().len()
+    }
+}
+
+/// A manifest whose signature, site key, format version and structure have been verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedManifest {
+    /// Parsed and validated body.
+    pub body: ManifestBody,
+    /// The exact body bytes that were hashed and signed.
+    pub body_bytes: Vec<u8>,
+    /// `SHA-256(body_bytes)`.
+    pub body_hash: BlockId,
+    /// The verified Ed25519 signature.
+    pub signature: [u8; 64],
+}
+
+/// A cached site version, used to reject rollbacks and same-version equivocation
+/// (pages.md §5.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedManifestVersion {
+    /// Highest verified manifest version for the site key.
+    pub version: u64,
+    /// Hash of the exact body bytes of that manifest.
+    pub body_hash: BlockId,
+}
+
+/// What a candidate manifest means relative to the cached copy of the same site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestVersionState {
+    /// No cached copy: trust on first use, record the verified highest version.
+    FirstContact,
+    /// Candidate is newer: verify, replace atomically, keep old blocks until unreferenced.
+    Newer,
+    /// Same version and same body hash: the identical copy, nothing to change.
+    SameVersion,
+    /// Candidate version is older than the cache: reject as a rollback.
+    Rollback,
+    /// Same version but different body hash: reject, never overwrite the cached copy.
+    Equivocation,
+}
+
+impl ManifestVersionState {
+    /// Whether the caller may store/render the candidate (rollback and equivocation may not).
+    pub fn is_acceptable(self) -> bool {
+        matches!(self, Self::FirstContact | Self::Newer | Self::SameVersion)
+    }
+}
+
+impl VerifiedManifest {
+    /// Classify this candidate against a cached site version.
+    pub fn version_state(&self, cached: Option<&CachedManifestVersion>) -> ManifestVersionState {
+        match cached {
+            None => ManifestVersionState::FirstContact,
+            Some(cached) if self.body.version < cached.version => ManifestVersionState::Rollback,
+            Some(cached) if self.body.version > cached.version => ManifestVersionState::Newer,
+            Some(cached) if self.body_hash == cached.body_hash => ManifestVersionState::SameVersion,
+            Some(_) => ManifestVersionState::Equivocation,
+        }
+    }
+
+    /// The record a cache should store for this manifest version.
+    pub fn cache_record(&self) -> CachedManifestVersion {
+        CachedManifestVersion {
+            version: self.body.version,
+            body_hash: self.body_hash,
+        }
+    }
+}
+
+/// The exact bytes covered by a manifest signature:
+/// `"openmesh/v1/page-manifest" || SHA-256(body_bytes)` (25 + 32 = 57 bytes).
+pub fn manifest_signature_payload(body_bytes: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + 32);
+    payload.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
+    payload.extend_from_slice(&Sha256::digest(body_bytes));
+    payload
+}
+
+/// Verify a received manifest envelope against the site key from the address.
+///
+/// Rejects: a malformed/oversized envelope, an unknown manifest version, an address/content
+/// site-key mismatch, a structurally invalid body, and a bad signature (pages.md §5.4). The
+/// signature is checked over `SHA-256` of the exact received body bytes, never a re-encoding.
+///
+/// Rollback and same-version equivocation need the cached copy; compare the result against
+/// [`CachedManifestVersion`] with [`VerifiedManifest::version_state`].
+pub fn verify_manifest(envelope_bytes: &[u8], address: &SiteKey) -> Result<VerifiedManifest> {
+    if envelope_bytes.len() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
+        return Err(Error::PayloadTooLarge {
+            size: envelope_bytes.len(),
+            max: limits::MAX_MANIFEST_ENVELOPE_BYTES,
+        });
+    }
+    let envelope = ManifestEnvelope::from_bytes(envelope_bytes)?;
+    let body: ManifestBody = {
+        let probe: VersionProbe = cbor_from_bytes(&envelope.body)?;
+        if probe.v != MANIFEST_FORMAT_VERSION {
+            return Err(Error::UnsupportedVersion(
+                u8::try_from(probe.v).unwrap_or(u8::MAX),
+            ));
+        }
+        cbor_from_bytes(&envelope.body)?
+    };
+    body.validate()?;
+    if body.site != *address {
+        return Err(Error::Malformed(
+            "manifest site key does not match the address",
+        ));
+    }
+    address.verify(&manifest_signature_payload(&envelope.body), &envelope.sig)?;
+    Ok(VerifiedManifest {
+        body,
+        body_hash: envelope.body_hash(),
+        body_bytes: envelope.body,
+        signature: envelope.sig,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_identity() -> Identity {
+        // Deterministic TEST key (seed 0x54 repeated). Never a real identity.
+        Identity::from_seed(&[0x54; 32])
+    }
+
+    fn index_path() -> PagePath {
+        PagePath::parse("index").unwrap()
+    }
+
+    fn sample_page() -> Page {
+        Page::new(vec![
+            Block::Heading {
+                level: 1,
+                text: "Trail notes".into(),
+            },
+            Block::Paragraph {
+                text: "Water is available at the hut until 20:00.".into(),
+            },
+            Block::List {
+                variant: ListVariant::Bullet,
+                items: vec!["hut".into(), "spring".into(), "ridge".into()],
+            },
+            Block::Link {
+                text: "About this site".into(),
+                to: "about".into(),
+            },
+            Block::Divider,
+        ])
+    }
+
+    fn sample_manifest(identity: &Identity) -> ManifestBody {
+        let page_bytes = sample_page().to_cbor().unwrap();
+        ManifestBody::new(
+            SiteKey::from_identity(identity),
+            7,
+            1_767_225_600_000,
+            index_path(),
+            vec![PageEntry {
+                path: index_path(),
+                title: "Trail notes".into(),
+                block: block_id(&page_bytes),
+                size: page_bytes.len() as u32,
+            }],
+        )
+    }
+
+    fn page_with(block: Block) -> Page {
+        Page::new(vec![block])
+    }
+
+    // --- canonical encoding ------------------------------------------------------------------
+
+    #[test]
+    fn canonical_cbor_bytes_are_pinned() {
+        let page = Page::new(vec![Block::Divider]);
+        let encoded = page.to_cbor().unwrap();
+        let expected =
+            hex::decode("a261760166626c6f636b7381a164747970656764697669646572").expect("valid hex");
+        assert_eq!(encoded, expected);
+        // Definite-length items only: the top-level map is a2 (map, 2 items), not bf.
+        assert_eq!(encoded[0], 0xa2);
+    }
+
+    #[test]
+    fn encoding_is_deterministic_and_round_trips() {
+        let page = sample_page();
+        let cbor = page.to_cbor().unwrap();
+        assert_eq!(cbor, page.to_cbor().unwrap());
+        let decoded = Page::from_cbor(&cbor).unwrap();
+        assert_eq!(decoded, page);
+        assert_eq!(decoded.to_cbor().unwrap(), cbor);
+
+        let json = page.to_json().unwrap();
+        assert_eq!(json, page.to_json().unwrap());
+        let decoded_json = Page::from_json(&json).unwrap();
+        assert_eq!(decoded_json, page);
+        assert_eq!(decoded_json.to_json().unwrap(), json);
+
+        // JSON and CBOR are different transported bytes, hence different block ids.
+        assert_ne!(block_id(&json), block_id(&cbor));
+        assert_eq!(page.block_id(PageEncoding::Cbor).unwrap(), block_id(&cbor));
+        assert_eq!(page.block_id(PageEncoding::Json).unwrap(), block_id(&json));
+    }
+
+    #[test]
+    fn json_field_order_and_cbor_keys_match_the_schema() {
+        let page = Page::new(vec![Block::Heading {
+            level: 2,
+            text: "Hi".into(),
+        }]);
+        let json = String::from_utf8(page.to_json().unwrap()).unwrap();
+        assert_eq!(
+            json,
+            r#"{"v":1,"blocks":[{"type":"heading","level":2,"text":"Hi"}]}"#
+        );
+        let cbor = page.to_cbor().unwrap();
+        // map(2) { "v": 1, "blocks": [ map(3) { "type": "heading", "level": 2, "text": "Hi" } ] }
+        assert_eq!(cbor[0], 0xa2);
+    }
+
+    #[test]
+    fn encoded_len_and_target_helpers_work() {
+        let page = sample_page();
+        assert_eq!(
+            page.encoded_len(PageEncoding::Cbor).unwrap(),
+            page.to_cbor().unwrap().len()
+        );
+        assert!(page.is_within_target(PageEncoding::Cbor).unwrap());
+    }
+
+    #[test]
+    fn unknown_version_is_rejected_before_block_decoding() {
+        let json = br#"{"v":2,"blocks":[{"type":"future-widget"}]}"#;
+        assert!(matches!(
+            Page::from_json(json),
+            Err(Error::UnsupportedVersion(2))
+        ));
+        let value: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let cbor = cbor_bytes(&value);
+        assert!(matches!(
+            Page::from_cbor(&cbor),
+            Err(Error::UnsupportedVersion(2))
+        ));
+    }
+
+    #[test]
+    fn unknown_block_types_are_skipped_and_counted() {
+        let json = br#"{"v":1,"blocks":[
+            {"type":"paragraph","text":"supported"},
+            {"type":"future-widget","payload":{"nested":[1,2,3]}},
+            {"type":"future-widget-2"}
+        ]}"#;
+        let page = Page::from_json(json).unwrap();
+        assert_eq!(page.unsupported_blocks(), 2);
+        assert_eq!(page.blocks.len(), 3);
+        // Unknown types can never be re-encoded into a canonical document by a packer.
+        assert!(page.validate().is_err());
+        assert!(page.to_cbor().is_err());
+
+        // The same document as raw CBOR (unknown fields are not interpreted).
+        let value: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let page = Page::from_cbor(&cbor_bytes(&value)).unwrap();
+        assert_eq!(page.unsupported_blocks(), 2);
+    }
+
+    #[test]
+    fn unknown_keys_inside_a_known_version_are_tolerated() {
+        let json = br#"{"v":1,"blocks":[
+            {"type":"paragraph","text":"ok","future_field":true}
+        ],"future_top_level":{"x":1}}"#;
+        let page = Page::from_json(json).unwrap();
+        assert!(page.validate().is_ok());
+        assert_eq!(page.blocks.len(), 1);
+    }
+
+    // --- text safety and limits --------------------------------------------------------------
+
+    #[test]
+    fn forbidden_text_characters_are_rejected() {
+        for forbidden in [
+            '\u{0000}', '\u{0001}', '\u{0008}', '\u{000B}', '\u{000C}', '\u{001F}', '\u{007F}',
+            '\u{0085}', '\u{009F}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}',
+            '\u{2066}', '\u{2069}',
+        ] {
+            let text = format!("before{forbidden}after");
+            let page = page_with(Block::Paragraph { text: text.clone() });
+            assert!(
+                page.validate().is_err(),
+                "U+{:04X} must be rejected",
+                forbidden as u32
+            );
+            let cbor = cbor_bytes(&serde_json::json!({
+                "v": 1,
+                "blocks": [{"type": "paragraph", "text": text}],
+            }));
+            assert!(
+                Page::from_cbor(&cbor).is_err(),
+                "CBOR decoder must reject U+{:04X}",
+                forbidden as u32
+            );
+            assert!(
+                Page::from_json(
+                    serde_json::to_vec(&serde_json::json!({
+                        "v": 1,
+                        "blocks": [{"type": "paragraph", "text": text}],
+                    }))
+                    .unwrap()
+                    .as_slice()
+                )
+                .is_err(),
+                "JSON decoder must reject U+{:04X}",
+                forbidden as u32
+            );
+        }
+        // Newlines and tabs are the allowed C0 controls; ordinary Unicode is fine.
+        let ok = page_with(Block::Paragraph {
+            text: "line one\nline two\tindented — café 🛰".into(),
+        });
+        assert!(ok.validate().is_ok());
+        assert!(Page::from_json(&ok.to_json().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn per_block_limits_are_enforced() {
+        let long = |n: usize| "x".repeat(n);
+        let over_limit = [
+            Block::Heading {
+                level: 0,
+                text: "bad level".into(),
+            },
+            Block::Heading {
+                level: 5,
+                text: "bad level".into(),
+            },
+            Block::Heading {
+                level: 1,
+                text: long(limits::MAX_HEADING_CHARS + 1),
+            },
+            Block::Paragraph {
+                text: long(limits::MAX_PARAGRAPH_CHARS + 1),
+            },
+            Block::List {
+                variant: ListVariant::Number,
+                items: vec!["item".into(); limits::MAX_LIST_ITEMS + 1],
+            },
+            Block::List {
+                variant: ListVariant::Bullet,
+                items: vec![long(limits::MAX_LIST_ITEM_CHARS + 1)],
+            },
+            Block::Quote {
+                text: long(limits::MAX_QUOTE_CHARS + 1),
+                attribution: None,
+            },
+            Block::Quote {
+                text: "ok".into(),
+                attribution: Some(long(limits::MAX_ATTRIBUTION_CHARS + 1)),
+            },
+            Block::Code {
+                text: long(limits::MAX_CODE_CHARS + 1),
+                lang: None,
+            },
+            Block::Code {
+                text: "ok".into(),
+                lang: Some(long(limits::MAX_CODE_LANG_CHARS + 1)),
+            },
+            Block::Table {
+                columns: vec!["only one".into()],
+                rows: vec![vec!["cell".into()]],
+            },
+            Block::Table {
+                columns: vec![long(limits::MAX_TABLE_CELL_CHARS + 1), "b".into()],
+                rows: vec![vec!["x".into(), "y".into()]],
+            },
+            Block::Table {
+                columns: vec!["a".into(), "b".into()],
+                rows: vec![vec!["x".into()]; limits::MAX_TABLE_ROWS + 1],
+            },
+            Block::Table {
+                columns: vec!["a".into(), "b".into()],
+                rows: vec![vec!["only one cell".into()]],
+            },
+            Block::Image {
+                block: block_id(b"asset"),
+                alt: long(limits::MAX_IMAGE_ALT_CHARS + 1),
+                caption: None,
+            },
+            Block::Link {
+                text: long(limits::MAX_LINK_TEXT_CHARS + 1),
+                to: "index".into(),
+            },
+            Block::Callout {
+                variant: CalloutVariant::Info,
+                title: Some(long(limits::MAX_CALLOUT_TITLE_CHARS + 1)),
+                text: "ok".into(),
+            },
+            Block::Callout {
+                variant: CalloutVariant::Tip,
+                title: None,
+                text: long(limits::MAX_CALLOUT_TEXT_CHARS + 1),
+            },
+        ];
+        for block in over_limit {
+            let page = page_with(block.clone());
+            assert!(page.validate().is_err(), "{block:?} must be rejected");
+        }
+
+        // A page at the block limit is accepted; one over is rejected.
+        let mut blocks = vec![Block::Divider; limits::MAX_BLOCKS_PER_PAGE];
+        assert!(Page::new(blocks.clone()).validate().is_ok());
+        blocks.push(Block::Divider);
+        assert!(Page::new(blocks).validate().is_err());
+    }
+
+    #[test]
+    fn table_rows_must_match_columns() {
+        let page = page_with(Block::Table {
+            columns: vec!["a".into(), "b".into()],
+            rows: vec![vec!["x".into(), "y".into()]],
+        });
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn image_block_caption_only_needs_text_safety() {
+        // The contract sets no caption character limit.
+        let page = page_with(Block::Image {
+            block: block_id(b"asset"),
+            alt: "alt".into(),
+            caption: Some("c".repeat(500)),
+        });
+        assert!(page.validate().is_ok());
+        let page = page_with(Block::Image {
+            block: block_id(b"asset"),
+            alt: "alt".into(),
+            caption: Some("bad\u{202E}caption".into()),
+        });
+        assert!(page.validate().is_err());
+    }
+
+    // --- links and addresses ----------------------------------------------------------------
+
+    #[test]
+    fn link_targets_allow_only_same_site_paths_and_om_addresses() {
+        let site = SiteKey::from_identity(&test_identity()).to_hex();
+        for allowed in [
+            "index".to_owned(),
+            "notes/2026".to_owned(),
+            format!("om://{site}"),
+            format!("om://{site}/about"),
+            format!("om://{site}/"),
+        ] {
+            let page = page_with(Block::Link {
+                text: "go".into(),
+                to: allowed.clone(),
+            });
+            assert!(page.validate().is_ok(), "{allowed} must be allowed");
+        }
+        for blocked in [
+            "https://example.com",
+            "http://example.com",
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "blob:https://example.com/x",
+            "//example.com",
+            "index?x=1",
+            "index#frag",
+            "..",
+            ".hidden",
+        ] {
+            let page = page_with(Block::Link {
+                text: "go".into(),
+                to: blocked.into(),
+            });
+            assert!(page.validate().is_err(), "{blocked} must be a pack error");
+        }
+    }
+
+    #[test]
+    fn readers_report_blocked_links_without_failing() {
+        let json = br#"{"v":1,"blocks":[
+            {"type":"link","text":"web","to":"https://example.com"},
+            {"type":"paragraph","text":"plain text https://example.com is not a link"}
+        ]}"#;
+        let page = Page::from_json(json).unwrap();
+        assert_eq!(page.blocked_links(), vec![0]);
+        assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn site_keys_are_full_32_byte_ed25519_keys_in_lowercase_hex() {
+        let identity = test_identity();
+        let key = SiteKey::from_identity(&identity);
+        let hex_key = key.to_hex();
+        assert_eq!(hex_key.len(), 64);
+        assert!(hex_key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hex_key, hex_key.to_lowercase());
+        assert_eq!(SiteKey::from_hex(&hex_key).unwrap(), key);
+        // Normalization: whitespace-trimmed and case-insensitive input.
+        assert_eq!(
+            SiteKey::from_hex(&format!("  {}  ", hex_key.to_uppercase())).unwrap(),
+            key
+        );
+        assert_eq!(key.short_hex(), format!("{}…", &hex_key[..8]));
+        for rejected in [
+            "",
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "abcd",
+            "zz00000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            assert!(SiteKey::from_hex(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn page_path_grammar_is_enforced() {
+        for valid in ["index", "about", "notes/2026", "a-b_c.d/e"] {
+            assert!(PagePath::parse(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "/index",
+            "index/",
+            "a//b",
+            "../etc",
+            ".hidden",
+            "a/../b",
+            "UPPER",
+            "with space",
+            "percent%20",
+            "query?x",
+            "fragment#x",
+            &"a".repeat(65)[..],
+            &format!("{}/x", "a".repeat(33)),
+        ] {
+            assert!(PagePath::parse(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn addresses_parse_and_normalize() {
+        let key = SiteKey::from_identity(&test_identity());
+        let hex_key = key.to_hex();
+        let address =
+            PageAddress::parse(&format!("om://{}/about", hex_key.to_uppercase())).unwrap();
+        assert_eq!(
+            address,
+            PageAddress {
+                site: key,
+                path: Some(PagePath::parse("about").unwrap())
+            }
+        );
+        assert_eq!(address.to_canonical(), format!("om://{hex_key}/about"));
+        assert_eq!(address.resolve(&index_path()).as_str(), "about");
+
+        for bare in [format!("om://{hex_key}"), format!("om://{hex_key}/")] {
+            let address = PageAddress::parse(&bare).unwrap();
+            assert_eq!(address.path, None);
+            assert_eq!(address.resolve(&index_path()).as_str(), "index");
+            assert_eq!(address.to_canonical(), format!("om://{hex_key}"));
+        }
+
+        assert!(PageAddress::parse(&format!("https://{hex_key}/about")).is_err());
+        assert!(PageAddress::parse(&format!("om://{hex_key}//about")).is_err());
+        assert!(PageAddress::parse(&format!("om://{hex_key}/about/")).is_err());
+        assert!(PageAddress::parse(&format!("om://{}/about", &hex_key[..32])).is_err());
+        assert!(PageAddress::parse(&format!("om://0x{hex_key}/about")).is_err());
+        assert!(PageAddress::parse(&format!("om://{hex_key}/{}", "a".repeat(65))).is_err());
+    }
+
+    #[test]
+    fn parse_link_target_returns_typed_targets() {
+        let key = SiteKey::from_identity(&test_identity());
+        assert_eq!(
+            parse_link_target("about").unwrap(),
+            LinkTarget::Page(PagePath::parse("about").unwrap())
+        );
+        match parse_link_target(&format!("om://{}/about", key.to_hex())).unwrap() {
+            LinkTarget::Site(address) => {
+                assert_eq!(address.site, key);
+                assert_eq!(address.path.unwrap().as_str(), "about");
+            }
+            other => panic!("expected a site target, got {other:?}"),
+        }
+        assert!(parse_link_target("https://example.com").is_err());
+    }
+
+    #[test]
+    fn mime_types_are_routed_to_the_page_store() {
+        assert!(is_page_mime(MIME_PAGE_MANIFEST_CBOR));
+        assert!(is_page_mime(MIME_PAGE_CBOR));
+        assert!(is_page_mime(MIME_PAGE_JSON));
+        assert!(is_page_mime(MIME_PAGE_BUNDLE_CBOR));
+        assert!(!is_page_mime("image/jpeg"));
+        assert!(!is_page_mime("text/plain"));
+        assert_eq!(PageEncoding::Cbor.mime(), MIME_PAGE_CBOR);
+        assert_eq!(PageEncoding::Json.mime(), MIME_PAGE_JSON);
+        assert_eq!(
+            PageEncoding::from_mime(MIME_PAGE_CBOR).unwrap(),
+            PageEncoding::Cbor
+        );
+        assert!(PageEncoding::from_mime(MIME_PAGE_MANIFEST_CBOR).is_err());
+    }
+
+    // --- block ids --------------------------------------------------------------------------
+
+    #[test]
+    fn block_ids_and_verification_are_pinned_to_exact_bytes() {
+        let bytes = sample_page().to_cbor().unwrap();
+        let id = block_id(&bytes);
+        assert_eq!(id, block_id(&bytes));
+        assert_eq!(id.to_hex().len(), 64);
+        assert_eq!(BlockId::from_hex(&id.to_hex()).unwrap(), id);
+        verify_block(&bytes, &id).unwrap();
+
+        let mut tampered = bytes.clone();
+        tampered[0] ^= 0xFF;
+        assert!(verify_block(&tampered, &id).is_err());
+    }
+
+    // --- manifest ---------------------------------------------------------------------------
+
+    #[test]
+    fn manifest_signing_domain_is_exact() {
+        let body_bytes = sample_manifest(&test_identity()).canonical_bytes();
+        let payload = manifest_signature_payload(&body_bytes);
+        assert_eq!(payload.len(), 25 + 32);
+        assert_eq!(&payload[..25], MANIFEST_SIGNING_DOMAIN);
+        assert_eq!(payload[..25], *b"openmesh/v1/page-manifest");
+        assert_eq!(&payload[25..], &Sha256::digest(&body_bytes)[..]);
+
+        // Cross-check the domain against a raw Ed25519 verification.
+        let identity = test_identity();
+        let envelope = sample_manifest(&identity).sign(&identity).unwrap();
+        let key = VerifyingKey::from_bytes(&SiteKey::from_identity(&identity).0).unwrap();
+        key.verify(&payload, &Signature::from_bytes(&envelope.sig))
+            .expect("signature over the pinned domain payload");
+    }
+
+    #[test]
+    fn manifest_sign_verify_round_trip() {
+        let identity = test_identity();
+        let body = sample_manifest(&identity);
+        let envelope = body.sign(&identity).unwrap();
+        assert_eq!(envelope.body, body.canonical_bytes());
+        assert_eq!(envelope.envelope_id(), block_id(&envelope.to_bytes()));
+        assert!(envelope.size() <= limits::MAX_MANIFEST_ENVELOPE_BYTES);
+
+        let site = SiteKey::from_identity(&identity);
+        let verified = verify_manifest(&envelope.to_bytes(), &site).unwrap();
+        assert_eq!(verified.body, body);
+        assert_eq!(verified.body_hash, envelope.body_hash());
+        assert_eq!(verified.signature, envelope.sig);
+        assert_eq!(
+            verified.version_state(None),
+            ManifestVersionState::FirstContact
+        );
+        assert_eq!(
+            verified.version_state(Some(&verified.cache_record())),
+            ManifestVersionState::SameVersion
+        );
+    }
+
+    #[test]
+    fn manifest_channel_hint_is_an_optional_8_byte_cbor_string() {
+        let identity = test_identity();
+        let mut body = sample_manifest(&identity);
+        body.channel = Some(ChannelHint::from_bytes([0xAB; 8]));
+        let envelope = body.sign(&identity).unwrap();
+        // bstr(8) is 0x48 followed by 8 bytes; the hint is never a CBOR text string.
+        let hint = [0xABu8; 8];
+        let needle = [vec![0x48], hint.to_vec()].concat();
+        assert!(
+            envelope
+                .body
+                .windows(needle.len())
+                .any(|window| window == needle)
+        );
+        let verified =
+            verify_manifest(&envelope.to_bytes(), &SiteKey::from_identity(&identity)).unwrap();
+        assert_eq!(
+            verified.body.channel,
+            Some(ChannelHint::from_bytes([0xAB; 8]))
+        );
+
+        // JSON rendering is a hex string.
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["channel"], serde_json::json!("abababababababab"));
+    }
+
+    #[test]
+    fn manifest_tampering_is_rejected() {
+        let identity = test_identity();
+        let site = SiteKey::from_identity(&identity);
+        let body = sample_manifest(&identity);
+        let envelope = body.sign(&identity).unwrap();
+
+        // Tampered signature.
+        let mut bad_sig = envelope.clone();
+        bad_sig.sig[0] ^= 0x01;
+        assert!(matches!(
+            verify_manifest(&bad_sig.to_bytes(), &site),
+            Err(Error::Signature)
+        ));
+
+        // Tampered body (a valid re-encoding with a changed version, no valid signature).
+        let mut other_version = body.clone();
+        other_version.version += 1;
+        let tampered = ManifestEnvelope {
+            body: other_version.canonical_bytes(),
+            sig: envelope.sig,
+        };
+        assert!(matches!(
+            verify_manifest(&tampered.to_bytes(), &site),
+            Err(Error::Signature)
+        ));
+
+        // Wrong address key: the manifest is signed by the first key, so the second address must
+        // reject it.
+        let other_identity = Identity::from_seed(&[0x11; 32]);
+        let other_site = SiteKey::from_identity(&other_identity);
+        assert!(verify_manifest(&envelope.to_bytes(), &other_site).is_err());
+
+        // A body that claims a different site key is rejected even if it is self-consistently
+        // signed by that other key.
+        let mut other_body = body.clone();
+        other_body.site = other_site;
+        let other_envelope = other_body.sign(&other_identity).unwrap();
+        assert!(verify_manifest(&other_envelope.to_bytes(), &site).is_err());
+    }
+
+    #[test]
+    fn manifest_unknown_keys_are_tolerated_by_verifiers() {
+        // A future manifest version may add keys and still verify: the signature covers the
+        // exact received body bytes and the verifier does not re-encode (pages.md §5.3).
+        let identity = test_identity();
+        let site = SiteKey::from_identity(&identity);
+        let body = sample_manifest(&identity);
+        let body_bytes = body.canonical_bytes();
+        let mut value: ciborium::Value = cbor_from_bytes(&body_bytes).unwrap();
+        match &mut value {
+            ciborium::Value::Map(entries) => entries.push((
+                ciborium::Value::Text("future_key".into()),
+                ciborium::Value::Integer(42.into()),
+            )),
+            other => panic!("manifest body is not a CBOR map: {other:?}"),
+        }
+        let extended = cbor_bytes(&value);
+        assert_ne!(extended, body_bytes);
+        let envelope = ManifestEnvelope {
+            sig: identity.sign(&manifest_signature_payload(&extended)),
+            body: extended,
+        };
+        let verified = verify_manifest(&envelope.to_bytes(), &site).unwrap();
+        assert_eq!(verified.body, body);
+        assert_ne!(verified.body_hash, block_id(&body_bytes));
+    }
+
+    #[test]
+    fn manifest_unknown_version_is_rejected() {
+        let identity = test_identity();
+        let mut body = sample_manifest(&identity);
+        body.v = 2;
+        let envelope = ManifestEnvelope {
+            body: body.canonical_bytes(),
+            sig: [0u8; 64],
+        };
+        assert!(matches!(
+            verify_manifest(&envelope.to_bytes(), &SiteKey::from_identity(&identity)),
+            Err(Error::UnsupportedVersion(2))
+        ));
+    }
+
+    #[test]
+    fn manifest_structure_limits_are_enforced() {
+        let identity = test_identity();
+        let site = SiteKey::from_identity(&identity);
+        let page_bytes = sample_page().to_cbor().unwrap();
+        let entry = |path: &str| PageEntry {
+            path: PagePath::parse(path).unwrap(),
+            title: path.into(),
+            block: block_id(&page_bytes),
+            size: page_bytes.len() as u32,
+        };
+        let manifest = |pages: Vec<PageEntry>, index: &str| {
+            ManifestBody::new(site, 1, 0, PagePath::parse(index).unwrap(), pages)
+        };
+
+        assert!(manifest(vec![entry("index")], "index").validate().is_ok());
+        // Missing index page.
+        assert!(manifest(vec![entry("about")], "index").validate().is_err());
+        // Duplicate paths.
+        assert!(
+            manifest(vec![entry("index"), entry("index")], "index")
+                .validate()
+                .is_err()
+        );
+        // Too many pages.
+        let pages: Vec<PageEntry> = (0..=limits::MAX_PAGES_PER_SITE)
+            .map(|n| entry(&format!("p{n}")))
+            .collect();
+        assert!(manifest(pages, "p0").validate().is_err());
+
+        // Too many assets.
+        let mut body = manifest(vec![entry("index")], "index");
+        body.assets = (0..=limits::MAX_ASSETS_PER_SITE)
+            .map(|_| AssetEntry {
+                block: block_id(b"asset"),
+                mime: "image/png".into(),
+                size: 5,
+            })
+            .collect();
+        assert!(body.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_hard_size_cap_is_enforced_on_sign() {
+        let identity = test_identity();
+        let page_bytes = sample_page().to_cbor().unwrap();
+        let pages: Vec<PageEntry> = (0..limits::MAX_PAGES_PER_SITE)
+            .map(|n| PageEntry {
+                path: PagePath::parse(&format!("page{n}")).unwrap(),
+                title: "t".repeat(400),
+                block: block_id(&page_bytes),
+                size: page_bytes.len() as u32,
+            })
+            .collect();
+        let body = ManifestBody::new(
+            SiteKey::from_identity(&identity),
+            1,
+            0,
+            PagePath::parse("page0").unwrap(),
+            pages,
+        );
+        assert!(body.validate().is_ok());
+        assert!(matches!(
+            body.sign(&identity),
+            Err(Error::PayloadTooLarge { .. })
+        ));
+
+        // The verifier rejects an oversized envelope before parsing it.
+        let mut oversized = vec![0u8; limits::MAX_MANIFEST_ENVELOPE_BYTES + 1];
+        oversized[0] = 0xa2;
+        assert!(matches!(
+            verify_manifest(&oversized, &SiteKey::from_identity(&identity)),
+            Err(Error::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn sign_rejects_a_mismatched_site_key() {
+        let identity = test_identity();
+        let mut body = sample_manifest(&identity);
+        body.site = SiteKey::from_identity(&Identity::from_seed(&[0x33; 32]));
+        assert!(body.sign(&identity).is_err());
+    }
+
+    #[test]
+    fn version_rules_reject_rollbacks_and_equivocation() {
+        let identity = test_identity();
+        let site = SiteKey::from_identity(&identity);
+        let signed = |version: u64, updated_ms: u64| {
+            let mut body = sample_manifest(&identity);
+            body.version = version;
+            body.updated_ms = updated_ms;
+            let envelope = body.sign(&identity).unwrap();
+            verify_manifest(&envelope.to_bytes(), &site).unwrap()
+        };
+        let v7 = signed(7, 1_000);
+        let v8 = signed(8, 2_000);
+        let v6 = signed(6, 3_000);
+        let v7_other = signed(7, 9_999);
+
+        assert_eq!(
+            v8.version_state(Some(&v7.cache_record())),
+            ManifestVersionState::Newer
+        );
+        assert!(v8.version_state(Some(&v7.cache_record())).is_acceptable());
+        assert_eq!(
+            v6.version_state(Some(&v7.cache_record())),
+            ManifestVersionState::Rollback
+        );
+        assert!(!v6.version_state(Some(&v7.cache_record())).is_acceptable());
+        assert_eq!(
+            v7_other.version_state(Some(&v7.cache_record())),
+            ManifestVersionState::Equivocation
+        );
+        assert!(
+            !v7_other
+                .version_state(Some(&v7.cache_record()))
+                .is_acceptable()
+        );
+        assert_eq!(
+            v7.version_state(Some(&v7.cache_record())),
+            ManifestVersionState::SameVersion
+        );
+    }
+
+    #[test]
+    fn image_blocks_must_be_listed_in_the_manifest_assets() {
+        let identity = test_identity();
+        let image_page = page_with(Block::Image {
+            block: block_id(b"image-bytes"),
+            alt: "ridge".into(),
+            caption: None,
+        });
+        let mut body = sample_manifest(&identity);
+        assert!(validate_page_against_manifest(&image_page, &body).is_err());
+
+        body.assets = vec![AssetEntry {
+            block: block_id(b"image-bytes"),
+            mime: "image/png".into(),
+            size: 11,
+        }];
+        assert!(validate_page_against_manifest(&image_page, &body).is_ok());
+        // v0.8 packs reject image blocks and non-empty asset lists.
+        assert!(validate_v08_pack(&image_page, &body).is_err());
+        assert!(validate_v08_pack(&sample_page(), &sample_manifest(&identity)).is_ok());
+    }
+}

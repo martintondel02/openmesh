@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openmesh.dev/schemas/ompage-v1.schema.json",
+  "title": "OMPage v1 authoring document",
+  "description": "Authoring/interchange JSON for an OMPage v1 page document (docs/design/pages.md §4). The normative transported form is canonical CBOR (`application/openmesh-page+cbor`); this JSON form is for authoring and human review (`application/openmesh-page+json`). Field names are the CBOR map keys. Readers MUST ignore unknown keys inside a known format version; they MUST reject a `v` they do not implement and MUST skip unknown block `type` values without failing the page. Character limits are Unicode scalar values, as in the Rust implementation.",
+  "type": "object",
+  "required": ["v", "blocks"],
+  "properties": {
+    "v": {
+      "const": 1,
+      "description": "Format major version. A reader that does not implement this value renders an update-the-app state and does not parse the blocks."
+    },
+    "blocks": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/block" },
+      "description": "Flat block list in render order; at most 64 blocks."
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "pagePath": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9_-][a-z0-9._-]{0,31}(?:/[a-z0-9_-][a-z0-9._-]{0,31})*$",
+      "description": "Same-site page path: 1–64 bytes, '/'-separated segments of 1–32 characters from [a-z0-9._-], no segment starting with '.', no empty segments, no trailing slash (pages.md §7.1)."
+    },
+    "omAddress": {
+      "type": "string",
+      "maxLength": 135,
+      "pattern": "^om://[0-9a-f]{64}(?:/)?(?:[a-z0-9_-][a-z0-9._-]{0,31}(?:/[a-z0-9_-][a-z0-9._-]{0,31})*)?$",
+      "description": "Canonical om:// address: full 64-hex-character Ed25519 site key plus an optional validated page path (pages.md §5.1, §7.1)."
+    },
+    "block": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "level", "text"],
+          "properties": {
+            "type": { "const": "heading" },
+            "level": { "type": "integer", "minimum": 1, "maximum": 4 },
+            "text": { "type": "string", "maxLength": 120 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "paragraph" },
+            "text": { "type": "string", "maxLength": 1000 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "variant", "items"],
+          "properties": {
+            "type": { "const": "list" },
+            "variant": { "enum": ["bullet", "number"] },
+            "items": {
+              "type": "array",
+              "maxItems": 20,
+              "items": { "type": "string", "maxLength": 200 }
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "quote" },
+            "text": { "type": "string", "maxLength": 1000 },
+            "attribution": { "type": "string", "maxLength": 80 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "properties": {
+            "type": { "const": "code" },
+            "text": { "type": "string", "maxLength": 2000 },
+            "lang": { "type": "string", "maxLength": 16 }
+          },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "columns", "rows"],
+          "properties": {
+            "type": { "const": "table" },
+            "columns": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 4,
+              "items": { "type": "string", "maxLength": 120 }
+            },
+            "rows": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "items": { "type": "string", "maxLength": 120 }
+              }
+            }
+          },
+          "additionalProperties": true,
+          "description": "Every row must contain exactly as many cells as there are columns; JSON Schema cannot express that cross-field rule, the packer enforces it."
+        },
+        {
+          "type": "object",
+          "required": ["type", "block", "alt"],
+          "properties": {
+            "type": { "const": "image" },
+            "block": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "alt": { "type": "string", "maxLength": 160 },
+            "caption": { "type": "string" }
+          },
+          "additionalProperties": true,
+          "description": "Block id (lowercase hex) of an asset listed in the site manifest. The contract sets no caption character limit. v0.8 packers reject image blocks; the schema keeps them for forward compatibility."
+        },
+        {
+          "type": "object",
+          "required": ["type", "text", "to"],
+          "properties": {
+            "type": { "const": "link" },
+            "text": { "type": "string", "maxLength": 80 },
+            "to": {
+              "oneOf": [
+                { "$ref": "#/$defs/pagePath" },
+                { "$ref": "#/$defs/omAddress" }
+              ]
+            }
+          },
+          "additionalProperties": true,
+          "description": "Only same-site page paths and om:// addresses are allowed; http(s), data:, blob:, javascript: and every other scheme are pack errors."
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "divider" } },
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "required": ["type", "variant", "text"],
+          "properties": {
+            "type": { "const": "callout" },
+            "variant": { "enum": ["info", "tip", "warning"] },
+            "title": { "type": "string", "maxLength": 80 },
+            "text": { "type": "string", "maxLength": 500 }
+          },
+          "additionalProperties": true
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 1,
+      "text": "Trail notes"
+    },
+    {
+      "type": "paragraph",
+      "text": "Water is available at the hut until 20:00. The ridge path is open; the spring below the hut is the last reliable refill before the pass."
+    },
+    {
+      "type": "list",
+      "variant": "bullet",
+      "items": ["hut", "spring", "ridge"]
+    },
+    {
+      "type": "link",
+      "text": "About this site",
+      "to": "about"
+    },
+    {
+      "type": "divider"
+    }
+  ]
+}

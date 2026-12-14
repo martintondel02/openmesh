@@ -26,6 +26,7 @@ pub mod crypto;
 pub mod engine;
 pub mod error;
 pub mod fragment;
+pub mod pages;
 pub mod public_channel;
 pub mod regulatory;
 pub mod resource;
@@ -43,6 +44,11 @@ pub use engine::{
     Target, engine_from_seed,
 };
 pub use error::{Error, Result};
+pub use pages::{
+    AssetEntry, Block, BlockId, CachedManifestVersion, ManifestBody, ManifestEnvelope,
+    ManifestVersionState, Page, PageAddress, PageEntry, PagePath, SiteKey, VerifiedManifest,
+    verify_manifest,
+};
 pub use public_channel::{
     PUBLIC_CHANNEL, PUBLIC_CHANNEL_ID_HEX, PUBLIC_CHANNEL_INVITE_ID_HEX, PUBLIC_CHANNEL_JOIN_URL,
     PUBLIC_CHANNEL_NAME, PUBLIC_CHANNEL_PSK, PUBLIC_CHANNEL_PSK_BASE64URL, PublicChannel,
