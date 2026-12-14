@@ -28,8 +28,9 @@ explicitly.
   event is charge-complete (`CHARGE_DONE`, battery full), not the start of charging. Contract:
   [`docs/design/indicators.md`](docs/design/indicators.md) and
   [ADR-0018](docs/adr/0018-hardware-status-indicators.md).
-- Docs: proposed the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
-  and [`docs/design/pages.md`](docs/design/pages.md).
+- Docs: the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
+  (accepted by the owner on 2026-12-14, all ten decisions recorded) and
+  [`docs/design/pages.md`](docs/design/pages.md).
 
 ## [0.7.2] - 2026-12-13
 

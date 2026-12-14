@@ -1,7 +1,7 @@
 # ADR 0013 — OpenWeb pages: OMPage v1, signed content-addressed sites on existing resources
 
-* **Status:** **proposed** (v0.8) — implementation contract for
-  [docs/design/pages.md](../design/pages.md); owner sign-off pending
+* **Status:** **accepted** (v0.8, owner sign-off 2026-12-14) — implementation contract for
+  [docs/design/pages.md](../design/pages.md)
 * **Date:** 2026-12-13
 * **Decision record:** MADR-style; referenced from
   [ROADMAP §4](../ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11),
@@ -303,30 +303,30 @@ are 0019 and 0020. Confirm the numbering at merge time.
   remain computed estimates until the v1.0 field gate; a two-bridge demo with `--sim` can verify
   flow, not radio timing.
 
-## 9. Open questions for the human owner
+## 9. Owner sign-off (2026-12-14)
 
-1. **First-paint wording vs "< 10 s".** Accept "index ≤ 2 KiB, first paint ≤ 3.5 KiB, ≤ 15 s
-   channel airtime at `MEDIUM_FAST`" (computed 13.4 s with a root response, 17 s with two pulls),
-   or require a single root block containing manifest + index so the literal "< 10 s" holds.
-2. **Ship flow C (pull) in v0.8?** The `control` request/response flow is specified but gated:
-   including it makes first read work without a prior push; push-only is smaller and defers all
-   pulls to v0.9 store-forward reads. Recommendation: include it, default-on for public sites,
-   off for private ones, with the chosen rate limits.
-3. **Quota defaults.** Confirm 64 MiB global / 1 MiB per site / LRU / 1 024 sites and
-   `pages.cache_private=false`, or replace the numbers. Board-class defaults stay v0.9.
-4. **Site key encoding.** Keep 64-hex (chosen, no new dependency, self-authenticating address) or
-   adopt a shorter alphabet before release — addresses are shared out of band, so this is a
-   one-way door for user-visible links.
-5. **Authoring key source.** Site key = the node's Ed25519 identity key by default, or a dedicated
-   `pages.key` encrypted at rest (site survives identity reset, one more secret to manage)?
-6. **Request policy numbers.** Confirm/replace 1 request/s/sender, 60/min/sender, 20 s client
-   timeout, serve-cached-only, no proxying.
-7. **Deferral ADR numbers.** Confirm ADR-0019 = mirroring (v0.9), ADR-0020 = WASM sandbox (v1.1),
-   or merge them into one OpenWeb-extensions ADR (ADR-0018 is taken).
-8. **MCP scope.** Confirm read-only `pages_get`/`pages_cache` plus confirm-gated `pages_publish`
-   in v0.8, and the help-topic title ("Pages and sites").
-9. **Link activation.** Confirm explicit confirmation before opening an `om://` link and that an
-   OS protocol handler is a v0.8 non-goal.
+The owner approved the proposed defaults. These are decisions, not options:
 
-Sign-off on items 1–3 unblocks the core and bridge code; items 4–9 can be decided during
-implementation but before the v0.8 release.
+1. **First-paint wording.** Accepted: index document ≤ 2 KiB; first paint ≤ 3.5 KiB (manifest +
+   index) and ≤ 15 s channel airtime at `MEDIUM_FAST` (computed ≈ 13.4 s with a root response,
+   ≈ 17 s with two pulls). ROADMAP §4.3 is updated to this wording; no single-root-block redesign.
+   The cached 8–16 KiB bundle is a background prefetch, never a load-time target.
+2. **Flow C (pull).** Shipped in v0.8: explicit control request/response, default-on for public
+   sites and off for private sites, under the request limits in §10/§11 (item 6 below).
+3. **Cache quotas.** 64 MiB global, 1 MiB per site, LRU eviction, 1 024 sites,
+   `pages.cache_private=false`. Per-board-class defaults stay v0.9.
+4. **Site key encoding.** 64 lowercase hex (full 32-byte Ed25519 key) in `om://` addresses. One-way
+   door accepted; no shorter alphabet.
+5. **Authoring key.** The node's Ed25519 identity key is the default site key. A dedicated,
+   encrypted `pages.key` remains a possible later opt-in, not required for v0.8.
+6. **Request policy.** 1 request/s/sender, 60/min/sender, 20 s client timeout, serve-cached-only,
+   no proxying.
+7. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.1).
+   ADR-0018 is the hardware-status-indicators decision.
+8. **MCP scope.** Read-only `pages_get`/`pages_cache` plus confirm-gated `pages_publish` in v0.8;
+   help topic titled "Pages and sites".
+9. **Link activation.** Explicit confirmation before opening an `om://` link; registering an OS
+   protocol handler is a v0.8 non-goal.
+
+Sign-off unblocks the core and bridge code. Any change to items 1–9 after this point requires an ADR
+update, because the schema, addresses, quotas and signatures are compatibility surfaces.

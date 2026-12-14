@@ -102,13 +102,13 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 | Repeaters / room servers | Opt-in page cache (LRU + flash quota), store-forward reads, nearest-cache answers |
 | Backbone | Fetch/prime bundles over internet, mirror mode, TTL/version tracking (TLS with OBB/2, v1.0) |
 | MCP / AI | `pages_publish`, `pages_get`, `pages_cache`, `pages_mirror`; AI-assisted authoring |
-| Docs | `docs/design/pages.md` spec + [ADR-0013](adr/0013-openweb-pages.md) (proposed), help topic "Pages and sites", operator guide |
+| Docs | `docs/design/pages.md` spec + [ADR-0013](adr/0013-openweb-pages.md) (accepted 2026-12-14), help topic "Pages and sites", operator guide |
 
 ### 4.3 Targets (measured, not promised)
 
 | Metric | Target |
 | --- | --- |
-| First page | ≤ 2 KiB, first load < 10 s at `MEDIUM_FAST` (≈ 3 s at `SHORT_FAST`) |
+| First page | ≤ 2 KiB index document; first paint ≤ 3.5 KiB and ≤ 15 s channel airtime at `MEDIUM_FAST` (computed estimate; the cached bundle prefetches in the background) |
 | Small site bundle | ≤ 8–16 KiB, fetched once and cached |
 | Cached navigation | instant (0 airtime) |
 | Typical update (status, post, sensor) | 100–800 B delta |
@@ -220,7 +220,7 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | --- | --- | --- |
 | **No radios on the build host** | Field validation (#4) cannot finish | Hardware-dependent v1.0 gate; simulator + device BLE/USB QA until boards arrive |
 | **Signed APK needs keystore secrets** | Store-ready Android blocked | Owner supplies keystore secrets; CI signing path is already wired |
-| **Pages schema ownership** | Renderer drift across web/Android/TUI | One normative schema + golden page fixtures; [ADR-0013](adr/0013-openweb-pages.md) (proposed) before v0.8 code |
+| **Pages schema ownership** | Renderer drift across web/Android/TUI | One normative schema + golden page fixtures; [ADR-0013](adr/0013-openweb-pages.md) (accepted 2026-12-14) before v0.8 code |
 | **Cache quotas on repeaters** | Flash wear / storage exhaustion | Opt-in per-site cache, LRU, hard quotas, size telemetry; never cache private pages silently |
 | **Mirrored internet content** | Copyright, privacy, stale content | Opt-in mirroring, provenance labels, sanitization, no silent rehosting |
 | **Remote code in pages** | XSS/escape risk | Declarative-only default; WASM apps signed, sandboxed, capability-scoped, clearly labelled |
@@ -238,11 +238,15 @@ review/device QA → release notes. Contributions are closed for now (auto-close
    [0016](adr/0016-obb-2-trust-model.md) and [0017](adr/0017-android-firmware-data-safety.md) stay
    **proposed — deferred**; ADR 0017 is partially implemented (Android PSK wrapping landed, the rest
    of the Android batch and firmware durability/RNG are open).
-1. OMPage schema details (components, actions, feeds) and renderer parity policy.
-2. Bundle size caps and cache quota defaults per board class.
-3. Mirroring policy (what may be fetched/rehosted, labelling, takedown path).
-4. Whether pages are served from bridge, room server, repeater or all (cache placement).
-5. WASM app sandbox threat model before v1.1.
+1. ~~OMPage schema details and renderer parity policy.~~ Decided 2026-12-14: OMPage v1 +
+   renderer-parity policy in [ADR-0013](adr/0013-openweb-pages.md) (accepted).
+2. ~~Bundle size caps and cache quota defaults per board class.~~ Decided: block caps follow the
+   existing profile policy; bridge quota defaults are in ADR-0013. Per-board-class numbers stay
+   v0.9.
+3. Mirroring policy — deferred to ADR-0019 (v0.9).
+4. ~~Whether pages are served from bridge, room server, repeater or all.~~ Decided: bridge-only
+   durable cache in v0.8; client cache for rendered pages; room-server/repeater opt-in v0.9.
+5. WASM app sandbox threat model before v1.1 — deferred to ADR-0020.
 
 ---
 

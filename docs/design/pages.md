@@ -786,36 +786,30 @@ Gates for v0.8:
 
 ---
 
-## 11. Open owner decisions before code starts
+## 11. Sign-off decisions (resolved 2026-12-14)
 
-These are the items that need a human decision; everything else is specified here.
+The owner signed off on all ten items; these are now decisions recorded in
+[ADR-0013 §9](../adr/0013-openweb-pages.md#9-owner-sign-off-2026-12-14):
 
-1. **First-paint budget and ROADMAP wording.** Accept "index ≤ 2 KiB, first paint ≤ 3.5 KiB,
-   ≤ 15 s channel airtime at `MEDIUM_FAST`" (computed ≈ 13.4 s with a root response, ≈ 17 s with
-   two pulls), or require a smaller root (e.g. a single root block containing manifest + index) so
-   first paint stays under ROADMAP's "< 10 s" literal wording.
-2. **Flow C (pull from a peer) in v0.8.** Ship the `control` request/response flow now (explicit,
-   rate-limited), or make v0.8 push-only and defer all pulls to v0.9 store-forward reads. The
-   contract above defines C; turning it off is a feature flag, not a schema change.
-3. **Quota defaults (§8.3).** Confirm 64 MiB global / 1 MiB per site / LRU / private-cache off, or
-   set different numbers; per-board-class numbers are deferred to v0.9 either way.
-4. **Private-page cache policy.** Confirm `pages.cache_private=false` (session-only) as the
-   default, and whether enabling it must be per-site opt-in instead of global.
-5. **Site key encoding.** Keep 64-hex (chosen) or adopt a shorter alphabet (base32/base58) — the
-   latter is an address-format decision and should be made before v0.8 ships, because addresses
-   are shared out of band.
-6. **Authoring key source.** Use the node identity's Ed25519 key as the site key by default, or
-   require a dedicated `pages.key` (encrypted at rest like the identity seed) so a site survives
-   identity reset. The proposal allows both; the default needs a decision.
-7. **Request policy numbers.** Confirm or replace the chosen limits (1 request/s/sender,
-   60/min/sender, 20 s client timeout, serve-cached-only, no proxying).
-8. **Deferral ADR numbers.** Confirm ADR-0019 = mirroring policy (v0.9), ADR-0020 = WASM sandbox
-   (v1.1), or fold them into one OpenWeb-extensions ADR. (ADR-0018 is taken by the
-   hardware-status-indicators proposal; confirm at merge time.)
-9. **MCP scope in v0.8.** Confirm read-only `pages_get`/`pages_cache` plus confirm-gated
-   `pages_publish`, and the help-topic title ("Pages and sites").
-10. **Click behaviour and OS handler.** Confirm explicit confirmation before opening a link and
-    that registering an `om:` OS handler is a non-goal for v0.8.
+1. **First-paint budget.** Index document ≤ 2 KiB; first paint ≤ 3.5 KiB (manifest + index) and
+   ≤ 15 s channel airtime at `MEDIUM_FAST` (computed estimate). No root-block redesign; the
+   8–16 KiB bundle is a background prefetch. ROADMAP §4.3 uses this wording.
+2. **Flow C (pull)** ships in v0.8: explicit, rate-limited; default-on for public sites, off for
+   private sites.
+3. **Quota defaults.** 64 MiB global / 1 MiB per site / LRU / 1 024 sites / `pages.cache_private=false`.
+   Per-board-class numbers remain v0.9.
+4. **Private-page cache.** `pages.cache_private=false` (session-only) by default; enabling it is a
+   global opt-in in v0.8, per-site opt-in deferred to v0.9.
+5. **Site key encoding.** 64 lowercase hex (full 32-byte Ed25519 key). No shorter alphabet.
+6. **Authoring key.** Node identity Ed25519 key by default; a dedicated encrypted `pages.key` may
+   be added later, not required for v0.8.
+7. **Request policy.** 1 request/s/sender, 60/min/sender, 20 s client timeout, serve-cached-only,
+   no proxying.
+8. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.1).
+9. **MCP scope.** Read-only `pages_get`/`pages_cache` plus confirm-gated `pages_publish`; help topic
+   "Pages and sites".
+10. **Link activation.** Explicit confirmation before opening an `om://` link; no OS protocol
+    handler in v0.8.
 
 ---
 
