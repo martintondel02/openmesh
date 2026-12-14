@@ -11,6 +11,8 @@
     "build:image-wasm": "bash ../../crates/openmesh-image-wasm/build-wasm.sh",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:e2e": "playwright test",
+    "pretest:e2e": "pnpm build",
     "test:watch": "vitest",
     "typecheck": "tsc -b --pretty false",
     "tauri": "tauri",
@@ -35,6 +37,7 @@
     "typescript": "~5.9.0",
     "vite": "^6.4.6",
     "vitest": "^5.1.2",
-    "@tailwindcss/vite": "^4.3.5"
+    "@tailwindcss/vite": "^4.3.5",
+    "@playwright/test": "^1.66.0"
   }
 }

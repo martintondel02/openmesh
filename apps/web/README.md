@@ -53,7 +53,8 @@ open "http://127.0.0.1:5173/?demo=1&screen=agents&mode=advanced"
 open "http://127.0.0.1:5173/?demo=1&screen=settings&mode=beginner"
 open "http://127.0.0.1:5173/help/getting-started?demo=1"  # Help Center deep link
 
-pnpm --dir apps/web test         # vitest (30 suites / 379 unit tests)
+pnpm --dir apps/web test         # vitest (44 suites / 484 unit tests)
+pnpm --dir apps/web test:e2e     # Playwright end-to-end (builds first)
 pnpm --dir apps/web build        # tsc -b && vite build
 pnpm --dir apps/web preview      # serve the production build
 ```
@@ -216,7 +217,7 @@ caps documented in `src/lib/airtime.ts`.
 pnpm --dir apps/web test
 ```
 
-228 Vitest tests cover: LoRa airtime + chunk/transfer math and protocol worked examples, image
+484 Vitest tests cover: LoRa airtime + chunk/transfer math and protocol worked examples, image
 compression planning (dimensions, quality, slider mapping, Opus sizes), formatting/Unicode/focus
 helpers, `openmesh://` link parsing + identity validation, WebSocket envelope parsing + reconnect
 transport (fake socket), store reducers (optimistic send, acks, merge semantics, conversations),

@@ -137,10 +137,12 @@ const SCREEN_NAMES: Screen[] = ['chats', 'pages', 'map', 'nodes', 'contacts', 'b
 /** Allow deep links/screenshots: ?screen=map&demo=1, /help/slug, /agents. */
 function initialScreenFromUrl(): Screen {
   try {
+    // Help routes are checked first: `/help/pages`, `/help/agents` and
+    // `/help/backbone` must not be mistaken for their top-level screens.
+    if (parseHelpRoute(window.location.pathname, window.location.search, window.location.hash)) return 'help';
     if (/\/backbone\/?$/.test(window.location.pathname)) return 'backbone';
     if (/\/agents\/?$/.test(window.location.pathname)) return 'agents';
     if (/\/pages\/?$/.test(window.location.pathname)) return 'pages';
-    if (parseHelpRoute(window.location.pathname, window.location.search, window.location.hash)) return 'help';
     const requested = new URLSearchParams(window.location.search).get('screen');
     if (requested && (SCREEN_NAMES as string[]).includes(requested)) return requested as Screen;
   } catch {

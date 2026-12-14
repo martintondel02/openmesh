@@ -5,6 +5,29 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+### Added
+- Core: v0.9 block-level page deltas and version manifests — canonical CBOR delta envelope
+  (`application/openmesh-page-delta+cbor`), unchanged blocks reused rather than re-sent, the target
+  signed vN+1 manifest embedded (no new signing domain), deterministic hashing, and fail-closed
+  base-version/replay/rollback/equivocation rules. Contract:
+  [`docs/design/pages-deltas.md`](docs/design/pages-deltas.md); golden `delta-site` fixtures under
+  [`content/pages/`](content/pages/). The five-page fixture update is a 1 003 B delta (291 B carried
+  payload) versus a 2 338 B full transfer; no OMP/1 wire or vector change.
+- Android: OMPage v1 renderer parity — a bounded strict-CBOR/JSON normalizer with the full v1
+  limits, text-safety rules, unknown-block placeholders and inert blocked links; a Compose renderer
+  for all ten block types; a Pages screen with an `om://` address bar, provenance and a bundled
+  example site. The JVM suite replays the golden fixture bytes (214 tests). Bridge REST and
+  signature verification remain future work.
+- Web: Playwright end-to-end suite (11 specs) covering the demo entry, chat send/delivery, the Pages
+  address bar/cache/provenance, the `Pages and sites` help topic and a mobile viewport; runs as an
+  independent `web-e2e` CI job.
+
+### Fixed
+- Web: `/help/pages`, `/help/agents` and `/help/backbone` deep links opened the top-level screen
+  instead of the help topic (URL route ordering).
+
 ## [0.8.0] - 2026-12-14
 
 OpenWeb Pages MVP, hardware status indicators and the four-board firmware build fixes, on top of

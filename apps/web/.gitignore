@@ -1,0 +1,4 @@
+# Playwright E2E outputs (run `pnpm test:e2e`)
+test-results/
+playwright-report/
+blob-report/
