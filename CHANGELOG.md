@@ -5,6 +5,22 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+### Fixed
+- Firmware: the four hardware board builds (`t1000e`, `rak4631_solar`, `seeed_solar`,
+  `heltec_tracker`) now compile in CI. nRF52 DFU packaging installs the `adafruit-nrfutil`
+  console script, `seeed_solar` pins the same GCC 10.3 toolchain as the other nRF52 environments,
+  and `heltec_tracker` gets an in-tree Arduino-ESP32 2.x variant plus platform guards in the HAL
+  and a NimBLE 1.4.3 connection-parameter fix.
+- CI: the firmware build matrix in `.github/workflows/firmware.yml` is a required gate again
+  (no longer `continue-on-error`); the Release workflow keeps board images best-effort so a
+  vendor/toolchain flake cannot block a release.
+
+### Added
+- Docs: proposed the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
+  and [`docs/design/pages.md`](docs/design/pages.md).
+
 ## [0.7.2] - 2026-12-13
 
 Post-v0.7.1 audit and security hardening, shipped from `main`. Per the versioning rules (§8 of the
@@ -44,6 +60,10 @@ OMP/1 golden vectors are byte-identical and no protocol/API route is removed. Fu
   so one stalled peer can no longer block delivery to the others; peers are capped at 64, socket
   writes are bounded, and both connection halves stop on shutdown.
 - Docker: control API binds loopback by default; image command is explicit.
+- Dependencies: `serde_json` 1.0.157 (fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659) and `serde` 1.0.230 (clears the yanked 1.0.229). CI `cargo audit` documents
+  RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) as not applicable to stable builds and
+  defers it to the planned ed25519/x25519 3.x migration.
 - `dev-env.sh` no longer overwrites the global Cargo config.
 
 ### Fixed
@@ -63,6 +83,10 @@ OMP/1 golden vectors are byte-identical and no protocol/API route is removed. Fu
   token.
 - Firmware: CBOR length overflow rejected; StoreOffer/StoreWant id arrays bounded; duty/battery
   gates applied to companion-app TX.
+- Docker: the image build now copies `content/presets/` into the web stage and `content/help/` plus
+  `docs/api/openapi.json` into the bridge build stage, so the container no longer builds a panel
+  without the shared image tiers or a bridge without the embedded Help Center/OpenAPI (the build
+  scripts degrade silently instead of failing).
 - WASM codecs: encoder output freed with its original allocation layout.
 - Docs: channel-text replay exception, 32/6 retry caps and factory-reset behaviour reconciled.
 
