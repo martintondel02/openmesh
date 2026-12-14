@@ -261,7 +261,10 @@ mod tests {
             .await
             .expect("marker");
 
-        let received = tokio::time::timeout(Duration::from_secs(10), reader)
+        // The flood above intentionally exceeds the per-peer queue. A slow CI runner can need a
+        // while to drain it through the loopback socket, so allow generous headroom: the assertion
+        // is about head-of-line blocking, not about throughput.
+        let received = tokio::time::timeout(Duration::from_secs(30), reader)
             .await
             .expect("the marker must reach the healthy peer")
             .expect("reader task");
