@@ -1,7 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v0.7.2** · **v0.8 Pages MVP on `main`** (release cut
-pending) · last updated **2026-12-14**
+**Status:** living document · current release **v0.8.0** · last updated **2026-12-14**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -46,25 +45,21 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.7.0](https://github.com/martintondel02/openmesh/releases/tag/v0.7.0) | 2026-11-26 | **Remote operations** | Opt-in MCP over HTTP (read-only default), signed webhook gateways both ways, multiple backbone links |
 | [v0.7.1](https://github.com/martintondel02/openmesh/releases/tag/v0.7.1) | 2026-11-26 | **Dependency maintenance** | Tailwind 4, `@types/node` 26, Dependabot policy; zero open dependency PRs |
 | [v0.7.2](https://github.com/martintondel02/openmesh/releases/tag/v0.7.2) | 2026-12-13 | **Security hardening + Public Mesh release** | Post-audit hardening fixes, identity seed encrypted at rest, Public Mesh channel + confirmed factory reset, AVIF/WebP images and smaller tiers, media cancel/pacing reliability |
+| [v0.8.0](https://github.com/martintondel02/openmesh/releases/tag/v0.8.0) | 2026-12-14 | **OpenWeb Pages MVP + device indicators** | Signed OMPage v1 sites over existing resources, bridge page store + REST/WS API + flow-C pull, CLI `pages` tools, web `om://` reader/browser/cache, MCP pages tools, configurable light/sound/button indicators, four-board firmware CI |
 
-**Today:** v0.7.2 is the current tagged release, shipped from `main` (no hardening branch). It
-shipped with **427 Rust tests**, **400 web tests**, **190 Android test methods (CI)** and **53
-firmware host cases (3,789 assertions)**; golden vectors are byte-identical since v0.5. The release
-closes the post-release audit findings recorded in [`DEBUG_REPORT.md`](../DEBUG_REPORT.md) and
-accepts [ADR 0014](adr/0014-identity-seed-encryption-at-rest.md) (identity seed at rest); [ADRs
-0015–0017](adr/) remain proposed/deferred for the remaining storage, backbone-identity and
-client-durability gaps. It has no wire/API break; the patch also ships the feature work merged into
-`main` after the v0.7.1 tag (Public Mesh, AVIF, media reliability).
-
-Since that tag, the **v0.8 Pages MVP has landed on `main`** and is not yet released. The tree has
-the OMPage v1 core and golden fixtures, the bridge page store with verification/quotas/REST and WS
-events, the CLI `pages` commands, the web Pages screen and a 20-topic help corpus, and the
-[Pages guide](guides/pages.md). Production `pages pack` now signs through the local bridge's
-authoring-key/sign endpoints; the CLI never reads a seed. MCP exposes `openmesh_pages_get`,
-`openmesh_pages_cache` and confirm-gated `openmesh_pages_publish`. Still open before the release
-cut: field/device validation of the first-load target, a smoke test of publish against the packaged
-bridge, and parity items deferred to v0.9 (Android renderer, deltas, repeater cache, mirroring).
-Test counts will be refreshed at the tag. No OMP/1 wire or `protocol/vectors/` change.
+**Today:** v0.8.0 is the current tagged release, shipped from `main`. It adds the OpenWeb Pages
+MVP and the hardware status indicators on top of the v0.7.2 hardening work. The tree carries **489
+Rust tests**, **484 web tests**, **190 Android test methods (CI)** and **64 firmware host cases
+(4,140 assertions)**; golden vectors are byte-identical since v0.5. OMP/1 has no wire change and no
+protocol/API route was removed: pages ride the existing Attachment MIME path. Production `pages
+pack` signs through the local bridge's authoring-key/sign endpoints, so the CLI never reads a seed.
+MCP exposes `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated
+`openmesh_pages_publish`; the help corpus is 20 topics including "Pages and sites", with an
+[author/operator guide](guides/pages.md). Honest caveat: the first-load target is a **computed
+estimate** (≤ 15 s channel airtime for a 3.5 KiB first paint at `MEDIUM_FAST`), not a field
+measurement; field validation of the first-load target and a smoke test of publish against the
+packaged bridge remain for v0.9/v1.0, along with Android renderer parity, deltas, repeater cache and
+mirroring.
 
 ---
 
@@ -127,7 +122,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 
 ### 4.4 Milestones
 
-#### v0.8 — Pages MVP *(implemented on `main`; release cut pending)*
+#### v0.8 — Pages MVP *(shipped in v0.8.0, 2026-12-14)*
 
 - Contract first: `docs/design/pages.md` + ADR-0013; OMPage JSON/CBOR schema; versioned, signed
   manifests; content-addressed block IDs. **Landed.**
@@ -138,9 +133,10 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   - [x] publish a 3–5 page site from the CLI (the five-page fixture packs; production
     authoring-key/sign, publish, sites, browse and cache clear were exercised end to end against a
     temporary demo bridge. A packaged-release smoke test remains part of the cut).
-  - [ ] read it on web over `MEDIUM_FAST` in <10 s first load. **Open:** this needs a field/device
-    measurement. Computed first-paint airtime for the 3.5 KiB manifest+index budget is ≈ 15 s, so
-    the 10 s wording may need owner review at the cut.
+  - [ ] read it on web over `MEDIUM_FAST` in <10 s first load. **Superseded at release:** the owner
+    approved the honest first-paint budget in [ADR-0013 §9](adr/0013-openweb-pages.md) — first paint
+    ≤ 3.5 KiB and ≤ 15 s *channel airtime* (computed estimate, not field-measured). The original
+    <10 s wording is retired; a field measurement remains a v1.0 gate.
   - [x] instant cached navigation (0 airtime).
   - [x] signed manifest verified (signature, site key, block hashes, rollback/equivocation).
   - [x] golden page fixtures render in the web reference renderer tests; Android parity is v0.9.
@@ -185,7 +181,7 @@ flowchart LR
   media --> ops["v0.7 remote ops ✓"]
   ops --> deps["v0.7.1 deps ✓"]
   deps --> hard["v0.7.2 hardening + Public Mesh ✓"]
-  hard --> p8["v0.8 Pages MVP"]
+  hard --> p8["v0.8 Pages MVP ✓"]
   p8 --> p9["v0.9 Pages at speed"]
   p9 --> f10["v1.0 Field-ready"]
   f10 --> a11["v1.1 Apps & interop"]
@@ -193,8 +189,8 @@ flowchart LR
   classDef done fill:#0b1420,stroke:#34d399,color:#e2e8f0
   classDef next fill:#0f1a26,stroke:#38bdf8,color:#e2e8f0
   classDef future fill:#0a121c,stroke:#64748b,color:#cbd5e1
-  class core,bb,ai,andr,reg,media,ops,deps,hard done
-  class p8,p9 next
+  class core,bb,ai,andr,reg,media,ops,deps,hard,p8 done
+  class p9 next
   class f10,a11,later future
 ```
 
@@ -218,10 +214,10 @@ Every release must pass the same gates; a release is not cut from a red tree.
 | Gate | Command / surface | Current |
 | --- | --- | --- |
 | Format + lint | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` | green |
-| Rust tests | `cargo test --workspace --all-targets` | 427 |
-| Web | `pnpm --dir apps/web build`, `pnpm test` | 400 tests, 0 TS errors |
+| Rust tests | `cargo test --workspace --all-targets` | 489 |
+| Web | `pnpm --dir apps/web build`, `pnpm test` | 484 tests, 0 TS errors |
 | Android | `android.yml`: `lintDebug testDebugUnitTest assembleDebug` + debug/release APKs | 190 test methods (CI-verified) |
-| Firmware | `firmware.yml`: host tests under ASan/UBSan replaying protocol vectors | 53 cases / 3,789 assertions (CI-verified) |
+| Firmware | `firmware.yml`: host tests under ASan/UBSan replaying protocol vectors | 64 cases / 4,140 assertions (CI-verified) |
 | Wire contract | regenerated golden vectors + drift check | byte-identical |
 | Docs | `check_docs.py`, `check_help.py`, `check_openapi.py` | green (20 help topics) |
 | Release | CI, Android, Firmware, CodeQL, Release workflows + assets + SHA256SUMS | green |

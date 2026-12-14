@@ -42,7 +42,7 @@ function simRadio(overrides: Partial<HelloRadio> = {}): HelloRadio {
 
 function hello(radios: HelloRadio[]): HelloData {
   return {
-    bridge_version: '0.7.2',
+    bridge_version: '0.8.0',
     protocol: 'omp/1',
     node: { node_id: '6d2dfb7be7948c4b', name: 'PC Bridge', class: 'gateway', caps: 27 },
     radios,

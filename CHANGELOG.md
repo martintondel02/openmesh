@@ -5,7 +5,12 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-14
+
+OpenWeb Pages MVP, hardware status indicators and the four-board firmware build fixes, on top of
+the v0.7.2 hardening release. **No OMP/1 wire change**: golden vectors are byte-identical and no
+protocol/API route is removed. Pages ride the existing resource path as Attachment MIME content.
+
 
 ### Fixed
 - Firmware: the four hardware board builds (`t1000e`, `rak4631_solar`, `seeed_solar`,

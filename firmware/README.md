@@ -1,6 +1,6 @@
 # OpenMesh firmware
 
-**Firmware version:** 0.7.2 · legal-maximum region table, board PA caps and the warning-gated
+**Firmware version:** 0.8.0 · legal-maximum region table, board PA caps and the warning-gated
 regulatory override (see §3.1).
 
 One C++17 codebase for all four reference boards: Seeed SenseCAP T1000-E (nRF52840 + LR1110),
@@ -205,8 +205,7 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ## 3.2 Hardware status indicators
 
-> **Status:** unreleased working-tree change on top of **v0.7.2**, awaiting human review. The
-> firmware version string stays `0.7.2`; no tag or release is cut for it.
+> **Status:** shipped in **v0.8.0**. The firmware version string is `0.8.0`.
 
 The firmware drives the board's notification LED and (where fitted) a buzzer from a small
 non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the

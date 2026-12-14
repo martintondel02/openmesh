@@ -14,8 +14,8 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v0.7.2** · **v0.8 Pages MVP on `main`** (release cut pending) ·
-> next: **Pages at speed** (v0.9) → [visual roadmap & milestones](docs/ROADMAP.md)
+> **Roadmap:** shipped through **v0.8.0** · next: **Pages at speed** (v0.9) →
+> [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
 [Architecture](docs/architecture/ARCHITECTURE.md) · [Protocol](docs/architecture/PROTOCOL.md) ·
@@ -37,7 +37,7 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v0.7.2 tagged release; v0.8 Pages on `main`):**
+**What you get today (v0.8.0):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
@@ -77,7 +77,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 
 ---
 
-## Feature status (v0.7.2)
+## Feature status (v0.8.0)
 
 | Area | Status |
 | --- | --- |
@@ -88,7 +88,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Store-and-forward** — repeaters hold encrypted envelopes for offline peers | ✅ protocol + firmware |
 | **Backbone** — authenticated TCP relay, live panel, installer, multiple links | ✅ OBB/1 + v0.7 links |
 | **Remote operations** — opt-in MCP over HTTP (`/mcp`), HMAC webhook gateways | ✅ read-only MCP default, audited |
-| **Pages (OpenWeb)** — signed OMPage sites, `om://` reader, bridge/device cache, CLI pack/publish, production signing via the local bridge | 🚧 on `main` (v0.8); release cut and first-load field check pending |
+| **Pages (OpenWeb)** — signed OMPage sites, `om://` reader, bridge/device cache, CLI pack/publish, production signing via the local bridge | ✅ v0.8; first-load target is a computed estimate, field check pending |
 | **Beginner UX** — guided secure setup, beginner/advanced modes, 20 help topics | ✅ |
 | **AI-native** — 30 MCP tools, activity log, OpenAPI 3.1, agent prompts | ✅ stdio + HTTP |
 | **Android** — on-device Rust engine, BLE/USB, media, QR, notifications | ✅ APK in every release |
@@ -98,9 +98,9 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Next: Pages at speed** — block deltas, repeater cache, mirroring, Android renderer parity | 🗺️ [v0.9 plan](docs/ROADMAP.md) |
 | **Later: OMP/2, NomadNet bridge** — ratchets, directed routing, interop | 🗺️ [roadmap](docs/ROADMAP.md) |
 
-**Verified at this tag:** 427 Rust tests · 400 web tests · 190 Android JVM test methods · 53 firmware host
-cases (3,789 assertions) · `check_docs`/`check_help`/`check_openapi` green · CI, Android, Firmware,
-CodeQL and Release workflows green. No protocol/wire change since v0.5.
+**Verified at this tag:** 489 Rust tests · 484 web tests · 190 Android JVM test methods · 64 firmware host
+cases (4,140 assertions) · 20 help topics · `check_docs`/`check_help`/`check_openapi` green · CI,
+Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
 
 ---
 
@@ -264,7 +264,7 @@ pipeline and secure presets as the web client.
 
 ```bash
 # use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v0.7.2-android-debug.apk
+adb install openmesh-v0.8.0-android-debug.apk
 # open the app → onboarding → pair your radio (BLE or USB) → send a message
 ```
 

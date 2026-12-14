@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
@@ -52,9 +52,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 anyhow = "1"
 # internal
-openmesh-core = { path = "crates/openmesh-core", version = "0.7.2" }
-openmesh-voice = { path = "crates/openmesh-voice", version = "0.7.2" }
-openmesh-image = { path = "crates/openmesh-image", version = "0.7.2" }
+openmesh-core = { path = "crates/openmesh-core", version = "0.8.0" }
+openmesh-voice = { path = "crates/openmesh-voice", version = "0.8.0" }
+openmesh-image = { path = "crates/openmesh-image", version = "0.8.0" }
 
 [profile.release]
 lto = "thin"
