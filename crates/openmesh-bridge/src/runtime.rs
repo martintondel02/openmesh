@@ -28,8 +28,8 @@ use crate::gateway::{AttachmentMeta, GatewayManager, GatewayMessage};
 use crate::json::*;
 use crate::pages::{
     BlockIngest, PAGE_FETCH_TIMEOUT_MS, PAGE_REQUEST_MIN_INTERVAL_MS, PageRead, PageRequest,
-    PageRequestLimiter, PageStore, SiteIngest, block_request_text, is_block_mime, is_manifest_mime,
-    is_page_resource, parse_page_request, root_request_text,
+    PageRequestLimiter, PageStore, SiteIngest, block_request_text, is_block_mime, is_delta_mime,
+    is_manifest_mime, is_page_resource, parse_page_request, root_request_text,
 };
 use crate::store::{
     ChannelRecord, ContactRecord, Store, StoredAttachment, StoredMessage, identity_b64,
@@ -1082,6 +1082,25 @@ impl CoreRuntime {
         public: bool,
         now: u64,
     ) {
+        // A page delta is a container, not a content-addressed block: branch on its MIME before
+        // the manifest/block checks so its own hash is never stored as a page block.
+        if is_delta_mime(&manifest.mime) {
+            match self.pages.ingest_delta(data, public, now) {
+                Ok(ingest) => {
+                    tracing::debug!(
+                        %peer,
+                        site = %ingest.site,
+                        version = ingest.version,
+                        bytes = data.len(),
+                        "applied page delta resource"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(%peer, error = %error, "page delta ingest failed");
+                }
+            }
+            return;
+        }
         if is_manifest_mime(&manifest.mime) {
             let site = match PageStore::manifest_site(data) {
                 Ok(site) => site,

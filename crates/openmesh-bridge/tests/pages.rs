@@ -15,15 +15,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use openmesh_bridge::pages::{
-    PAGE_REQUEST_MIN_INTERVAL_MS, PageRequest, PageRequestLimiter, parse_page_request,
-    root_request_text,
+    PAGE_REQUEST_MIN_INTERVAL_MS, PageRead, PageRequest, PageRequestLimiter, PageStore,
+    PageStoreConfig, UNREFERENCED_GRACE_MS, is_block_mime, is_delta_mime, is_manifest_mime,
+    is_page_resource, parse_page_request, root_request_text,
 };
 use openmesh_bridge::runtime::RuntimeConfig;
 use openmesh_bridge::store::Store;
 use openmesh_bridge::transport::sim::{MeshConfig, MeshHub};
 use openmesh_bridge::{Bridge, BridgeOptions};
 use openmesh_core::Identity;
-use openmesh_core::pages::{Block, ManifestBody, Page, PageEntry, PagePath, SiteKey, block_id};
+use openmesh_core::pages::{
+    Block, BlockId, ManifestBody, Page, PageEntry, PagePath, SiteKey, block_id, verify_manifest,
+};
+use openmesh_core::pages_delta::{DELTA_FORMAT_VERSION, PageDelta, delta_limits};
 
 const TEST_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const FIXTURE_SEED: [u8; 32] = [0x54; 32];
@@ -60,6 +64,20 @@ impl TestEnv {
         config.pages_per_site_bytes = per_site_bytes;
         config.pages_max_sites = max_sites;
         config.pages_cache_private = cache_private;
+        store
+            .set_meta_json("config", &config)
+            .expect("persist config");
+    }
+
+    /// Choose a region without a 10 % duty cycle so paced resource batches do not make the
+    /// in-process mesh tests wait tens of seconds for a small delta.
+    fn preset_region(&self, region: &str) {
+        let store = Store::open(&self.data_dir().join("openmesh.redb")).expect("open store");
+        let mut config: RuntimeConfig = store
+            .get_meta_json("config")
+            .expect("read config")
+            .unwrap_or_default();
+        config.region = region.to_string();
         store
             .set_meta_json("config", &config)
             .expect("persist config");
@@ -109,12 +127,22 @@ impl HttpResponse {
 }
 
 async fn raw_http(addr: SocketAddr, method: &str, path: &str, body: &[u8]) -> HttpResponse {
+    raw_http_with_type(addr, method, path, "application/json", body).await
+}
+
+async fn raw_http_with_type(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).await.expect("connect to bridge");
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     request.push_str(&format!("Authorization: Bearer {TEST_TOKEN}\r\n"));
     if !body.is_empty() {
-        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Type: {content_type}\r\n"));
         request.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     request.push_str("\r\n");
@@ -173,6 +201,47 @@ fn fixture_index_block() -> Vec<u8> {
 
 fn fixture_site() -> String {
     SiteKey::from_identity(&Identity::from_seed(&FIXTURE_SEED)).to_hex()
+}
+
+fn delta_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/pages/fixtures/delta-site")
+}
+
+/// The checked-in canonical v7 -> v8 page delta (`delta.cbor`).
+fn delta_fixture() -> Vec<u8> {
+    std::fs::read(delta_fixture_dir().join("delta.cbor")).expect("delta fixture")
+}
+
+/// The one carried page block of the v8 fixture (the edited index page).
+fn delta_index_block() -> Vec<u8> {
+    std::fs::read(delta_fixture_dir().join("blocks/index.cbor")).expect("delta index block")
+}
+
+fn blocks_by_id(blocks: Vec<(String, Vec<u8>)>) -> Vec<(BlockId, Vec<u8>)> {
+    blocks
+        .into_iter()
+        .map(|(block, bytes)| (BlockId::from_hex(&block).expect("block id"), bytes))
+        .collect()
+}
+
+fn page_bytes(blocks: &[(String, Vec<u8>)], block: &str) -> Vec<u8> {
+    blocks
+        .iter()
+        .find(|(candidate, _)| candidate == block)
+        .map(|(_, bytes)| bytes.clone())
+        .expect("fixture block")
+}
+
+fn delta_body(delta: &[u8], confirm: bool) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "confirm": confirm,
+        "delta": openmesh_bridge::json::b64(delta),
+    }))
+    .expect("delta body")
+}
+
+async fn post_delta(addr: SocketAddr, delta: &[u8]) -> HttpResponse {
+    raw_http(addr, "POST", "/api/pages/delta", &delta_body(delta, true)).await
 }
 
 fn publish_body(
@@ -854,4 +923,643 @@ fn flow_c_request_grammar_is_bounded_and_rate_limited() {
     assert!(!limiter.allow(peer, 1_000 + 60 * PAGE_REQUEST_MIN_INTERVAL_MS));
     limiter.prune(1_000 + 130 * PAGE_REQUEST_MIN_INTERVAL_MS);
     assert!(limiter.allow(peer, 1_000 + 131 * PAGE_REQUEST_MIN_INTERVAL_MS));
+}
+
+#[test]
+fn delta_mime_is_routed_as_a_page_resource_not_a_block() {
+    let mime = openmesh_core::pages_delta::MIME_PAGE_DELTA_CBOR;
+    assert!(is_delta_mime(mime));
+    assert!(
+        is_page_resource(mime),
+        "the existing page-MIME gate claims it"
+    );
+    assert!(
+        !is_block_mime(mime),
+        "a delta is a container, not one block"
+    );
+    assert!(!is_manifest_mime(mime));
+    assert!(!is_delta_mime(openmesh_core::pages::MIME_PAGE_CBOR));
+}
+
+#[tokio::test]
+async fn delta_updates_cached_v7_site_to_v8() {
+    let env = TestEnv::new();
+    let bridge = env.start(true, None).await;
+    let site = fixture_site();
+    let v7_blocks = fixture_blocks();
+    let v7_index = fixture_index_block();
+    let v8_index = delta_index_block();
+    let old_index = block_id(&v7_index).to_hex();
+    let new_index = block_id(&v8_index).to_hex();
+    assert_eq!(
+        new_index,
+        "d63c2a09f97781232d241a9768d83865f1615b3bcab167bd84033b9f585a10f0"
+    );
+    let mut events = bridge.events.subscribe();
+
+    let published = publish(bridge.addr, &fixture_manifest(), &v7_blocks, true, true).await;
+    assert_eq!(published.status, 200, "publish v7: {:?}", published.json());
+
+    let response = post_delta(bridge.addr, &delta_fixture()).await;
+    assert_eq!(response.status, 200, "apply delta: {:?}", response.json());
+    let body = response.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["site"], site);
+    assert_eq!(body["version"], 8);
+    assert_eq!(body["index"], "index");
+    assert_eq!(body["applied"]["updated"], json!(["index"]));
+    assert_eq!(body["applied"]["added"], json!([]));
+    assert_eq!(body["applied"]["removed"], json!([]));
+    assert_eq!(body["applied"]["stale"], json!([old_index]));
+    let reused = body["applied"]["reused"].as_array().expect("reused array");
+    assert_eq!(reused.len(), 4, "four unchanged page blocks are reused");
+    assert!(
+        reused.iter().any(
+            |block| block == "52bfa65fb26377312547e28ec3f34a47f81a9c33a114cb6a0e66b011af26165e"
+        )
+    );
+    assert_eq!(body["bytes"], delta_fixture().len() as u64);
+
+    // The updated index serves the exact v8 fixture bytes, at version 8.
+    let index = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=index"),
+        b"",
+    )
+    .await;
+    assert_eq!(index.status, 200);
+    assert_eq!(index.body, v8_index);
+    assert_eq!(index.header("x-openmesh-version"), Some("8"));
+
+    let detail = raw_http(bridge.addr, "GET", &format!("/api/pages/sites/{site}"), b"").await;
+    assert_eq!(detail.status, 200);
+    let detail = detail.json();
+    assert_eq!(detail["version"], 8);
+    assert_eq!(detail["pages"].as_array().unwrap().len(), 5);
+    assert!(
+        detail["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|page| page["available"] == true)
+    );
+    let about_block = detail["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|page| page["path"] == "about")
+        .and_then(|page| page["block"].as_str())
+        .unwrap()
+        .to_string();
+    let about = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=about"),
+        b"",
+    )
+    .await;
+    assert_eq!(about.status, 200);
+    assert_eq!(
+        about.body,
+        page_bytes(&v7_blocks, &about_block),
+        "unchanged pages are reused from the v7 cache"
+    );
+
+    // The stale v7 index block stays within the grace period, so it is still counted.
+    let cache = raw_http(bridge.addr, "GET", "/api/pages/cache", b"")
+        .await
+        .json();
+    let v7_bytes: u64 = v7_blocks.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    assert_eq!(cache["bytes"], v7_bytes + v8_index.len() as u64);
+    assert_eq!(cache["blocks"], 6);
+    assert_eq!(cache["sites"], 1);
+
+    let mut saw_v8 = false;
+    while let Ok(event) = events.try_recv() {
+        let value: Value = serde_json::from_str(&event).unwrap_or(Value::Null);
+        if value["type"] == "page_site" && value["data"]["version"] == 8 {
+            saw_v8 = true;
+        }
+    }
+    assert!(saw_v8, "the existing page_site event announces the update");
+
+    bridge.shutdown().await;
+}
+
+#[test]
+fn delta_stale_block_is_evicted_after_the_grace_period() {
+    let env = TestEnv::new();
+    let store = PageStore::open(&env.data_dir(), PageStoreConfig::default(), None)
+        .expect("open page store");
+    let site = SiteKey::from_identity(&Identity::from_seed(&FIXTURE_SEED));
+    let now = 1_000u64;
+    let v8_index = delta_index_block();
+    let old_index = block_id(&fixture_index_block());
+    let old_path = store
+        .dir()
+        .join("blocks")
+        .join(format!("{}.bin", old_index.to_hex()));
+
+    let published = store
+        .publish_bundle(
+            &fixture_manifest(),
+            blocks_by_id(fixture_blocks()),
+            true,
+            false,
+            now,
+        )
+        .expect("publish v7");
+    assert_eq!(published.version, 7);
+
+    let applied = store
+        .ingest_delta(&delta_fixture(), true, now + 10)
+        .expect("apply delta");
+    assert_eq!(applied.version, 8);
+    assert_eq!(applied.applied.stale, vec![old_index.to_hex()]);
+    assert!(
+        old_path.exists(),
+        "the stale block is kept during the grace period"
+    );
+
+    // Publish an unrelated site after the grace window: its post-commit GC collects the stale
+    // block, exactly like the v0.8 page store's normal maintenance.
+    let (manifest, blocks) = generated_bundle(0x57, "later");
+    store
+        .publish_bundle(
+            &manifest,
+            blocks_by_id(blocks),
+            true,
+            false,
+            now + 10 + UNREFERENCED_GRACE_MS,
+        )
+        .expect("publish later site");
+    assert!(
+        !old_path.exists(),
+        "the stale v7 index block is evicted after the grace period"
+    );
+
+    let page = store
+        .page_read(&site, Some(&PagePath::parse("index").unwrap()))
+        .expect("read v8 index");
+    match page {
+        PageRead::Found(content) => {
+            assert_eq!(content.version, 8);
+            assert_eq!(content.bytes, v8_index);
+        }
+        other => panic!("v8 index not readable after GC: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn malformed_conflicting_and_oversized_deltas_are_rejected() {
+    let env = TestEnv::new();
+    let bridge = env.start(true, None).await;
+    let site = fixture_site();
+    let site_key = SiteKey::from_hex(&site).expect("site key");
+    let v7_blocks = fixture_blocks();
+    let v7_index = fixture_index_block();
+    let v8_index = delta_index_block();
+    let published = publish(bridge.addr, &fixture_manifest(), &v7_blocks, true, true).await;
+    assert_eq!(published.status, 200);
+
+    let delta = PageDelta::decode(&delta_fixture()).expect("decode fixture delta");
+
+    // Missing confirmation is a 400 before any parsing of the delta itself.
+    let unconfirmed = raw_http(
+        bridge.addr,
+        "POST",
+        "/api/pages/delta",
+        &delta_body(&delta_fixture(), false),
+    )
+    .await;
+    assert_eq!(unconfirmed.status, 400);
+    assert_eq!(unconfirmed.json()["error"], "confirmation_required");
+
+    // Wrong base version and wrong base body hash are conflicts.
+    let mut wrong_version = delta.clone();
+    wrong_version.from_version = 6;
+    let response = post_delta(bridge.addr, &wrong_version.canonical_bytes().unwrap()).await;
+    assert_eq!(
+        response.status,
+        409,
+        "wrong base version: {:?}",
+        response.json()
+    );
+
+    let mut wrong_hash = delta.clone();
+    wrong_hash.from_body_hash = block_id(b"not the cached body");
+    let response = post_delta(bridge.addr, &wrong_hash.canonical_bytes().unwrap()).await;
+    assert_eq!(
+        response.status,
+        409,
+        "wrong base hash: {:?}",
+        response.json()
+    );
+
+    // A tampered target manifest fails Ed25519 verification (400).
+    let mut tampered_manifest = delta.clone();
+    let last = tampered_manifest.manifest.len() - 1;
+    tampered_manifest.manifest[last] ^= 0xff;
+    let response = post_delta(bridge.addr, &tampered_manifest.canonical_bytes().unwrap()).await;
+    assert_eq!(
+        response.status,
+        400,
+        "tampered manifest: {:?}",
+        response.json()
+    );
+
+    // A tampered carried block keeps the CBOR structure but no longer hashes to its id (400).
+    let mut tampered_bytes = delta_fixture();
+    let carried = &delta.blocks[0].bytes;
+    let offset = tampered_bytes
+        .windows(carried.len())
+        .position(|window| window == carried.as_slice())
+        .expect("carried block bytes in delta");
+    tampered_bytes[offset] ^= 0xff;
+    let response = post_delta(bridge.addr, &tampered_bytes).await;
+    assert_eq!(
+        response.status,
+        400,
+        "tampered carried block: {:?}",
+        response.json()
+    );
+
+    // Oversized deltas are 413 and never partially applied.
+    let response = post_delta(bridge.addr, &vec![0u8; delta_limits::MAX_DELTA_BYTES + 1]).await;
+    assert_eq!(response.status, 413, "oversized: {:?}", response.json());
+
+    // None of the rejects changed the cached v7 version.
+    let detail = raw_http(bridge.addr, "GET", &format!("/api/pages/sites/{site}"), b"").await;
+    assert_eq!(detail.json()["version"], 7);
+    let index = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=index"),
+        b"",
+    )
+    .await;
+    assert_eq!(index.body, v7_index);
+
+    // Apply the valid delta, then exercise replay, rollback and equivocation against v8.
+    let response = post_delta(bridge.addr, &delta_fixture()).await;
+    assert_eq!(response.status, 200, "valid delta: {:?}", response.json());
+
+    let replay = post_delta(bridge.addr, &delta_fixture()).await;
+    assert_eq!(replay.status, 409, "replay: {:?}", replay.json());
+
+    let target = verify_manifest(&delta.manifest, &site_key).expect("target manifest");
+    let rollback = PageDelta {
+        v: DELTA_FORMAT_VERSION,
+        from_version: target.body.version,
+        from_body_hash: target.body_hash,
+        manifest: fixture_manifest(),
+        blocks: Vec::new(),
+    };
+    let response = post_delta(bridge.addr, &rollback.canonical_bytes().unwrap()).await;
+    assert_eq!(response.status, 409, "rollback: {:?}", response.json());
+
+    let identity = Identity::from_seed(&FIXTURE_SEED);
+    let equivocating = ManifestBody::new(
+        site_key,
+        8,
+        target.body.updated_ms + 1,
+        target.body.index.clone(),
+        target.body.pages.clone(),
+    );
+    let equivocation = PageDelta {
+        v: DELTA_FORMAT_VERSION,
+        from_version: 8,
+        from_body_hash: target.body_hash,
+        manifest: equivocating.sign(&identity).unwrap().to_bytes(),
+        blocks: Vec::new(),
+    };
+    let response = post_delta(bridge.addr, &equivocation.canonical_bytes().unwrap()).await;
+    assert_eq!(response.status, 409, "equivocation: {:?}", response.json());
+
+    // The valid v8 state survived every conflict.
+    let index = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=index"),
+        b"",
+    )
+    .await;
+    assert_eq!(index.status, 200);
+    assert_eq!(index.body, v8_index);
+    assert_eq!(index.header("x-openmesh-version"), Some("8"));
+
+    bridge.shutdown().await;
+}
+
+#[test]
+fn private_delta_stays_in_the_session_cache_by_default() {
+    let env = TestEnv::new();
+    let site = SiteKey::from_identity(&Identity::from_seed(&FIXTURE_SEED));
+    let v8_index = delta_index_block();
+    {
+        let store = PageStore::open(&env.data_dir(), PageStoreConfig::default(), None)
+            .expect("open page store");
+        let published = store
+            .publish_bundle(
+                &fixture_manifest(),
+                blocks_by_id(fixture_blocks()),
+                false,
+                false,
+                1_000,
+            )
+            .expect("private v7 publish");
+        assert!(published.private);
+        assert!(!published.persisted);
+
+        let applied = store
+            .ingest_delta(&delta_fixture(), false, 2_000)
+            .expect("private delta");
+        assert_eq!(applied.version, 8);
+
+        let report = store.cache_report().expect("cache report");
+        assert!(!report.cache_private);
+        assert_eq!(report.bytes, 0, "no private bytes on disk");
+        assert_eq!(report.sites, 0);
+        assert_eq!(report.session_private.sites, 1);
+        assert!(report.session_private.bytes > 0);
+
+        match store
+            .page_read(&site, Some(&PagePath::parse("index").unwrap()))
+            .expect("read session page")
+        {
+            PageRead::Found(content) => {
+                assert_eq!(content.version, 8);
+                assert_eq!(content.bytes, v8_index);
+                assert!(content.private);
+            }
+            other => panic!("private v8 index not readable: {other:?}"),
+        }
+    }
+
+    // The session-only update is gone after a restart.
+    let store = PageStore::open(&env.data_dir(), PageStoreConfig::default(), None)
+        .expect("reopen page store");
+    assert!(store.site_detail(&site).expect("site detail").is_none());
+    let report = store.cache_report().expect("cache report");
+    assert_eq!(report.bytes, 0);
+    assert_eq!(report.session_private.sites, 0);
+}
+
+#[test]
+fn delta_enforces_global_quota_and_lru_eviction() {
+    // A delta that does not fit the global quota is rejected and leaves the v7 cache untouched.
+    let env = TestEnv::new();
+    let site = SiteKey::from_identity(&Identity::from_seed(&FIXTURE_SEED));
+    let rejected = PageStore::open(
+        &env.data_dir(),
+        PageStoreConfig {
+            max_bytes: 2_000,
+            per_site_bytes: 4_096,
+            max_sites: 16,
+            cache_private: false,
+        },
+        None,
+    )
+    .expect("open tiny page store");
+    rejected
+        .publish_bundle(
+            &fixture_manifest(),
+            blocks_by_id(fixture_blocks()),
+            true,
+            false,
+            1_000,
+        )
+        .expect("publish v7");
+    let error = rejected
+        .ingest_delta(&delta_fixture(), true, 2_000)
+        .expect_err("delta over the global quota");
+    assert_eq!(error.status(), 413, "quota rejection: {error}");
+    assert_eq!(
+        rejected.site_detail(&site).unwrap().unwrap().version,
+        7,
+        "a quota rejection never swaps the version"
+    );
+
+    // With one LRU candidate the delta evicts it and still fits.
+    let env = TestEnv::new();
+    let store = PageStore::open(
+        &env.data_dir(),
+        PageStoreConfig {
+            max_bytes: 2_100,
+            per_site_bytes: 4_096,
+            max_sites: 16,
+            cache_private: false,
+        },
+        None,
+    )
+    .expect("open LRU page store");
+    store
+        .publish_bundle(
+            &fixture_manifest(),
+            blocks_by_id(fixture_blocks()),
+            true,
+            false,
+            1_000,
+        )
+        .expect("publish v7");
+    let (small_manifest, small_blocks) = generated_bundle(0x58, "a small second site");
+    let small = store
+        .publish_bundle(
+            &small_manifest,
+            blocks_by_id(small_blocks),
+            true,
+            false,
+            1_100,
+        )
+        .expect("publish second site");
+    assert_ne!(small.site, site.to_hex());
+
+    let applied = store
+        .ingest_delta(&delta_fixture(), true, 2_000)
+        .expect("delta with LRU room");
+    assert_eq!(applied.version, 8);
+    let report = store.cache_report().expect("cache report");
+    assert!(report.evictions >= 1, "the LRU site is evicted");
+    assert_eq!(report.sites, 1);
+    assert_eq!(store.list_sites().unwrap().len(), 1);
+    assert_eq!(store.site_detail(&site).unwrap().unwrap().version, 8);
+}
+
+#[tokio::test]
+async fn applied_delta_survives_a_restart() {
+    let env = TestEnv::new();
+    let site = fixture_site();
+    let v8_index = delta_index_block();
+    {
+        let bridge = env.start(true, None).await;
+        let published = publish(
+            bridge.addr,
+            &fixture_manifest(),
+            &fixture_blocks(),
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(published.status, 200);
+        let response = post_delta(bridge.addr, &delta_fixture()).await;
+        assert_eq!(response.status, 200, "apply delta: {:?}", response.json());
+        bridge.shutdown().await;
+    }
+
+    let bridge = env.start(true, None).await;
+    let index = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=index"),
+        b"",
+    )
+    .await;
+    assert_eq!(index.status, 200, "v8 page after restart");
+    assert_eq!(index.body, v8_index);
+    assert_eq!(index.header("x-openmesh-version"), Some("8"));
+    let detail = raw_http(bridge.addr, "GET", &format!("/api/pages/sites/{site}"), b"")
+        .await
+        .json();
+    assert_eq!(detail["version"], 8);
+    let cache = raw_http(bridge.addr, "GET", "/api/pages/cache", b"")
+        .await
+        .json();
+    assert_eq!(cache["sites"], 1);
+    assert_eq!(
+        cache["blocks"], 5,
+        "restart GC drops the stale v7 index block"
+    );
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn delta_resource_from_a_peer_updates_the_page_store() {
+    let hub = MeshHub::isolated(MeshConfig {
+        loss_pct: 0,
+        latency_ms: 5,
+        seed: 29,
+    });
+    let env_a = TestEnv::new();
+    let env_b = TestEnv::new();
+    env_a.preset_region("US915");
+    env_b.preset_region("US915");
+    let a = env_a.start(false, Some(hub.clone())).await;
+    let site = fixture_site();
+    let v8_index = delta_index_block();
+    let published = publish(a.addr, &fixture_manifest(), &fixture_blocks(), true, true).await;
+    assert_eq!(
+        published.status,
+        200,
+        "publish v7 on A: {:?}",
+        published.json()
+    );
+
+    let b = env_b.start(false, Some(hub.clone())).await;
+    assert_eq!(
+        raw_http(a.addr, "POST", "/api/announce", b"").await.status,
+        200
+    );
+    assert_eq!(
+        raw_http(b.addr, "POST", "/api/announce", b"").await.status,
+        200
+    );
+
+    async fn knows(addr: SocketAddr, node: &str) -> bool {
+        raw_http(addr, "GET", "/api/nodes", b"")
+            .await
+            .json()
+            .as_array()
+            .map(|nodes| nodes.iter().any(|entry| entry["node_id"] == node))
+            .unwrap_or(false)
+    }
+    let mut discovered = false;
+    for _ in 0..60 {
+        if knows(b.addr, &a.node_id).await && knows(a.addr, &b.node_id).await {
+            discovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        discovered,
+        "both bridges must discover each other over the mesh"
+    );
+
+    // B uploads the delta as an ordinary Attachment resource and pushes it to A.
+    let uploaded = raw_http_with_type(
+        b.addr,
+        "POST",
+        "/api/attachments",
+        "application/openmesh-page-delta+cbor",
+        &delta_fixture(),
+    )
+    .await;
+    assert_eq!(uploaded.status, 200, "upload delta: {:?}", uploaded.json());
+    let attachment_id = uploaded.json()["id"]
+        .as_str()
+        .expect("attachment id")
+        .to_string();
+    let sent = raw_http(
+        b.addr,
+        "POST",
+        "/api/messages",
+        serde_json::to_string(&json!({
+            "to": a.node_id,
+            "attachment_id": attachment_id,
+        }))
+        .unwrap()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(sent.status, 200, "push delta resource: {:?}", sent.json());
+
+    let mut detail = Value::Null;
+    for _ in 0..100 {
+        detail = raw_http(a.addr, "GET", &format!("/api/pages/sites/{site}"), b"")
+            .await
+            .json();
+        if detail["version"] == 8 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        detail["version"], 8,
+        "delta resource applied on A: {detail:?}"
+    );
+    let index = raw_http(
+        a.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/page?path=index"),
+        b"",
+    )
+    .await;
+    assert_eq!(index.status, 200);
+    assert_eq!(index.body, v8_index);
+
+    // The delta resource never becomes a chat attachment bubble.
+    let a_messages = raw_http(
+        a.addr,
+        "GET",
+        &format!("/api/messages?peer={}&limit=200", b.node_id),
+        b"",
+    )
+    .await
+    .json();
+    assert!(
+        !a_messages["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["attachment"].is_object()
+                && message["attachment"]["mime"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("page-delta")),
+        "page deltas must stay out of the chat attachment stream"
+    );
+
+    b.shutdown().await;
+    a.shutdown().await;
 }

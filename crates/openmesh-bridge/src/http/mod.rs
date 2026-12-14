@@ -21,7 +21,7 @@ use crate::activity::{self, ActivityLog};
 use crate::attachments::{MAX_ATTACHMENT_BYTES, validate_mime};
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
-use crate::pages::{MAX_PUBLISH_BODY_BYTES, PageError, PageRead};
+use crate::pages::{MAX_DELTA_BODY_BYTES, MAX_PUBLISH_BODY_BYTES, PageError, PageRead};
 use crate::runtime::{self, CommandError, CommandKind, Shared};
 use crate::store::Store;
 use crate::transport::backbone::BackboneManager;
@@ -626,6 +626,7 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
         ),
         ("POST", "/api/pages/sign") => sign_pages(request, state),
         ("POST", "/api/pages/publish") => publish_pages(request, state).await,
+        ("POST", "/api/pages/delta") => apply_page_delta(request, state),
         ("GET", "/api/pages/sites") => match state.shared.pages.list_sites() {
             Ok(sites) => HttpResponse::json(200, serde_json::json!({ "sites": sites })),
             Err(e) => page_error_response(e),
@@ -1052,6 +1053,9 @@ fn summarize_activity(request: &HttpRequest) -> String {
         ("POST", "/api/pages/sign") => {
             format!("sign page manifest ({} bytes)", request.body.len())
         }
+        ("POST", "/api/pages/delta") => {
+            format!("apply page delta ({} bytes)", request.body.len())
+        }
         ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
@@ -1288,6 +1292,13 @@ fn fetch_peer(request: &HttpRequest) -> Result<openmesh_core::NodeId, HttpRespon
 }
 
 #[derive(serde::Deserialize)]
+struct PageDeltaBody {
+    #[serde(default)]
+    confirm: bool,
+    delta: String,
+}
+
+#[derive(serde::Deserialize)]
 struct PageSignBody {
     #[serde(default)]
     confirm: bool,
@@ -1399,6 +1410,36 @@ async fn publish_pages(request: &HttpRequest, state: &Arc<HttpState>) -> HttpRes
         Ok(outcome) => HttpResponse::json(
             200,
             serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({ "ok": true })),
+        ),
+        Err(error) => page_error_response(error),
+    }
+}
+
+/// `POST /api/pages/delta`: apply one canonical block-level page delta to the cached base
+/// (pages-deltas.md §6/§8.4). The request is base64 because JSON has no byte strings; the store
+/// enforces the 4 KiB delta / 2 KiB manifest bounds and every verification rule.
+fn apply_page_delta(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_DELTA_BODY_BYTES {
+        return HttpResponse::error(413, "too_large");
+    }
+    let body: PageDeltaBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(&format!("invalid delta body: {error}")),
+    };
+    if !body.confirm {
+        return confirmation_required("confirm must be true to apply a page delta");
+    }
+    let Some(delta) = crate::json::b64_decode(&body.delta) else {
+        return bad_request("delta must be base64 of the canonical PageDelta CBOR bytes");
+    };
+    match state
+        .shared
+        .pages
+        .ingest_delta(&delta, true, openmesh_core::util::now_ms())
+    {
+        Ok(ingest) => HttpResponse::json(
+            200,
+            serde_json::to_value(ingest).unwrap_or_else(|_| serde_json::json!({ "ok": true })),
         ),
         Err(error) => page_error_response(error),
     }
@@ -1743,6 +1784,7 @@ async fn read_request(
                     let body_cap = match target.split('?').next() {
                         Some("/api/attachments") => MAX_ATTACHMENT_BYTES,
                         Some("/api/pages/publish") => MAX_PUBLISH_BODY_BYTES,
+                        Some("/api/pages/delta") => MAX_DELTA_BODY_BYTES,
                         Some("/api/pages/sign") => MAX_SIGN_BODY_BYTES,
                         _ => MAX_JSON_BODY,
                     };

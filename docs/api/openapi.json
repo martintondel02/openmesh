@@ -3492,42 +3492,84 @@
         }
       },
       "PageSiteDetail": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/PageSiteSummary"
+        "type": "object",
+        "description": "One site with its page list (the list endpoint returns PageSiteSummary entries).",
+        "required": [
+          "site",
+          "version",
+          "index",
+          "updated_ms",
+          "pages",
+          "blocks",
+          "bytes",
+          "private",
+          "pinned",
+          "last_used_ms",
+          "persisted",
+          "manifest_bytes",
+          "assets"
+        ],
+        "properties": {
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
           },
-          {
-            "type": "object",
-            "required": [
-              "manifest_bytes",
-              "pages",
-              "assets"
-            ],
-            "properties": {
-              "channel": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{16}$",
-                "description": "Optional home-channel hint from the signed manifest."
-              },
-              "manifest_bytes": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "pages": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/PageSummary"
-                }
-              },
-              "assets": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/PageAsset"
-                }
-              }
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "index": {
+            "type": "string"
+          },
+          "updated_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Author-asserted, display only."
+          },
+          "pages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageSummary"
             }
+          },
+          "blocks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "last_used_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "persisted": {
+            "type": "boolean",
+            "description": "False for session-only private sites."
+          },
+          "manifest_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "assets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageAsset"
+            }
+          },
+          "channel": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Optional home-channel hint from the signed manifest."
           }
-        ]
+        }
       },
       "PagesAuthoringKey": {
         "type": "object",
@@ -3689,6 +3731,107 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "PagesDeltaRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "delta"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Explicit confirmation for this write."
+          },
+          "delta": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Canonical CBOR PageDelta bytes (application/openmesh-page-delta+cbor), at most 4 KiB."
+          }
+        }
+      },
+      "PagesDeltaApplied": {
+        "type": "object",
+        "required": [
+          "updated",
+          "added",
+          "removed",
+          "reused",
+          "stale"
+        ],
+        "properties": {
+          "updated": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Page paths whose manifest entry changed, in target order."
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Page paths present only in the target."
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Page paths present only in the cached base."
+          },
+          "reused": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target block ids served from cache (lowercase hex)."
+          },
+          "stale": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Base block ids no longer referenced (lowercase hex); evictable after the grace period."
+          }
+        }
+      },
+      "PagesDeltaResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "site",
+          "version",
+          "index",
+          "applied",
+          "bytes"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "site": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "index": {
+            "type": "string"
+          },
+          "applied": {
+            "$ref": "#/components/schemas/PagesDeltaApplied"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Canonical delta envelope bytes that were applied (the wire payload size)."
           }
         }
       },
@@ -7991,6 +8134,81 @@
           },
           "401": {
             "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/delta": {
+      "post": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Apply a signed block-level page delta to a cached site",
+        "description": "Applies one canonical `application/openmesh-page-delta+cbor` payload (base64 in JSON) to the cached base version. The delta has no signature of its own: the bridge verifies the embedded target manifest against the site key, binds `from_version`/`from_body_hash` to the stored verified base, rejects rollback/replay/same-version equivocation, tampered or missing/extra carried blocks and incomplete caches before writing anything. On success it stores the carried blocks content-addressed, swaps the site record and target envelope atomically, marks old blocks unreferenced with the normal grace period, and emits `page_site` + `page_cache`. A private site stays private (session-only unless `pages.cache_private` is enabled). `confirm` must be `true`; body is bounded to 16 KiB (a delta is at most 4 KiB). No full manifest/block transfer is needed when the delta applies; on any rejection the cached version is unchanged and the client should fetch the full target version.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PagesDeltaRequest"
+              },
+              "example": {
+                "confirm": true,
+                "delta": "pWRibG9ja3O..."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Delta applied; the cached site is now the target version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagesDeltaResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed delta/body, missing confirmation, failed target-manifest or carried-block verification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Wrong base version/body hash, rollback, replay, same-version equivocation, no cached base or incomplete cache",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Delta/body over the 4 KiB delta or 2 KiB manifest bound, or a page-store quota violation",
             "content": {
               "application/json": {
                 "schema": {

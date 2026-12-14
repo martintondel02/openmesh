@@ -395,6 +395,41 @@ part of this core slice. Until then, pull uses root+block, push uses the delta M
 | `openmesh-cli` | `pages pack --delta-from <base.ompb>` (proposed verb) reads the verified base bundle, packs the target site, computes the carried set, and writes the canonical delta CBOR (`.ompd` or `delta.cbor`) with the delta MIME; it MUST refuse when the target is not newer or when an asset block would be needed. `pages validate` can report the delta size and band. |
 | MCP | No new tool in this slice. A future `pages_delta` read tool must not expose page text in the activity log. |
 
+### 8.5 Bridge implementation note (v0.9 bridge half)
+
+The v0.9 bridge slice implements the receiver obligations of §8.4 without changing this contract:
+
+* **MIME routing.** `crates/openmesh-bridge/src/pages.rs` exposes `is_delta_mime`; the runtime checks
+  it before the manifest/block branches. A delta arrives as an ordinary `Attachment` resource (or
+  the REST route below), is never treated as a page block and is never stored under its own hash.
+* **Apply.** `PageStore::ingest_delta(bytes, public, now)` decodes with `PageDelta::decode`, verifies
+  the cached base envelope with `verify_manifest`, collects the cached block ids, and calls
+  `PageDelta::apply`. Wrong base version/hash, rollback, replay, equivocation, a tampered target or
+  carried block, missing/extra blocks and an incomplete cache all abort before any write.
+* **Commit.** Carried blocks are written content-addressed first, then the exact target envelope
+  and site record are swapped in one redb transaction. `pinned`, `private` and `source` are preserved;
+  a delta never changes a site's privacy class. Old blocks become unreferenced with the existing
+  60 s `UNREFERENCED_GRACE_MS` and are deleted only when no cached site (including a session site)
+  references them. The normal per-site/global quotas and LRU eviction apply.
+* **Private sites.** With `pages.cache_private=false`, a private delta and its blocks live only in
+  the session cache and are dropped on restart. The session record keeps the exact signed envelope
+  so the next delta can verify its base.
+* **WS/REST.** A successful apply emits the existing `page_site` and `page_cache` events. The
+  token-authenticated, confirm-gated `POST /api/pages/delta` route of §8.4 is implemented as
+  `{"confirm":true,"delta":"<base64 canonical PageDelta bytes>"}` → `200`
+  `{ok,site,version,index,applied:{updated,added,removed,reused,stale},bytes}` (`bytes` is the
+  canonical delta envelope size); `400` malformed or
+  verification failure, `401` unauthenticated, `409` base/version/hash, rollback, replay,
+  equivocation, missing base or incomplete cache, `413` delta/body or quota. `openapi.json` and
+  `WEBSOCKET-API.md` document the route.
+* **CLI.** The CLI delta publish (`pages publish <delta.ompd>`) sends exactly the canonical
+  `PageDelta::canonical_bytes()` output from §4, base64-encoded, as the `delta` field of that JSON
+  body with `"confirm":true`; no extra wrapper, compression or re-encoding. The CLI refuses a
+  non-newer target or an asset-only carried block (the core already returns those errors).
+
+This note records the implementation; the normative format, verification and version rules remain
+§§3–7 above.
+
 ---
 
 ## 9. Bounds, profile caps, and the honest size restatement

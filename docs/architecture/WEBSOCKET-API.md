@@ -270,9 +270,9 @@ privacy; anyone with the app can read/write; do not offer leave/delete).
 
 ### 3.15 `page_site`
 
-Emitted when a signed OMPage site version is stored or updated (`POST /api/pages/publish`, a
-page-MIME resource from flow B/C, or a block arriving for a cached site). Data is manifest metadata
-only — **never page text**:
+Emitted when a signed OMPage site version is stored or updated (`POST /api/pages/publish`, an
+applied page delta from `POST /api/pages/delta` or a page-MIME resource, or a block arriving for a
+cached site). Data is manifest metadata only — **never page text**:
 
 ```json
 { "v":1, "type":"page_site", "data": {
@@ -316,7 +316,8 @@ out after 20 s.
 
 ### 3.17 `page_cache`
 
-Page-store accounting after any cache mutation (publish, resource ingest, LRU eviction, clear).
+Page-store accounting after any cache mutation (publish, delta apply, resource ingest, LRU
+eviction, clear).
 Same shape as `GET /api/pages/cache`; metadata only.
 
 ```json
@@ -453,6 +454,7 @@ address, and is not returned by the API.
 | GET | `/api/pages/authoring-key` | Bridge OMPage authoring key: `{ "site_key": "<64 hex>", "algorithm": "ed25519" }`, derived from the node identity's public key only (never the seed). `pages pack` uses it for production authoring. |
 | POST | `/api/pages/sign` | Sign one canonical OMPage manifest body with the bridge node identity. JSON `{ "confirm": true, "manifest_body": "<base64 canonical ManifestBody>" }`; returns `{ "site_key", "signature": "<base64 64-byte Ed25519>", "envelope": "<base64 canonical ManifestEnvelope>" }`. `400` malformed/unsupported/missing confirm, `401` unauthenticated, `409` manifest site ≠ authoring key, `413` oversize. Deterministic and idempotent; never returns or logs the seed. |
 | POST | `/api/pages/publish` | Publish a signed OMPage bundle (JSON; `confirm:true`). Verifies signature and every block hash before storing; `409` for rollback/equivocation, `413` for oversize. |
+| POST | `/api/pages/delta` | Apply one base64 canonical OMPage delta to the cached base: JSON `{ "confirm": true, "delta": "<base64 PageDelta CBOR>" }` → `{ "ok":true, "site", "version", "index", "applied": { "updated", "added", "removed", "reused", "stale" }, "bytes" }`. The embedded target manifest is verified and bound to the stored base; old blocks keep the normal grace period and a private site stays session-private by default. `400` malformed/tampered/missing confirm, `401` unauthenticated, `409` wrong base version/hash, rollback, replay, equivocation, no cached base or incomplete cache, `413` delta/body over 4 KiB/16 KiB or quota. |
 | GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. |
 | GET | `/api/pages/sites/:key` | Cached site metadata, page list, MIME and reader diagnostics. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest (flow C, `202`). |
 | GET | `/api/pages/sites/:key/page?path=<page-path>` | Exact page document bytes with its page MIME; omit `path` for the manifest index. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest/block (`202`). |

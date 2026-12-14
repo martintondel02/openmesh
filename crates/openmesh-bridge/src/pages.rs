@@ -42,6 +42,7 @@ use openmesh_core::pages::{
     PageEncoding, PagePath, SiteKey, VerifiedManifest, block_id, is_page_mime, limits,
     verify_block, verify_manifest,
 };
+use openmesh_core::pages_delta::{MIME_PAGE_DELTA_CBOR, PageDelta, delta_limits};
 use openmesh_core::services::cbor_from_bytes;
 
 /// Global page-store quota (pages.md §8.3, owner sign-off).
@@ -66,6 +67,11 @@ pub const PAGE_REQUEST_MAX_PER_MINUTE: usize = 60;
 pub const PAGE_REQUEST_PREFIX: &str = "OM/page/1";
 /// Maximum raw publish request body accepted by the HTTP layer (JSON + base64 overhead).
 pub const MAX_PUBLISH_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw `POST /api/pages/delta` body accepted by the HTTP layer (JSON + base64 overhead).
+///
+/// A decoded delta is bounded by [`delta_limits::MAX_DELTA_BYTES`] (4 KiB); 16 KiB leaves room
+/// for base64 (4/3) and the small JSON envelope without becoming an unbounded upload path.
+pub const MAX_DELTA_BODY_BYTES: usize = 16 * 1024;
 
 const SITES: TableDefinition<&str, &[u8]> = TableDefinition::new("page_sites");
 const MANIFESTS: TableDefinition<&str, &[u8]> = TableDefinition::new("page_manifests");
@@ -282,6 +288,8 @@ pub struct EvictionRecord {
 #[derive(Clone, Debug)]
 struct SessionSite {
     record: SiteRecord,
+    /// Exact signed envelope bytes, kept so a private delta can verify its cached base.
+    envelope: Vec<u8>,
     blocks: HashMap<String, Vec<u8>>,
 }
 
@@ -509,6 +517,38 @@ pub struct PublishOutcome {
     pub evicted: usize,
     /// Block ids supplied but not referenced by the manifest (ignored).
     pub ignored_blocks: Vec<String>,
+}
+
+/// Page-level diff reported by a successful delta application.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeltaApplied {
+    /// Page paths whose manifest entry changed, in target order.
+    pub updated: Vec<String>,
+    /// Page paths present only in the target, in target order.
+    pub added: Vec<String>,
+    /// Page paths present only in the cached base, in base order.
+    pub removed: Vec<String>,
+    /// Target block ids reused from the cache, sorted ascending (lowercase hex).
+    pub reused: Vec<String>,
+    /// Base block ids no longer referenced by the target (evictable after the grace period).
+    pub stale: Vec<String>,
+}
+
+/// `POST /api/pages/delta` result (pages-deltas.md §6.2/§8.4).
+#[derive(Clone, Debug, Serialize)]
+pub struct DeltaIngest {
+    /// Always true on success.
+    pub ok: bool,
+    /// Lowercase hex site key.
+    pub site: String,
+    /// New cached manifest version.
+    pub version: u64,
+    /// Root page path of the target manifest.
+    pub index: String,
+    /// Page-level change list and the reused/stale block sets.
+    pub applied: DeltaApplied,
+    /// Canonical delta envelope bytes that were applied (the wire payload size).
+    pub bytes: u64,
 }
 
 /// One flow-C request parsed from a `MessageKind::Control` text body.
@@ -877,6 +917,7 @@ impl PageStore {
     fn insert_session_site(
         &self,
         record: SiteRecord,
+        envelope: Vec<u8>,
         blocks: HashMap<String, Vec<u8>>,
     ) -> Result<(), PageError> {
         let mut session = self.session_lock()?;
@@ -923,7 +964,14 @@ impl PageStore {
             .bytes
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
-        session.sites.insert(site, SessionSite { record, blocks });
+        session.sites.insert(
+            site,
+            SessionSite {
+                record,
+                envelope,
+                blocks,
+            },
+        );
         Ok(())
     }
 
@@ -1496,7 +1544,7 @@ impl PageStore {
 
         if private && !self.config.cache_private {
             self.update_record_bytes(&mut record)?;
-            self.insert_session_site(record.clone(), HashMap::new())?;
+            self.insert_session_site(record.clone(), envelope_bytes.to_vec(), HashMap::new())?;
             self.emit("page_site", &record);
             let report = self.cache_report()?;
             self.emit("page_cache", report);
@@ -1904,7 +1952,7 @@ impl PageStore {
         if private && !self.config.cache_private {
             self.update_record_from_blocks(&mut record, &provided);
             let blocks: HashMap<String, Vec<u8>> = provided;
-            self.insert_session_site(record.clone(), blocks)?;
+            self.insert_session_site(record.clone(), envelope_bytes.to_vec(), blocks)?;
             self.emit("page_site", &record);
             let report = self.cache_report()?;
             self.emit("page_cache", report);
@@ -1968,6 +2016,275 @@ impl PageStore {
             bytes: record.bytes,
             evicted,
             ignored_blocks,
+        })
+    }
+
+    /// Apply one canonical page delta to the cached base version (pages-deltas.md §6).
+    ///
+    /// `bytes` is the exact `application/openmesh-page-delta+cbor` payload. The delta has no
+    /// signature of its own: the embedded target manifest is verified against the site key and
+    /// the cached base record, then [`PageDelta::apply`] checks the base binding, version state,
+    /// carried set, block hashes and cache completeness before anything is written.
+    ///
+    /// On success the carried blocks are written content-addressed, the site record and exact
+    /// target envelope are swapped in one redb transaction, and old blocks become unreferenced with
+    /// the normal [`UNREFERENCED_GRACE_MS`] grace period and cross-site reference counting.
+    /// Private sites stay private: with `pages.cache_private=false` the update lives in the
+    /// session-only area and never touches disk. A failed apply leaves the cache byte-identical.
+    ///
+    /// `public` describes the transport/caller of the delta. An existing site keeps its privacy
+    /// class, exactly like [`Self::ingest_manifest`]; a delta can never move a private site to the
+    /// durable cache by arriving on a public channel.
+    pub fn ingest_delta(
+        &self,
+        bytes: &[u8],
+        _public: bool,
+        now: u64,
+    ) -> Result<DeltaIngest, PageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| PageError::Internal("page store lock poisoned".into()))?;
+        if bytes.len() > delta_limits::MAX_DELTA_BYTES {
+            return Err(PageError::TooLarge(format!(
+                "page delta is {} bytes; the hard limit is {}",
+                bytes.len(),
+                delta_limits::MAX_DELTA_BYTES
+            )));
+        }
+        let delta = PageDelta::decode(bytes).map_err(delta_page_error)?;
+        let delta_bytes = delta.size().map_err(delta_page_error)?;
+        let site = Self::manifest_site(&delta.manifest)?;
+        let site_hex = site.to_hex();
+        let Some(existing) = self.site_any(&site_hex)? else {
+            return Err(PageError::Conflict(
+                "page delta cannot be applied without a cached base site; fetch the full version"
+                    .into(),
+            ));
+        };
+
+        // The base is the exact stored envelope, verified again before use. The verified body -
+        // not the mutable site record - is the authority for version and body hash.
+        let (base_envelope, session_blocks) = {
+            let session = self.session_lock()?;
+            let session_site = session.sites.get(&site_hex);
+            let envelope = match self.read_manifest(&site_hex)? {
+                Some(envelope) => envelope,
+                None => session_site
+                    .map(|site| site.envelope.clone())
+                    .unwrap_or_default(),
+            };
+            let blocks = session_site.map(|site| site.blocks.clone());
+            (envelope, blocks)
+        };
+        if base_envelope.is_empty() {
+            return Err(PageError::Conflict(
+                "cached base manifest bytes are unavailable; fetch the full version".into(),
+            ));
+        }
+        let base = verify_manifest(&base_envelope, &site).map_err(|error| {
+            PageError::Internal(format!("cached base manifest failed verification: {error}"))
+        })?;
+        let record_hash = BlockId::from_hex(&existing.body_hash)
+            .map_err(|error| PageError::Internal(format!("cached site body hash: {error}")))?;
+        if base.body.version != existing.version || base.body_hash != record_hash {
+            return Err(PageError::Internal(
+                "cached site record does not match its stored manifest".into(),
+            ));
+        }
+
+        // Blocks the cache still holds; `apply` requires every reused target block to be present.
+        let mut cached = Vec::new();
+        let mut seen = HashSet::new();
+        for block in base
+            .body
+            .pages
+            .iter()
+            .map(|entry| entry.block)
+            .chain(base.body.assets.iter().map(|asset| asset.block))
+        {
+            if !seen.insert(block) {
+                continue;
+            }
+            let block_hex = block.to_hex();
+            let present = if existing.private {
+                session_blocks
+                    .as_ref()
+                    .is_some_and(|blocks| blocks.contains_key(&block_hex))
+                    || self.disk_block_size(&block_hex)?.is_some()
+            } else {
+                self.disk_block_size(&block_hex)?.is_some()
+            };
+            if present {
+                cached.push(block);
+            }
+        }
+
+        let applied = delta
+            .apply(&site, &base, &cached)
+            .map_err(delta_page_error)?;
+
+        // A delta update never changes the site's privacy class or author/pin metadata.
+        let private = existing.private;
+        let pinned = existing.pinned;
+        let source = existing.source.clone();
+        let mut record = Self::build_record(
+            &applied.manifest,
+            delta.manifest.len(),
+            private,
+            pinned,
+            &source,
+            now,
+            Some(&existing),
+        );
+
+        let carried: HashMap<String, Vec<u8>> = delta
+            .blocks
+            .iter()
+            .map(|block| (block.block.to_hex(), block.bytes.clone()))
+            .collect();
+        for page in &mut record.pages {
+            if let Some(bytes) = carried.get(&page.block) {
+                let (mime, diagnostics) = Self::analyse_page(bytes, None);
+                page.mime = mime;
+                page.diagnostics = diagnostics;
+            } else if let Some(old) = existing.pages.iter().find(|old| old.block == page.block) {
+                // Unchanged path or a block reused under another path: keep its reader metadata.
+                page.mime = old.mime.clone();
+                page.diagnostics = old.diagnostics.clone();
+            }
+        }
+
+        let declared_bytes: u64 = {
+            let mut seen = HashSet::new();
+            record
+                .pages
+                .iter()
+                .map(|page| (page.block.as_str(), page.size as u64))
+                .chain(
+                    record
+                        .assets
+                        .iter()
+                        .map(|asset| (asset.block.as_str(), asset.size as u64)),
+                )
+                .filter(|(block, _)| seen.insert(*block))
+                .map(|(_, size)| size)
+                .sum()
+        };
+        if declared_bytes > self.config.per_site_bytes {
+            return Err(PageError::TooLarge(format!(
+                "site declares {declared_bytes} bytes; the per-site quota is {}",
+                self.config.per_site_bytes
+            )));
+        }
+
+        let applied_summary = DeltaApplied {
+            updated: applied
+                .version
+                .updated
+                .iter()
+                .map(|entry| entry.path.as_str().to_string())
+                .collect(),
+            added: applied
+                .version
+                .added
+                .iter()
+                .map(|entry| entry.path.as_str().to_string())
+                .collect(),
+            removed: applied
+                .version
+                .removed
+                .iter()
+                .map(|path| path.as_str().to_string())
+                .collect(),
+            reused: applied
+                .version
+                .reused_blocks
+                .iter()
+                .map(BlockId::to_hex)
+                .collect(),
+            stale: applied
+                .version
+                .stale_blocks
+                .iter()
+                .map(BlockId::to_hex)
+                .collect(),
+        };
+
+        if private && !self.config.cache_private {
+            let mut blocks = session_blocks.unwrap_or_default();
+            blocks.extend(carried);
+            self.update_record_from_blocks(&mut record, &blocks);
+            self.insert_session_site(record.clone(), delta.manifest.clone(), blocks)?;
+            self.emit("page_site", &record);
+            let report = self.cache_report()?;
+            self.emit("page_cache", report);
+            return Ok(DeltaIngest {
+                ok: true,
+                site: site_hex,
+                version: record.version,
+                index: record.index.clone(),
+                applied: applied_summary,
+                bytes: delta_bytes as u64,
+            });
+        }
+
+        // Persisting: write exactly the target blocks first, then swap the record and envelope in
+        // one transaction. Migrate any session-only blocks for this site when it moves to disk.
+        let persisted_base = self.read_site(&site_hex)?.is_some();
+        let mut write_blocks = carried;
+        if !persisted_base {
+            if let Some(session_blocks) = &session_blocks {
+                for block in record.referenced_blocks() {
+                    if let Some(block_bytes) = session_blocks.get(block) {
+                        write_blocks
+                            .entry(block.to_string())
+                            .or_insert_with(|| block_bytes.clone());
+                    }
+                }
+            }
+        }
+        let mut new_bytes = 0u64;
+        for (block, block_bytes) in &write_blocks {
+            if self.disk_block_size(block)?.is_none() {
+                new_bytes = new_bytes.saturating_add(block_bytes.len() as u64);
+            }
+        }
+        self.ensure_capacity(new_bytes, Some(&site_hex), now)?;
+        for (block, block_bytes) in &write_blocks {
+            self.write_block_file(block, block_bytes)?;
+        }
+        // Count the just-written carried blocks from the in-memory map: their BLOCKS rows are
+        // inserted in the same transaction below, so a disk lookup would miss them here.
+        self.update_record_from_blocks(&mut record, &write_blocks);
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut blocks = txn.open_table(BLOCKS).map_err(db_err)?;
+            for (block, block_bytes) in &write_blocks {
+                let body = serde_json::to_vec(&BlockRecord {
+                    size: block_bytes.len() as u64,
+                    unreferenced_since_ms: 0,
+                })
+                .map_err(|error| PageError::Internal(format!("page block record: {error}")))?;
+                blocks
+                    .insert(block.as_str(), body.as_slice())
+                    .map_err(db_err)?;
+            }
+        }
+        Self::write_site_txn(&txn, &record, &delta.manifest)?;
+        txn.commit().map_err(db_err)?;
+        self.session_lock()?.sites.remove(&site_hex);
+        let _ = self.gc_blocks(now, false)?;
+        self.emit("page_site", &record);
+        let report = self.cache_report()?;
+        self.emit("page_cache", report);
+        Ok(DeltaIngest {
+            ok: true,
+            site: site_hex,
+            version: record.version,
+            index: record.index.clone(),
+            applied: applied_summary,
+            bytes: delta_bytes as u64,
         })
     }
 
@@ -2293,6 +2610,45 @@ impl PageStore {
     }
 }
 
+/// Map a core delta/apply error onto the page API's status classes.
+///
+/// Base/version/hash mismatches, replay, rollback, equivocation and an incomplete cache are
+/// conflicts (409); malformed, tampered or unsupported deltas are bad requests (400); the core's
+/// size bounds are 413. The cached version is never modified on any of these paths.
+fn delta_page_error(error: openmesh_core::Error) -> PageError {
+    use openmesh_core::Error;
+    match error {
+        Error::PayloadTooLarge { size, max } => PageError::TooLarge(format!(
+            "page delta exceeds the {} byte limit (got {size})",
+            max
+        )),
+        Error::Malformed(message) if delta_conflict(message) => {
+            PageError::Conflict(message.to_string())
+        }
+        Error::Malformed(message) => PageError::BadRequest(message.to_string()),
+        Error::UnsupportedVersion(version) => {
+            PageError::BadRequest(format!("unsupported page delta version {version}"))
+        }
+        Error::Unimplemented(message) => PageError::BadRequest(message.to_string()),
+        other => PageError::BadRequest(other.to_string()),
+    }
+}
+
+fn delta_conflict(message: &str) -> bool {
+    [
+        "base version",
+        "base manifest hash",
+        "rollback",
+        "equivocates",
+        "replay refused",
+        "not newer",
+        "without a cached base",
+        "missing a block the target manifest references",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 fn validate_block_id_hex(block: &str) -> Result<(), PageError> {
     if block.len() != 64 || !block.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(PageError::BadRequest(
@@ -2318,6 +2674,14 @@ pub fn is_block_mime(mime: &str) -> bool {
         mime,
         openmesh_core::pages::MIME_PAGE_CBOR | openmesh_core::pages::MIME_PAGE_JSON
     )
+}
+
+/// Whether the MIME carries a block-level page delta (pages-deltas.md §8.1).
+///
+/// This MUST be checked before [`is_block_mime`]/[`is_manifest_mime`]: a delta is a container, not
+/// a content-addressed page block, and its own hash is never a page block id.
+pub fn is_delta_mime(mime: &str) -> bool {
+    mime == MIME_PAGE_DELTA_CBOR
 }
 
 #[cfg(test)]
