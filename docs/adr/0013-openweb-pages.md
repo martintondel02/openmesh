@@ -270,7 +270,7 @@ are 0019 and 0020. Confirm the numbering at merge time.
 | --- | --- | --- |
 | Backbone mirroring policy: what may be fetched/rehosted, URL→OMPage sanitisation, provenance labels, takedown path | v0.9 | **ADR-0019 (planned)**; see [ROADMAP §7 item 3](../ROADMAP.md#7-risks-and-open-decisions) |
 | WASM app bundle sandbox: capabilities, signing, runtime limits, threat model | v1.1 | **ADR-0020 (planned)**; see [ROADMAP §7 item 5](../ROADMAP.md#7-risks-and-open-decisions) |
-| Block-level deltas and version manifests | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
+| Block-level deltas and version manifests | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks); contract: [pages-deltas.md](../design/pages-deltas.md) (reuses the v0.8 manifest domain, no wire change) |
 | Site catalog / announce and discovery | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
 | Android Compose renderer parity against the same fixtures | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
 | Image tiers inside bundles and profile-aware "load images" | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |

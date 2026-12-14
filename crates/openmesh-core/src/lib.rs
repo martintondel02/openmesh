@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error;
 pub mod fragment;
 pub mod pages;
+pub mod pages_delta;
 pub mod public_channel;
 pub mod regulatory;
 pub mod resource;
@@ -48,6 +49,10 @@ pub use pages::{
     AssetEntry, Block, BlockId, CachedManifestVersion, ManifestBody, ManifestEnvelope,
     ManifestVersionState, Page, PageAddress, PageEntry, PagePath, SiteKey, VerifiedManifest,
     verify_manifest,
+};
+pub use pages_delta::{
+    AppliedDelta, DELTA_FORMAT_VERSION, DeltaBlock, MIME_PAGE_DELTA_CBOR, PageDelta,
+    VersionManifest, delta_limits,
 };
 pub use public_channel::{
     PUBLIC_CHANNEL, PUBLIC_CHANNEL_ID_HEX, PUBLIC_CHANNEL_INVITE_ID_HEX, PUBLIC_CHANNEL_JOIN_URL,

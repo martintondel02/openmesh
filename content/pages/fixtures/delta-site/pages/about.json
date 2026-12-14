@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 1,
+      "text": "About this site"
+    },
+    {
+      "type": "paragraph",
+      "text": "This is a small text-only site published for the OpenMesh golden page fixture set. It is signed with a deterministic test key and is not a real identity."
+    },
+    {
+      "type": "quote",
+      "text": "Presentation ships with the app; only data crosses the air.",
+      "attribution": "OpenMesh design notes"
+    },
+    {
+      "type": "link",
+      "text": "Back to trail notes",
+      "to": "index"
+    }
+  ]
+}

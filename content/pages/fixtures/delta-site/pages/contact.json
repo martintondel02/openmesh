@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Contact"
+    },
+    {
+      "type": "paragraph",
+      "text": "The warden listens on the public mesh channel on weekday evenings. Leave a message at the hut book if the radio is quiet."
+    },
+    {
+      "type": "callout",
+      "variant": "warning",
+      "text": "Do not rely on the mesh for emergencies. Carry a whistle and a paper map."
+    },
+    {
+      "type": "link",
+      "text": "Read the site index",
+      "to": "index"
+    }
+  ]
+}

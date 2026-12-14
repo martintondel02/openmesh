@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Visiting"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "title": "Before you go",
+      "text": "Tell someone where you are going and carry water. There is no mobile coverage beyond the trailhead."
+    },
+    {
+      "type": "table",
+      "columns": ["Place", "Water", "Shelter"],
+      "rows": [
+        ["Trailhead", "Yes", "No"],
+        ["Hut", "Yes", "Yes"],
+        ["Ridge", "No", "Emergency only"]
+      ]
+    },
+    {
+      "type": "link",
+      "text": "Contact the warden",
+      "to": "contact"
+    }
+  ]
+}

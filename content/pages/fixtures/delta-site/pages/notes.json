@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "Field notes"
+    },
+    {
+      "type": "paragraph",
+      "text": "Pages are content-addressed, so a cached copy of this page is byte-identical to the copy published for version 7."
+    },
+    {
+      "type": "list",
+      "variant": "number",
+      "items": [
+        "Check the block hash before rendering.",
+        "Record the manifest version.",
+        "Keep the cached copy until a newer verified manifest arrives."
+      ]
+    },
+    {
+      "type": "code",
+      "text": "om://<site-key>/notes",
+      "lang": "text"
+    }
+  ]
+}

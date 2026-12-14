@@ -22,6 +22,14 @@ content/pages/
     manifest-body.cbor           # canonical CBOR manifest body (the signed bytes)
     manifest-envelope.cbor       # canonical CBOR envelope { body: bstr, sig: bstr(64) }
     expected.json                # generated metadata: site key, hashes, sizes, page entries
+  fixtures/delta-site/          # v0.9: v7 -> v8 delta fixture (see its README.md)
+    site.json                    # v8 target metadata plus the base directory/version
+    pages/*.json                 # authoring form of the complete v8 site
+    blocks/index.cbor            # the one carried (changed) page block
+    manifest-body.cbor           # canonical CBOR v8 manifest body
+    manifest-envelope.cbor       # canonical CBOR v8 signed envelope
+    delta.cbor                   # canonical page delta v7 -> v8
+    expected.json                # generated hashes, sizes, block classification, negative cases
 ```
 
 The manifest references each page by `SHA-256(blocks/<path>.cbor)`. Page JSON and page CBOR are
