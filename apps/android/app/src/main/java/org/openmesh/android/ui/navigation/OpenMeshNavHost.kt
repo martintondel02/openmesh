@@ -41,6 +41,7 @@ import org.openmesh.android.ui.screens.ContactsScreen
 import org.openmesh.android.ui.screens.HelpScreen
 import org.openmesh.android.ui.screens.MapScreen
 import org.openmesh.android.ui.screens.NodesScreen
+import org.openmesh.android.ui.screens.PagesScreen
 import org.openmesh.android.ui.screens.QrScanScreen
 import org.openmesh.android.ui.screens.RadioScreen
 import org.openmesh.android.ui.screens.SettingsScreen
@@ -56,6 +57,7 @@ object Routes {
     const val RADIO = "radio"
     const val HELP = "help?topic={topic}"
     const val ABOUT = "about"
+    const val PAGES = "pages"
     const val THREAD = "thread/{peerId}?channel={channel}"
     fun thread(peerId: String, channel: Boolean) = "thread/$peerId?channel=$channel"
     fun help(topic: String? = null) = if (topic.isNullOrBlank()) "help" else "help?topic=$topic"
@@ -183,6 +185,7 @@ fun OpenMeshNavHost(
                     onOpenHelp = { slug -> navController.navigate(Routes.help(slug)) },
                     onOpenRadio = { navController.navigate(Routes.RADIO) },
                     onOpenAbout = { navController.navigate(Routes.ABOUT) },
+                    onOpenPages = { navController.navigate(Routes.PAGES) },
                 )
             }
             composable(
@@ -217,6 +220,13 @@ fun OpenMeshNavHost(
             }
             composable(Routes.ABOUT) {
                 AboutScreen(
+                    repository = repository,
+                    onBack = { navController.popBackStack() },
+                    onOpenHelp = { slug -> navController.navigate(Routes.help(slug)) },
+                )
+            }
+            composable(Routes.PAGES) {
+                PagesScreen(
                     repository = repository,
                     onBack = { navController.popBackStack() },
                     onOpenHelp = { slug -> navController.navigate(Routes.help(slug)) },

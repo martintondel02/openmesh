@@ -91,6 +91,7 @@ object HelpKeys {
     const val NODES = "nodes-telemetry"
     const val BACKBONE = "backbone"
     const val AGENTS = "agents"
+    const val PAGES = "pages"
     const val SECURITY = "security"
     const val TROUBLESHOOTING = "troubleshooting"
     const val REGULATORY = "regulatory-and-emergency"
@@ -113,6 +114,10 @@ object HelpKeys {
         "settings.identity.backup" to SECURITY,
         "settings.backbone.tip" to BACKBONE,
         "settings.agents.tip" to AGENTS,
+        "settings.pages.open" to PAGES,
+        "pages.address" to PAGES,
+        "pages.provenance" to PAGES,
+        "pages.blocked_link" to PAGES,
         "onboarding.role" to FIRST_MESH,
         "onboarding.country" to RADIO,
         "onboarding.privacy" to MAP,

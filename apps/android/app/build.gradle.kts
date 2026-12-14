@@ -72,6 +72,9 @@ android {
             // UniFFI-generated Kotlin and the .so files are build outputs (see scripts/build-ffi.sh).
             java.srcDir("src/main/java")
             jniLibs.srcDir("src/main/jniLibs")
+            // OMPage fixture replay/demo assets are copied from content/pages by Gradle, never
+            // hand-edited. JVM tests read the same repository files directly.
+            assets.srcDir(layout.buildDirectory.dir("generated/pagesAssets"))
             // Local-only stub bindings so the app can compile before the FFI crate/bindings exist.
             // The stub is excluded as soon as real generated bindings are present. Never shipped
             // when build-ffi.sh has run (CI and release always run it first).
@@ -114,7 +117,15 @@ val copyPresetAssets = tasks.register<Copy>("copyPresetAssets") {
     from(File(repoRoot, "content/presets")) { include("*.json") }
     into(layout.projectDirectory.dir("src/main/assets/presets"))
 }
-tasks.named("preBuild").configure { dependsOn(copyHelpAssets, copyPresetAssets) }
+// OMPage v1 golden fixture (docs/design/pages.md §10.2). Build-output assets: the demo Pages
+// screen reads these bytes and the JVM suite replays the repository originals.
+val copyPageFixtureAssets = tasks.register<Copy>("copyPageFixtureAssets") {
+    from(File(repoRoot, "content/pages/fixtures/text-site"))
+    into(layout.buildDirectory.dir("generated/pagesAssets/pages/text-site"))
+}
+tasks.named("preBuild").configure {
+    dependsOn(copyHelpAssets, copyPresetAssets, copyPageFixtureAssets)
+}
 
 dependencies {
     implementation(libs.androidx.core.ktx)

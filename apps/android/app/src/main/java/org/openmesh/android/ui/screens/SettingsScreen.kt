@@ -76,6 +76,7 @@ fun SettingsScreen(
     onOpenHelp: (String) -> Unit = {},
     onOpenRadio: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
+    onOpenPages: () -> Unit = {},
 ) {
     val settings by repository.settings.collectAsState()
     val engine by repository.engineStatus.collectAsState()
@@ -142,6 +143,37 @@ fun SettingsScreen(
                         OutlinedButton(onClick = { onOpenHelp("getting-started") }, modifier = Modifier.weight(1f)) { Text("Help") }
                         OutlinedButton(onClick = onOpenAbout, modifier = Modifier.weight(1f)) { Text("About & agents") }
                     }
+                }
+            }
+
+            SectionTitle("Mesh pages")
+            MeshCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("OpenWeb pages", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Read signed, content-addressed pages from an om:// address. Pages are " +
+                            "plain text, lists, tables and links rendered by this app: no HTML, " +
+                            "no remote content and no browser.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MeshOnSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenPages, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Pages")
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenHelp("pages") },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Help") }
+                    }
+                    Text(
+                        "This build opens the bundled example site only; a bridge page client is " +
+                            "not wired yet (v0.9 gap).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MeshOnSurfaceVariant,
+                    )
                 }
             }
 
