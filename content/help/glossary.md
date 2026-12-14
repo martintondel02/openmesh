@@ -145,6 +145,35 @@ commands, systemd unit, notes.
 
 **Join** — client mode of a bridge that dials a backbone and reconnects with backoff.
 
+## OpenWeb pages
+
+**Site key** — the full 32-byte Ed25519 public key of a mesh site, written as 64 lowercase hex
+characters. It is the trust anchor in an `om://` address and is checked against the signed page
+manifest; it is not the 8-byte node id and may outlive the node that published the site.
+
+**Page** — one OMPage document: a flat list of declarative blocks (heading, paragraph, list, quote,
+code, table, image reference, link, divider, callout). Presentation comes from the client; pages
+carry structure and text only.
+
+**Page manifest** — the signed list of a site's pages, versions, paths and block hashes, plus its
+optional home-channel hint and (currently empty) asset list. The signature covers the exact body
+bytes, so a page, path or version cannot be changed without detection.
+
+**Block** — a page document or asset addressed by the SHA-256 hash of its exact transported bytes.
+Blocks are content-addressed and deduplicated; unreferenced blocks are ignored.
+
+**Page cache** — the saved copy of pages, manifests and blocks on a bridge (durable, quota-bounded)
+or in a client (smaller, per device). A cached page opens with zero airtime and can be read
+offline; private pages are session-only by default.
+
+**Flow C** — the explicit pull of an uncached public site or block from a known peer over the mesh.
+Requests are control messages, rate-limited per sender (1/s, 60/min), served from cache only, and
+timed out after 20 s; there is no crawling, prefetching or following page links.
+
+**Checked** — a page state meaning the manifest signature matched the site key and every block
+hash matched the signed list. It proves who signed the content, not that the content is true or
+safe.
+
 ## App, API and agents
 
 **Bridge** — the local daemon (`openmesh-bridge`) that owns identity, radios, store and API.

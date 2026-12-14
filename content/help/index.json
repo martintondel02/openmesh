@@ -86,6 +86,19 @@
       ]
     },
     {
+      "slug": "pages",
+      "title": "Pages and sites",
+      "summary": "Read signed mesh sites at om:// addresses, understand what “checked” proves, and publish your own with the CLI.",
+      "audience": "both",
+      "minutes": 10,
+      "related": [
+        "install",
+        "security",
+        "troubleshooting",
+        "glossary"
+      ]
+    },
+    {
       "slug": "channels",
       "title": "Group chats (channels)",
       "summary": "Create a private channel, share the invite, understand shared keys and signed messages.",

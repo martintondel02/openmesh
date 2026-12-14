@@ -1,0 +1,196 @@
+# Pages and sites
+
+**Mesh sites** are small pages you can read over the radio, without a web browser and without a
+connection to the internet. They are made for text that needs to travel: trail notes, a club
+noticeboard, a field guide, a status page for a repeater. A page you have already opened is saved
+and opens again instantly, even when the radio is off.
+
+## What it is
+
+A **mesh site** is a set of short pages plus a **page manifest** — a signed list that says which
+pages exist, which version they are, and what each page's bytes should hash to. The whole site is
+identified by a **site key**.
+
+* **A page** is a list of simple blocks: headings, paragraphs, bullet or numbered lists, quotes,
+  tables, code, links, dividers and callouts. There are no stylesheets and no scripts.
+* **The site key** is the site owner's public signing key: 32 bytes, written as 64 lowercase
+  hexadecimal characters. It is not the same as a node id, and a site can outlive the node that
+  published it.
+* **The address** is `om://<site-key>/<page>`. Without a page path it opens the site's start page
+  (`index`). Addresses work only inside OpenMesh; your normal browser cannot open `om://`.
+* **The catalog** on the Pages screen lists sites the bridge knows plus pages saved on this device.
+  In demo mode it also includes a bundled example site, so you can try the reader with no radio and
+  no bridge.
+* **A mesh site is not a website.** It cannot run JavaScript, load CSS, fonts, iframes, forms or
+  remote images, or follow you with trackers. The app draws the blocks with its own design. Web
+  links inside a page stay inert text; only same-site pages and other `om://` addresses can be
+  opened, and only after you act.
+
+## Read a page
+
+1. Open **Pages** in the navigation rail, or press the `om://` button in the top bar.
+2. Type or paste the full address, for example `om://<64-character site key>/about`, and press
+   **Open**. You can also pick a site from the catalog. Nothing loads until you do this.
+3. If the page is already saved on this device, it opens immediately with **no radio use**. If it
+   is not saved, the app asks your bridge; a page the bridge already has comes back without using
+   the radio.
+4. A same-site link opens that page; a link to another `om://` site asks for confirmation first and
+   stays inside OpenMesh. An external web link is blocked and labelled; mesh pages never open
+   websites.
+5. The strip above the page shows **From site <short key>**, whether the copy is **Checked**, and
+   whether it is saved or was fetched a moment ago. The full key and the block details are in **Site
+   info** (advanced mode shows more).
+
+In v0.8 an `om://` address is copy-and-paste only: clicking a link in a chat message does not open
+the Pages screen yet. Copy the address into the address bar.
+
+## What "checked by the bridge" means
+
+Before the bridge stores a site, it checks the **signature** on the page manifest against the site
+key in the address, then checks a **fingerprint** of every page block against the signed list. A
+saved copy is checked again when it is read. If the signature, the key or a fingerprint does not
+match, nothing from that copy is rendered.
+
+**Checked** therefore means: *this content was signed by this site key and every page matched its
+hash*. It does **not** mean the content is true, safe or official. A key proves authorship, not
+good intentions. Compare the short key with the site owner if it matters — the full key is in
+**Site info**, and only the full form is accepted in an address.
+
+Version rules are also enforced. A bridge will not silently replace your saved copy with an older
+version (a rollback), and if a site publishes two different manifests with the same version number
+it refuses both rather than choose one. The "site says updated …" date is the author's claim, not a
+timestamp the network verified.
+
+## First read, saved copy and cost
+
+Reading a saved page costs **0 airtime**. That is the point of the cache: navigation is instant and
+works offline.
+
+The first time a page arrives, it has to cross the radio (or be published directly to your local
+bridge). Two things travel: the signed manifest and the page document. At the default
+`MEDIUM_FAST` profile a full 240-byte frame occupies the channel for **611 ms**, so a typical first
+open — a manifest of up to 1 KiB plus an index page of up to 2 KiB — is about **14.7 s of channel
+time** (computed estimate, before retries). That is shared with everyone nearby, which is why pages
+are small, prefetching is not automatic, and only the page you open is fetched.
+
+A site published to your own bridge is already local: readers on that bridge use no radio to open
+it. Pulling an uncached site from a peer over the radio costs the same kind of airtime as any other
+resource; see the advanced notes and the author guide.
+
+## Publish a site
+
+Publishing is a three-step authoring job. The long-form guide is `docs/guides/pages.md` in the
+repository; the format contract is `docs/design/pages.md`, and the schema and checked-in example
+live in `content/pages/`.
+
+1. **Validate** the source directory. This is offline: no bridge or network is contacted.
+
+   ```sh
+   openmesh-cli pages validate content/pages/fixtures/text-site
+   ```
+
+2. **Pack** it into a signed `.ompb` bundle. `--profile` and `--region` set the transport cap the
+   pages must fit.
+
+   ```sh
+   openmesh-cli pages pack content/pages/fixtures/text-site \
+     --out /tmp/text-site.ompb --profile MEDIUM_FAST --region EU868
+   ```
+
+3. **Publish** the bundle to your bridge. Publishing is a write, so it asks for confirmation;
+   `--yes` skips the prompt for scripts.
+
+   ```sh
+   openmesh-cli pages publish /tmp/text-site.ompb --yes
+   ```
+
+Add `--api`, `--token` or `--token-file` before `pages` if the bridge is not at the default
+`http://127.0.0.1:8787`. The CLI also has `pages sites` (list the bridge's sites), `pages browse
+<address>` (render a cached page as terminal text) and `pages cache` / `pages cache clear --yes`
+(show or clear the bridge cache).
+
+**Where the signature comes from.** For a real site, `pages pack` asks a running bridge for its
+authoring site key (`GET /api/pages/authoring-key`) and for a signature over the page list
+(`POST /api/pages/sign`). The bridge signs with its node identity; the secret never leaves the
+bridge, and the CLI never reads an identity file or seed. Start the bridge first, or point the
+command at it with `--api`/`--token`. The checked-in fixture path instead uses the `test_key` in
+`site.json` so tests can run offline; that key is public and must never sign a real site.
+
+**Public and private sites.** `openmesh-cli pages publish` publishes a **public** site: the bridge
+keeps it, can serve it to peers, and it can be cached by other nodes. A private site is published
+through the REST API with `"public": false`; it is kept only for the current bridge session by
+default and is never served to peers. Private pages still open on the bridge that has them until
+the bridge restarts or the cache is cleared. Operators can opt in to keeping private sites on disk
+with the `pages.cache_private` setting.
+
+## Advanced notes
+
+### Address and format limits
+
+* The site key must be the **full** 64 lowercase hex characters; uppercase input is normalised,
+  short keys are display-only.
+* A page path is 1–64 bytes of `/`-separated segments. Each segment is 1–32 characters from
+  `[a-z0-9._-]` and may not start with `.`; there are no empty segments, `..`, percent-encoding,
+  query strings or fragments. The longest valid address is 135 characters.
+* A page uses format version 1. A reader that does not implement that version refuses the page
+  instead of guessing; unknown *blocks* are skipped and counted, and the rest of the page still
+  renders. Block fingerprints are SHA-256 hashes of the exact transported bytes.
+* Images are defined by the schema but **v0.8 packers reject them**, and there are no image assets
+  inside bundles. An image block renders as a labelled placeholder with no download.
+
+### Cache quotas and clearing
+
+The bridge's durable page store defaults to **64 MiB global**, **1 MiB per site**, and **1 024
+sites**, with least-recently-used eviction. Locally published/pinned sites are exempt from LRU
+eviction up to **25 %** of the global quota. These are product defaults, not measurements.
+
+Operators change them through the authenticated config API (`PATCH /api/config`), nested under
+`pages`; the values persist in the bridge's config record:
+
+```json
+{"pages":{"max_bytes":67108864,"per_site_bytes":1048576,"max_sites":1024,"cache_private":false}}
+```
+
+`pages cache` shows the bridge's current bytes, sites, blocks, quota and evictions.
+`pages cache clear --yes` (or `DELETE /api/pages/cache` with `{"confirm":true}`) removes every cached
+page, manifest and the session-private area. A confirmed factory reset also clears the page store.
+
+The web app keeps a second, smaller cache on the device: up to **32 sites**, **128 KiB per site** and
+**512 KiB total**, with LRU eviction. **Clear saved pages** on the Pages screen clears only that
+device cache; it does not clear the bridge's copy. Private pages are held in memory for the session
+and are never written to disk.
+
+### Explicit pulls (flow C)
+
+The bridge can fetch an uncached site from a **known node** when a client asks explicitly, using
+`GET /api/pages/sites/<key>?fetch=1&peer=<node-id>` or the page route with the same query. It never
+crawls, never prefetches and never follows links on its own. The serving node answers only for
+public sites it actually has, at most **one request per second per sender** and **60 requests per
+minute per sender**; the requester times out after **20 s**. Private sites are never served. Flow-C
+control messages are hidden from chat.
+
+In v0.8 this pull is a bridge-API operation. The web reader shows sites the bridge already has; it
+does not send the fetch request, and a chat link does not trigger one. The CLI `pages browse` also
+reads only cached pages.
+
+### Troubleshooting
+
+| What you see | Likely cause | What to do |
+| --- | --- | --- |
+| "This bridge has no saved copy of …" | The site was never published to this bridge, or the bridge lost its copy | Check the full 64-character address; ask the owner to publish it to your bridge or open it where it is already cached. The v0.8 web reader does not pull from a peer by itself. |
+| "This site's content failed its security check" | Signature, site key or block hash did not match; the copy was refused | Keep any saved copy shown below; ask the owner to re-publish and repack. Do not trust text from the failed copy. |
+| "The copy you have is newer" | The node offered an older manifest version (rollback) | Keep the saved copy; ask the owner to publish a higher version. |
+| "Two versions with the same number" | Same-version equivocation; the bridge refused both | Keep the saved copy and ask the owner to publish a clearly higher version. |
+| "This page uses a block this app does not support" | The page has a newer block type | The rest of the page still works; update the OpenMesh app to read the new part. |
+| "This page needs a newer version of OpenMesh" | The document's format version is newer than the reader | Update the app; the page is not rendered partially. |
+| "This page is not saved yet" or "block_missing" | Neither the device nor the bridge has the page bytes | Reconnect the bridge, open it where it is cached, or ask the owner to publish it to your bridge. |
+| "This bridge cannot serve mesh sites yet" | Bridge is older than v0.8 or the pages feature is absent | Update the bridge, then retry. |
+| "No space" / quota or eviction messages | Page store is at its global or per-site quota | Clear the bridge cache with `pages cache clear --yes`; raise `pages.max_bytes`/`pages.per_site_bytes` in the config API if the disk allows. |
+| `pages pack` says the bridge authoring key is unavailable | No bridge is reachable at `--api`/`--token`, or the token is wrong | Start the bridge, then retry `pages pack` with the correct `--api` and token. Production signing uses the bridge identity; never put a real seed in `site.json`. |
+| An image is only a placeholder | Images are not part of v0.8 bundles | Use text; image tiers are a later milestone. The placeholder costs no airtime. |
+| A link in a chat message will not open Pages | There is no message-to-`om://` link integration in v0.8 | Copy the address into the Pages address bar. |
+
+## Related topics
+
+[Install OpenMesh](install.md) · [Security and privacy](security.md) · [When something is
+broken](troubleshooting.md) · [Glossary](glossary.md)

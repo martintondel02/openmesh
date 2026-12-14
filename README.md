@@ -14,13 +14,13 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v0.7.2** · next: **OpenWeb — pages over the mesh** (v0.8) →
-> [visual roadmap & milestones](docs/ROADMAP.md)
+> **Roadmap:** shipped through **v0.7.2** · **v0.8 Pages MVP on `main`** (release cut pending) ·
+> next: **Pages at speed** (v0.9) → [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
 [Architecture](docs/architecture/ARCHITECTURE.md) · [Protocol](docs/architecture/PROTOCOL.md) ·
 [Hardware](docs/hardware/boards.md) · [AI agents (MCP)](docs/agents/mcp.md) ·
-[Roadmap](docs/ROADMAP.md)
+[Pages guide](docs/guides/pages.md) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -37,7 +37,7 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v0.7.2):**
+**What you get today (v0.7.2 tagged release; v0.8 Pages on `main`):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
@@ -50,9 +50,12 @@ sharing, media, and an AI-native control plane.
   per node, Openflare/WireGuard/Tailscale exposure guidance, and a live control panel.
 - 📱 **Web, desktop and native Android** clients — PWA/Tauri, on-device Rust engine over UniFFI,
   BLE/USB radios, QR invites, offline help.
-- 🧭 **Beginner-first UX with real depth** — guided secure setup, beginner/advanced modes, 18 help
+- 📖 **Mesh pages (v0.8, on `main`)** — signed OMPage sites at `om://` addresses, bridge and device
+  caches for instant offline reads, and CLI validate/pack/publish; production signing uses the local
+  bridge identity. The v0.8 release tag is still pending.
+- 🧭 **Beginner-first UX with real depth** — guided secure setup, beginner/advanced modes, 20 help
   topics, legal-maximum region defaults and a warning-gated emergency override.
-- 🤖 **AI-native operations** — 27-tool MCP server over stdio or opt-in HTTP, signed webhook
+- 🤖 **AI-native operations** — 30-tool MCP server over stdio or opt-in HTTP, signed webhook
   gateways, an activity log attributing every write, and OpenAPI 3.1 for everything else.
 
 ### What it looks like
@@ -85,13 +88,14 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Store-and-forward** — repeaters hold encrypted envelopes for offline peers | ✅ protocol + firmware |
 | **Backbone** — authenticated TCP relay, live panel, installer, multiple links | ✅ OBB/1 + v0.7 links |
 | **Remote operations** — opt-in MCP over HTTP (`/mcp`), HMAC webhook gateways | ✅ read-only MCP default, audited |
-| **Beginner UX** — guided secure setup, beginner/advanced modes, 18 help topics | ✅ |
-| **AI-native** — 27 MCP tools, activity log, OpenAPI 3.1, agent prompts | ✅ stdio + HTTP |
+| **Pages (OpenWeb)** — signed OMPage sites, `om://` reader, bridge/device cache, CLI pack/publish, production signing via the local bridge | 🚧 on `main` (v0.8); release cut and first-load field check pending |
+| **Beginner UX** — guided secure setup, beginner/advanced modes, 20 help topics | ✅ |
+| **AI-native** — 30 MCP tools, activity log, OpenAPI 3.1, agent prompts | ✅ stdio + HTTP |
 | **Android** — on-device Rust engine, BLE/USB, media, QR, notifications | ✅ APK in every release |
 | **Desktop/PWA** — React + MapLibre web client, Tauri 2 shell | ✅ web; Tauri needs system WebView deps |
 | **Firmware** — T1000-E, RAK4631 solar, SenseCAP Solar P1, Heltec Tracker | ✅ source + CI matrix, field QA pending |
 | **Flashers** — browser (WebSerial/UF2) + Linux CLI | ✅ |
-| **Next: OpenWeb pages** — mesh-native sites, cached bundles, mesh CDN | 🗺️ [v0.8 plan](docs/ROADMAP.md) |
+| **Next: Pages at speed** — block deltas, repeater cache, mirroring, Android renderer parity | 🗺️ [v0.9 plan](docs/ROADMAP.md) |
 | **Later: OMP/2, NomadNet bridge** — ratchets, directed routing, interop | 🗺️ [roadmap](docs/ROADMAP.md) |
 
 **Verified at this tag:** 427 Rust tests · 400 web tests · 190 Android JVM test methods · 53 firmware host
@@ -271,15 +275,16 @@ Sideload only for now (no Play Store/F-Droid listing yet). Build/signing notes:
 
 The bridge is designed to be operated by humans **and** agents, safely:
 
-- **MCP server** with 27 typed tools (`openmesh-bridge mcp` over stdio; opt-in HTTP at `/mcp` with
-  bearer auth, **read-only scope by default**, sessions/SSE, rate limits and audited writes).
+- **MCP server** with 30 typed tools (`openmesh-bridge mcp` over stdio; opt-in HTTP at `/mcp` with
+  bearer auth, **read-only scope by default**, sessions/SSE, rate limits and audited writes),
+  including `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated `openmesh_pages_publish`.
 - **Signed webhook gateways** in both directions: outbound HMAC-SHA256 `POST`s with channel filters,
   retries and delivery status; inbound `POST /api/gateways/{id}/inbound` injects a text message into
   a configured channel. Secrets are env-var names only — never stored, logged or returned. Adapter
   recipes for Matrix, SMS providers, email forwarders and satellite messengers.
 - **Activity log** attributes every write to `user`, `web`, `cli`, `agent:<name>` or
   `gateway:<id>`; **OpenAPI 3.1** documents every REST route and is checked in CI.
-- **Beginner and advanced modes** with a shared 18-topic **help corpus** powering the Help Center,
+- **Beginner and advanced modes** with a shared 20-topic **help corpus** powering the Help Center,
   `openmesh_help` and the docs.
 
 ```bash

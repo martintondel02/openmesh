@@ -36,6 +36,27 @@ explicitly.
   (`openmesh/v1/page-manifest`), rollback/same-version-equivocation classification, and a checked-in
   five-page golden fixture site in [`content/pages/`](content/pages/). No OMP/1 wire change and no
   new resource kind: pages ride the existing Attachment MIME path.
+- Bridge: the OpenWeb page store — signature/hash verification before write, content-addressed
+  deduplication, 64 MiB global / 1 MiB per-site / 1 024-site quotas with LRU eviction and a 25 %
+  pinned-site exemption, session-only private sites, `GET`/`DELETE /api/pages/cache`, and
+  token-authenticated `POST /api/pages/publish`, `GET /api/pages/sites[/:key[/page]]`,
+  `GET /api/pages/authoring-key` and `POST /api/pages/sign`; plus `page_site`,
+  `page_fetch_progress` and `page_cache` WS events and explicit, rate-limited flow-C pulls
+  (`?fetch=1&peer=<node-id>`, 1 req/s and 60/min per sender, 20 s timeout, public sites only).
+- CLI: `openmesh-cli pages validate|pack|publish|browse|sites|cache` (and `pages cache clear`),
+  deterministic `.ompb` packing with per-profile/region cap checks, and production manifest signing
+  through the local bridge's authoring-key/sign endpoints so the identity seed never leaves the
+  bridge; the checked-in TEST-ONLY fixture key remains only for offline tests.
+- Web: the OMPage renderer and Pages screen — in-app `om://` address bar, site catalog, device
+  cache with LRU/offline reads and a session-only private area, provenance/“checked” states,
+  cached/offline states with no-dead-end errors, blocked external links, a bundled demo site, and
+  no network fetch of page content outside the bridge API.
+- MCP: `openmesh_pages_get` and `openmesh_pages_cache` read tools plus confirm-gated
+  `openmesh_pages_publish`; page content stays data, and reads are not written to the activity log.
+- Docs/help: the “Pages and sites” help topic with matching `content/help/index.json` metadata,
+  glossary terms for site key, page manifest, block, page cache, flow C and “checked”, the
+  author/operator guide [`docs/guides/pages.md`](docs/guides/pages.md), and the v0.8 status in
+  [`docs/ROADMAP.md`](docs/ROADMAP.md) / [`README.md`](README.md).
 
 ## [0.7.2] - 2026-12-13
 
