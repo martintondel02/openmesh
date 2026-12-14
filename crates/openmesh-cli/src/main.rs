@@ -37,6 +37,8 @@
 //! openmesh-cli gateways remove <id>
 //! ```
 
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -49,6 +51,13 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
+use openmesh_core::crypto::Identity;
+use openmesh_core::pages::{
+    Block, BlockId, ChannelHint, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR, ManifestBody,
+    ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey, block_id,
+    limits, parse_link_target, validate_v08_pack, verify_block, verify_manifest,
+};
+use openmesh_core::services::{cbor_bytes, cbor_from_bytes};
 use openmesh_core::util;
 use openmesh_sim::{MeshSim, SimConfig};
 
@@ -237,6 +246,79 @@ enum AgentCommand {
 }
 
 #[derive(Debug, Clone, Subcommand)]
+enum PagesCommand {
+    /// Validate an OMPage JSON/CBOR file, a packed .ompb bundle, or a site directory.
+    ///
+    /// This is offline: no bridge or network is contacted. A directory must contain a
+    /// `site.json` authoring descriptor (pages/*.json); if it also has packed
+    /// `manifest-envelope.cbor` + `blocks/*.cbor`, those bytes and the signature are verified
+    /// too. Errors name the file, block index and limit, and exit non-zero.
+    Validate {
+        /// Page file (.json/.cbor), .ompb bundle, or site directory.
+        path: PathBuf,
+        /// Also enforce the transport cap for this radio profile.
+        #[arg(long, value_name = "PROFILE")]
+        profile: Option<String>,
+        /// Region used with --profile for the effective attachment cap (default EU868).
+        #[arg(long, default_value = "EU868", value_name = "REGION")]
+        region: String,
+    },
+    /// Pack a site directory into a deterministic .ompb bundle (canonical CBOR + signed manifest).
+    ///
+    /// The source directory holds `site.json` (version, updated_ms, index, pages) and the
+    /// authoring page files it lists. Signing uses the TEST-ONLY `test_key.seed_hex` recorded in
+    /// that descriptor; the v0.8 contract does not expose the bridge node identity to an offline
+    /// command, so production signing is reported as a gap rather than inventing a key format.
+    Pack {
+        /// Site directory with site.json and its authoring pages.
+        site_dir: PathBuf,
+        /// Output bundle path (conventionally .ompb).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Target radio profile whose attachment cap every block must fit.
+        #[arg(long, default_value = "MEDIUM_FAST", value_name = "PROFILE")]
+        profile: String,
+        /// Region used with --profile for the effective attachment cap.
+        #[arg(long, default_value = "EU868", value_name = "REGION")]
+        region: String,
+    },
+    /// Publish a packed .ompb bundle to the bridge page store.
+    ///
+    /// Uploads the bundle to POST /api/pages/publish with the bearer token. This is a write, so
+    /// it asks for confirmation unless --yes is given. HTTP 400/401/409/413/422 are translated
+    /// into actionable messages. The token is never printed.
+    Publish {
+        /// Packed .ompb bundle.
+        bundle: PathBuf,
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Resolve an om://site/page address through the bridge and render it as text.
+    Browse {
+        /// om://<site-key>/<page-path> (bare om://<site-key> opens the index page).
+        address: String,
+    },
+    /// List sites in the bridge page store.
+    Sites,
+    /// Show page-cache statistics, or clear the cache with confirmation.
+    Cache {
+        #[command(subcommand)]
+        command: Option<PagesCacheCommand>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum PagesCacheCommand {
+    /// Delete cached pages and manifests after a confirmation prompt.
+    Clear {
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
 enum ConfigCommand {
     /// Show the current config, legal maxima for the region and override state.
     Show,
@@ -321,6 +403,11 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Validate, pack, publish and read OpenWeb pages (OMPage v1).
+    Pages {
+        #[command(subcommand)]
+        command: PagesCommand,
+    },
     /// Read the help center topics (same content as the web Help tab and MCP tools).
     Help {
         /// Topic slug, e.g. getting-started; omit to list all topics.
@@ -370,6 +457,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Gateways { command } => gateways_command(&cli, command).await,
         Command::Agent { command } => agent_command(&cli, command).await,
         Command::Config { command } => config_command(&cli, command).await,
+        Command::Pages { command } => pages_command(&cli, command).await,
         Command::Help { topic } => help_command(&cli, topic.as_deref()).await,
         Command::Airtime {
             profile,
@@ -2229,9 +2317,2247 @@ async fn http_json(
             .and_then(|v| v.as_str())
             .or_else(|| value.get("error").and_then(|v| v.as_str()))
             .unwrap_or(body.trim());
-        bail!("bridge API {method} {path} failed with HTTP {status}: {message}");
+        bail!(
+            "bridge API {method} {path} failed with HTTP {status}: {}",
+            redact_secret(message, token)
+        );
     }
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------------------------
+// OpenWeb pages: local validation, packing, publishing and terminal rendering.
+//
+// The normative contract is docs/design/pages.md and ADR-0013. `validate` and `pack` are
+// offline. `publish`, `browse`, `sites` and `cache` use the documented bridge REST routes.
+// Page text is user content: it is rendered to the terminal but never logged or put in errors.
+// ---------------------------------------------------------------------------------------------
+
+/// Local `.ompb` container version written by [`pages_pack`].
+///
+/// The contract names the MIME type (`application/openmesh-page-bundle+cbor`) but does not pin a
+/// CBOR schema. This CLI therefore uses a small, deterministic local container: a CBOR map with
+/// `v`, `kind`, `site`, `version`, optional `profile`, the signed manifest envelope as hex, and
+/// the referenced page blocks as hex (deduplicated, in manifest page order). It is never a wire
+/// object; `pages publish` re-validates it and maps it to the bridge's JSON publish request
+/// (base64 manifest envelope plus a block-id -> base64 map).
+const BUNDLE_FORMAT_VERSION: u64 = 1;
+
+async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
+    match command {
+        PagesCommand::Validate {
+            path,
+            profile,
+            region,
+        } => pages_validate(path, profile.as_deref(), region),
+        PagesCommand::Pack {
+            site_dir,
+            out,
+            profile,
+            region,
+        } => pages_pack(site_dir, out, profile, region),
+        PagesCommand::Publish { bundle, yes } => pages_publish(cli, bundle, *yes).await,
+        PagesCommand::Browse { address } => pages_browse(cli, address).await,
+        PagesCommand::Sites => pages_sites(cli).await,
+        PagesCommand::Cache { command } => match command {
+            None => pages_cache_stats(cli).await,
+            Some(PagesCacheCommand::Clear { yes }) => pages_cache_clear(cli, *yes).await,
+        },
+    }
+}
+
+/// A page-authoring `site.json` descriptor (same shape used by `content/pages/fixtures/`).
+#[derive(Debug, Clone)]
+struct SiteDescriptor {
+    version: u64,
+    updated_ms: u64,
+    index: String,
+    channel: Option<[u8; 8]>,
+    test_key: Option<[u8; 32]>,
+    test_key_warning: Option<String>,
+    pages: Vec<SitePageDescriptor>,
+}
+
+#[derive(Debug, Clone)]
+struct SitePageDescriptor {
+    path: String,
+    title: String,
+    file: String,
+}
+
+/// One page block inside a local `.ompb` bundle.
+#[derive(Debug, Clone)]
+struct BundleBlock {
+    block: BlockId,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+/// A parsed and structurally checked local `.ompb` bundle.
+#[derive(Debug, Clone)]
+struct LoadedBundle {
+    manifest_bytes: Vec<u8>,
+    body: ManifestBody,
+    blocks: Vec<BundleBlock>,
+    profile: Option<String>,
+}
+
+fn pages_validate(path: &Path, profile: Option<&str>, region: &str) -> Result<u8> {
+    let cap = match profile {
+        Some(name) => {
+            let (profile, region) = page_profile(name, region)?;
+            Some(util::max_attachment_bytes(profile, region))
+        }
+        None => None,
+    };
+    if path.is_dir() {
+        validate_site_dir(path, cap)
+    } else if path.is_file() {
+        validate_page_file(path, cap)
+    } else {
+        bail!(
+            "{}: no such file or directory (expected a page file, .ompb bundle or site directory)",
+            path.display()
+        )
+    }
+}
+
+fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
+    let descriptor_path = dir.join("site.json");
+    let envelope_path = dir.join("manifest-envelope.cbor");
+    if !descriptor_path.is_file() && !envelope_path.is_file() {
+        bail!(
+            "{}: not a site directory (expected site.json for authoring, or \
+             manifest-envelope.cbor for a packed site)",
+            dir.display()
+        );
+    }
+
+    let mut issues = Vec::new();
+    let mut summary = Vec::new();
+
+    if descriptor_path.is_file() {
+        match build_site_from_descriptor(dir, None) {
+            Ok((_descriptor, pages, manifest, envelope)) => {
+                let mut total = 0usize;
+                for (index, page) in pages.iter().enumerate() {
+                    total += page.bytes.len();
+                    if let Some(cap) = cap
+                        && page.bytes.len() > cap
+                    {
+                        issues.push(format!(
+                            "{}: block {index} ({}) is {} B, over the transport cap of {} B for \
+                             this profile; trim the page or choose a faster profile",
+                            page.source.display(),
+                            page.path,
+                            page.bytes.len(),
+                            cap
+                        ));
+                    }
+                    if page.bytes.len() > limits::PAGE_TARGET_BYTES {
+                        summary.push(format!(
+                            "warning: page '{}' is {} B (target ≤ {} B)",
+                            page.path,
+                            page.bytes.len(),
+                            limits::PAGE_TARGET_BYTES
+                        ));
+                    }
+                }
+                if let Some(envelope) = &envelope {
+                    if envelope.size() > limits::MANIFEST_TARGET_BYTES {
+                        summary.push(format!(
+                            "warning: manifest envelope is {} B (target ≤ {} B)",
+                            envelope.size(),
+                            limits::MANIFEST_TARGET_BYTES
+                        ));
+                    }
+                } else {
+                    summary.push(
+                        "warning: site.json has no authoring key, so the manifest cannot be \
+                         signed or verified offline (pages.md §5.1 / ADR-0013 §9 item 5)"
+                            .to_string(),
+                    );
+                }
+                summary.push(format!(
+                    "authoring site: {} page(s), {}, manifest v{}, index '{}', {} B total",
+                    pages.len(),
+                    manifest.site.to_hex().chars().take(8).collect::<String>() + "…",
+                    manifest.version,
+                    manifest.index,
+                    total
+                ));
+            }
+            Err(error) => issues.push(format!("{}: {error:#}", descriptor_path.display())),
+        }
+    }
+
+    if envelope_path.is_file() {
+        match validate_packed_site(dir, cap) {
+            Ok(lines) => summary.extend(lines),
+            Err(error) => issues.push(format!("{}: {error:#}", envelope_path.display())),
+        }
+    }
+
+    for line in summary {
+        println!("{line}");
+    }
+    if issues.is_empty() {
+        let checks = usize::from(descriptor_path.is_file()) + usize::from(envelope_path.is_file());
+        println!(
+            "valid: {} ({checks} check{})",
+            dir.display(),
+            if checks == 1 { "" } else { "s" }
+        );
+        Ok(0)
+    } else {
+        bail!(
+            "{}: {} problem(s)\n  {}",
+            dir.display(),
+            issues.len(),
+            issues.join("\n  ")
+        )
+    }
+}
+
+fn validate_page_file(path: &Path, cap: Option<usize>) -> Result<u8> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading page file {}", path.display()))?;
+    if let Some(value) = try_parse_bundle_value(&bytes) {
+        let bundle = validate_bundle_value(&value, cap)
+            .with_context(|| format!("{}: invalid .ompb bundle", path.display()))?;
+        println!(
+            "valid: {} (bundle, site {}, v{}, {} page block(s), manifest {} B)",
+            path.display(),
+            bundle.body.site.to_hex(),
+            bundle.body.version,
+            bundle.body.pages.len(),
+            bundle.manifest_bytes.len()
+        );
+        return Ok(0);
+    }
+
+    match parse_standalone_page(path, &bytes) {
+        Ok(page) => {
+            if let Some(cap) = cap
+                && bytes.len() > cap
+            {
+                bail!(
+                    "{}: page document is {} B, over the transport cap of {} B for this profile; \
+                     trim it or choose a faster profile",
+                    path.display(),
+                    bytes.len(),
+                    cap
+                );
+            }
+            report_page_issues(path, &page)?;
+            if bytes.len() > limits::PAGE_TARGET_BYTES {
+                println!(
+                    "warning: {} B is above the {} B page target (a soft target, not a cap)",
+                    bytes.len(),
+                    limits::PAGE_TARGET_BYTES
+                );
+            }
+            println!(
+                "valid: {} (page v{}, {} block(s), {}, {})",
+                path.display(),
+                page.v,
+                page.blocks.len(),
+                util::format_bytes(bytes.len()),
+                encoding_label(encoding_for(path, &bytes))
+            );
+            Ok(0)
+        }
+        Err(page_error) => {
+            // A standalone manifest is a legitimate page-store object too. Verify the envelope
+            // signature against its own site key (there is no address to compare against here).
+            if let Ok(envelope) = ManifestEnvelope::from_bytes(&bytes) {
+                let body: ManifestBody = cbor_from_bytes(&envelope.body).with_context(|| {
+                    format!("{}: manifest body is not valid CBOR", path.display())
+                })?;
+                let verified = verify_manifest(&bytes, &body.site).with_context(|| {
+                    format!("{}: manifest signature check failed", path.display())
+                })?;
+                println!(
+                    "valid: {} (manifest envelope, site {}, v{}, index '{}', {} page(s), {} B)",
+                    path.display(),
+                    verified.body.site.to_hex(),
+                    verified.body.version,
+                    verified.body.index,
+                    verified.body.pages.len(),
+                    bytes.len()
+                );
+                return Ok(0);
+            }
+            if let Ok(body) = cbor_from_bytes::<ManifestBody>(&bytes) {
+                body.validate()
+                    .with_context(|| format!("{}: invalid manifest body", path.display()))?;
+                println!(
+                    "valid: {} (unsigned manifest body, {} page(s), index '{}')",
+                    path.display(),
+                    body.pages.len(),
+                    body.index
+                );
+                return Ok(0);
+            }
+            Err(page_error)
+        }
+    }
+}
+
+fn report_page_issues(path: &Path, page: &Page) -> Result<()> {
+    let issues = page_issues(page);
+    if issues.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{}: {} problem(s)\n  {}",
+        path.display(),
+        issues.len(),
+        issues
+            .into_iter()
+            .map(|issue| format!("{}: {issue}", path.display()))
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    )
+}
+
+fn page_issues(page: &Page) -> Vec<String> {
+    let mut issues = Vec::new();
+    if page.v != 1 {
+        issues.push(format!(
+            "document format v{} is not supported (this app implements v1); refusing to guess",
+            page.v
+        ));
+    }
+    if page.blocks.len() > limits::MAX_BLOCKS_PER_PAGE {
+        issues.push(format!(
+            "page has {} blocks, over the limit of {}",
+            page.blocks.len(),
+            limits::MAX_BLOCKS_PER_PAGE
+        ));
+    }
+    for (index, block) in page.blocks.iter().enumerate() {
+        for issue in block_issues(block) {
+            issues.push(format!(
+                "block {index} ({}): {issue}",
+                block_type_name(block)
+            ));
+        }
+    }
+    if issues.is_empty()
+        && let Err(error) = page.validate()
+    {
+        issues.push(error.to_string());
+    }
+    issues
+}
+
+/// Strict (packer) issues for one decoded block, without the block index.
+fn block_issues(block: &Block) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Block::Link { to, .. } = block
+        && parse_link_target(to).is_err()
+    {
+        issues.push(format!(
+            "target {to:?} is not allowed; use a same-site page path (for example \"about\") or \
+             an om://<site-key>/<page> address, never http(s), javascript:, data: or blob:"
+        ));
+        return issues;
+    }
+    if matches!(block, Block::Image { .. }) {
+        issues.push(
+            "images are not supported in v0.8 bundles (image tiers are a v0.9 deliverable)"
+                .to_string(),
+        );
+    }
+    let one = Page::new(vec![block.clone()]);
+    if let Err(error) = one.validate()
+        && !issues
+            .iter()
+            .any(|issue| issue.contains(&error.to_string()))
+    {
+        issues.push(format!(
+            "{error}; limits: {}",
+            limits_hint(block_type_name(block))
+        ));
+    }
+    issues
+}
+
+fn block_type_name(block: &Block) -> &'static str {
+    match block {
+        Block::Heading { .. } => "heading",
+        Block::Paragraph { .. } => "paragraph",
+        Block::List { .. } => "list",
+        Block::Quote { .. } => "quote",
+        Block::Code { .. } => "code",
+        Block::Table { .. } => "table",
+        Block::Image { .. } => "image",
+        Block::Link { .. } => "link",
+        Block::Divider => "divider",
+        Block::Callout { .. } => "callout",
+        Block::Unsupported => "unsupported",
+    }
+}
+
+fn page_profile(
+    profile_name: &str,
+    region_name: &str,
+) -> Result<(&'static util::LoraProfile, &'static util::Region)> {
+    let profile = util::PROFILES
+        .iter()
+        .find(|profile| profile.name.eq_ignore_ascii_case(profile_name))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown profile '{profile_name}' (expected one of {})",
+                util::PROFILES
+                    .iter()
+                    .map(|profile| profile.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+    let region = util::region(region_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown region '{region_name}' (expected one of {})",
+            util::REGIONS
+                .iter()
+                .map(|region| region.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    util::validate_profile(region, profile).with_context(|| {
+        format!(
+            "profile {} is not legal in region {region_name}",
+            profile.name
+        )
+    })?;
+    Ok((profile, region))
+}
+
+fn encoding_label(encoding: PageEncoding) -> &'static str {
+    match encoding {
+        PageEncoding::Cbor => "canonical CBOR",
+        PageEncoding::Json => "JSON",
+    }
+}
+
+fn encoding_for(path: &Path, bytes: &[u8]) -> PageEncoding {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => PageEncoding::Json,
+        Some("cbor") => PageEncoding::Cbor,
+        _ if bytes
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            .is_some_and(|byte| *byte == b'{') =>
+        {
+            PageEncoding::Json
+        }
+        _ => PageEncoding::Cbor,
+    }
+}
+
+fn parse_standalone_page(path: &Path, bytes: &[u8]) -> Result<Page> {
+    let encoding = encoding_for(path, bytes);
+    let parsed = match encoding {
+        PageEncoding::Json => Page::from_json(bytes),
+        PageEncoding::Cbor => Page::from_cbor(bytes),
+    };
+    match parsed {
+        Ok(page) => Ok(page),
+        Err(error) => {
+            let diagnostics = page_parse_diagnostics(bytes, encoding);
+            let detail = if diagnostics.is_empty() {
+                String::new()
+            } else {
+                format!("\n  {}", diagnostics.join("\n  "))
+            };
+            Err(anyhow::anyhow!(
+                "{}: not a valid OMPage {} document: {error}{detail}",
+                path.display(),
+                encoding_label(encoding)
+            ))
+        }
+    }
+}
+
+/// Name the offending block(s) when the reader rejects a raw document, so the error is a fix
+/// instruction rather than a codec dump. Unknown block types are tolerated by the reader and are
+/// reported later by [`page_issues`] on the decoded page.
+fn page_parse_diagnostics(bytes: &[u8], encoding: PageEncoding) -> Vec<String> {
+    let value = match encoding {
+        PageEncoding::Json => serde_json::from_slice::<Value>(bytes).ok(),
+        PageEncoding::Cbor => cbor_from_bytes::<Value>(bytes).ok(),
+    };
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut diagnostics = Vec::new();
+    if let Some(version) = value.get("v").and_then(Value::as_u64)
+        && version != 1
+    {
+        diagnostics.push(format!(
+            "document format v{version} is not supported (this app implements v1); refusing to guess"
+        ));
+        return diagnostics;
+    }
+    let Some(blocks) = value.get("blocks").and_then(Value::as_array) else {
+        diagnostics.push("document has no blocks array".to_string());
+        return diagnostics;
+    };
+    if blocks.len() > limits::MAX_BLOCKS_PER_PAGE {
+        diagnostics.push(format!(
+            "page has {} blocks, over the limit of {}",
+            blocks.len(),
+            limits::MAX_BLOCKS_PER_PAGE
+        ));
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        let single = json!({ "v": 1, "blocks": [block] });
+        let encoded = match encoding {
+            PageEncoding::Json => serde_json::to_vec(&single).ok(),
+            PageEncoding::Cbor => Some(cbor_bytes(&single)),
+        };
+        let Some(encoded) = encoded else {
+            continue;
+        };
+        match Page::decode(&encoded, encoding) {
+            Ok(page) => {
+                let kind = page
+                    .blocks
+                    .first()
+                    .map(block_type_name)
+                    .or_else(|| block.get("type").and_then(Value::as_str))
+                    .unwrap_or("unknown");
+                for issue in page.blocks.first().map(block_issues).unwrap_or_default() {
+                    diagnostics.push(format!("block {index} ({kind}): {issue}"));
+                }
+            }
+            Err(error) => {
+                let kind = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                diagnostics.push(format!(
+                    "block {index} ({kind}): {error}; limits: {}",
+                    limits_hint(kind)
+                ));
+            }
+        }
+    }
+    diagnostics
+}
+
+fn limits_hint(kind: &str) -> &'static str {
+    match kind {
+        "heading" => "level 1–4, text ≤ 120 characters",
+        "paragraph" => "text ≤ 1000 characters",
+        "list" => "≤ 20 items, each ≤ 200 characters",
+        "quote" => "text ≤ 1000 characters, attribution ≤ 80",
+        "code" => "text ≤ 2000 characters, lang ≤ 16",
+        "table" => "2–4 columns, 1–16 rows, each cell ≤ 120 characters",
+        "image" => "v0.8 rejects image blocks (v0.9 deliverable), alt ≤ 160 characters",
+        "link" => "text ≤ 80 characters; target must be a same-site path or om:// address",
+        "divider" => "no fields",
+        "callout" => "title ≤ 80 characters, text ≤ 500",
+        _ => "unknown block types cannot be packed; use a v1 block type",
+    }
+}
+
+/// One page built from authoring JSON, with its canonical bytes and content address.
+struct BuiltPage {
+    path: String,
+    title: String,
+    source: PathBuf,
+    bytes: Vec<u8>,
+    block: BlockId,
+}
+
+fn build_site_from_descriptor(
+    dir: &Path,
+    identity: Option<&Identity>,
+) -> Result<(
+    SiteDescriptor,
+    Vec<BuiltPage>,
+    ManifestBody,
+    Option<ManifestEnvelope>,
+)> {
+    let descriptor = load_site_descriptor(dir)?;
+    let signing_identity = identity
+        .cloned()
+        .or_else(|| descriptor.test_key.as_ref().map(Identity::from_seed));
+    // Validation does not need a key: a descriptor without one gets a placeholder site key and
+    // no envelope, and the caller reports that the manifest cannot be signed/verified offline.
+    let site = signing_identity
+        .as_ref()
+        .map(SiteKey::from_identity)
+        .unwrap_or_else(|| SiteKey::from_bytes([0u8; 32]));
+    let index = PagePath::parse(&descriptor.index).with_context(|| {
+        format!(
+            "{}: invalid index page path",
+            dir.join("site.json").display()
+        )
+    })?;
+
+    if descriptor.pages.len() > limits::MAX_PAGES_PER_SITE {
+        bail!(
+            "{}: {} pages, over the limit of {} pages per site",
+            dir.join("site.json").display(),
+            descriptor.pages.len(),
+            limits::MAX_PAGES_PER_SITE
+        );
+    }
+
+    let mut pages = Vec::with_capacity(descriptor.pages.len());
+    let mut entries = Vec::with_capacity(descriptor.pages.len());
+    for (index_in_list, descriptor_page) in descriptor.pages.iter().enumerate() {
+        let page_path = PagePath::parse(&descriptor_page.path).with_context(|| {
+            format!(
+                "{}: pages[{index_in_list}] has an invalid path",
+                dir.join("site.json").display()
+            )
+        })?;
+        let source = safe_join(dir, &descriptor_page.file).with_context(|| {
+            format!(
+                "{}: pages[{index_in_list}].file must be a relative path inside the site directory",
+                dir.join("site.json").display()
+            )
+        })?;
+        let bytes = std::fs::read(&source)
+            .with_context(|| format!("reading authoring page {}", source.display()))?;
+        let document = parse_standalone_page(&source, &bytes)?;
+        report_page_issues(&source, &document)?;
+        let block_bytes = document
+            .to_cbor()
+            .with_context(|| format!("encoding page {} as canonical CBOR", source.display()))?;
+        let block = block_id(&block_bytes);
+        entries.push(PageEntry {
+            path: page_path,
+            title: descriptor_page.title.clone(),
+            block,
+            size: u32::try_from(block_bytes.len()).with_context(|| {
+                format!(
+                    "{}: page is larger than 4 GiB (impossible under the schema limits)",
+                    source.display()
+                )
+            })?,
+        });
+        pages.push(BuiltPage {
+            path: descriptor_page.path.clone(),
+            title: descriptor_page.title.clone(),
+            source,
+            bytes: block_bytes,
+            block,
+        });
+    }
+
+    let mut manifest = ManifestBody::new(
+        site,
+        descriptor.version,
+        descriptor.updated_ms,
+        index,
+        entries,
+    );
+    if let Some(channel) = descriptor.channel {
+        manifest.channel = Some(ChannelHint::from_bytes(channel));
+    }
+    manifest
+        .validate()
+        .with_context(|| format!("{}: invalid manifest", dir.join("site.json").display()))?;
+    for page in &pages {
+        let document = Page::from_cbor(&page.bytes)
+            .with_context(|| format!("re-reading packed page {}", page.source.display()))?;
+        validate_v08_pack(&document, &manifest)
+            .with_context(|| format!("{}: not packable in v0.8", page.source.display()))?;
+    }
+    let envelope = match signing_identity {
+        Some(identity) => Some(manifest.sign(&identity).with_context(|| {
+            format!("signing the manifest with the site key {}", site.to_hex())
+        })?),
+        None => None,
+    };
+    Ok((descriptor, pages, manifest, envelope))
+}
+
+fn load_site_descriptor(dir: &Path) -> Result<SiteDescriptor> {
+    let path = dir.join("site.json");
+    let text = std::fs::read(&path).with_context(|| {
+        format!(
+            "reading {} (a site directory needs a site.json authoring descriptor)",
+            path.display()
+        )
+    })?;
+    let value: Value = serde_json::from_slice(&text)
+        .with_context(|| format!("{}: invalid JSON", path.display()))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("{}: expected a JSON object", path.display()))?;
+    let version = descriptor_u64(object, "version", &path)?;
+    let updated_ms = descriptor_u64(object, "updated_ms", &path)?;
+    let index = descriptor_string(object, "index", &path)?;
+    if object
+        .get("assets")
+        .and_then(Value::as_array)
+        .is_some_and(|assets| !assets.is_empty())
+    {
+        bail!(
+            "{}: v0.8 manifests carry an empty asset list; remove the descriptor assets or \
+             wait for the v0.9 image tiers",
+            path.display()
+        );
+    }
+    let pages_value = object
+        .get("pages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("{}: missing a pages array", path.display()))?;
+    let mut pages = Vec::with_capacity(pages_value.len());
+    for (index_in_list, page) in pages_value.iter().enumerate() {
+        let page = page.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: pages[{index_in_list}] must be a JSON object",
+                path.display()
+            )
+        })?;
+        pages.push(SitePageDescriptor {
+            path: descriptor_string(page, "path", &path)?,
+            title: descriptor_string(page, "title", &path)?,
+            file: descriptor_string(page, "file", &path)?,
+        });
+    }
+
+    let test_key = match object.get("test_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(test_key)) => {
+            let seed_hex = test_key
+                .get("seed_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{}: test_key.seed_hex must be a hex string", path.display())
+                })?;
+            let seed = hex_decode(seed_hex).with_context(|| {
+                format!("{}: test_key.seed_hex is not hexadecimal", path.display())
+            })?;
+            let seed: [u8; 32] = seed.try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "{}: test_key.seed_hex must be 32 bytes (64 hex characters)",
+                    path.display()
+                )
+            })?;
+            Some(seed)
+        }
+        Some(_) => {
+            return Err(anyhow::anyhow!(
+                "{}: test_key must be a JSON object with seed_hex",
+                path.display()
+            ));
+        }
+    };
+    let test_key_warning = object
+        .get("test_key")
+        .and_then(Value::as_object)
+        .and_then(|test_key| test_key.get("warning"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let channel = match object.get("channel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(hex)) => {
+            let bytes = hex_decode(hex).with_context(|| {
+                format!("{}: channel must be 16 hex characters", path.display())
+            })?;
+            Some(bytes.try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "{}: channel must be an 8-byte channel id (16 hex characters)",
+                    path.display()
+                )
+            })?)
+        }
+        Some(_) => {
+            return Err(anyhow::anyhow!(
+                "{}: channel must be a 16-character hex string",
+                path.display()
+            ));
+        }
+    };
+    Ok(SiteDescriptor {
+        version,
+        updated_ms,
+        index,
+        channel,
+        test_key,
+        test_key_warning,
+        pages,
+    })
+}
+
+fn descriptor_u64(object: &serde_json::Map<String, Value>, key: &str, path: &Path) -> Result<u64> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("{}: {key} must be a non-negative integer", path.display()))
+}
+
+fn descriptor_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<String> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{}: {key} must be a string", path.display()))
+}
+
+/// Resolve a descriptor-relative path, refusing absolute paths and `..` traversal.
+fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute()
+        || candidate.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        bail!("path '{relative}' must stay inside the site directory");
+    }
+    Ok(base.join(candidate))
+}
+
+fn pages_pack(site_dir: &Path, out: &Path, profile_name: &str, region_name: &str) -> Result<u8> {
+    if !site_dir.is_dir() {
+        bail!(
+            "{}: site directory does not exist (expected site.json and its page files)",
+            site_dir.display()
+        );
+    }
+    let (profile, region) = page_profile(profile_name, region_name)?;
+    let cap = util::max_attachment_bytes(profile, region);
+    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None)?;
+    let Some(envelope) = envelope else {
+        bail!(
+            "{}: site.json has no test_key.seed_hex. The v0.8 contract makes the bridge node \
+             identity the authoring key but exposes no offline identity/sign API, and defines no \
+             --identity/--key-file flag. Signing for production is a contract gap; use the \
+             checked-in TEST-ONLY fixture key or ask the owner to define the key flow.",
+            site_dir.join("site.json").display()
+        );
+    };
+    if !descriptor
+        .test_key_warning
+        .as_deref()
+        .unwrap_or("")
+        .contains("TEST")
+    {
+        bail!(
+            "{}: test_key.warning must contain \"TEST\". Offline signing is limited to the \
+             documented TEST-ONLY fixture key; the bridge node identity is not exposed to this \
+             command, so a production seed must not be smuggled in through site.json.",
+            site_dir.join("site.json").display()
+        );
+    }
+
+    for page in &pages {
+        if page.bytes.len() > cap {
+            bail!(
+                "{}: page '{}' is {} B, over the {} B transport cap for profile {} in {}; \
+                 trim the page, remove blocks, or pack for a faster profile",
+                page.source.display(),
+                page.path,
+                page.bytes.len(),
+                cap,
+                profile.name,
+                region.name
+            );
+        }
+    }
+    if envelope.size() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
+        bail!(
+            "manifest envelope is {} B, over the hard limit of {} B; remove or shorten page \
+             titles/paths",
+            envelope.size(),
+            limits::MAX_MANIFEST_ENVELOPE_BYTES
+        );
+    }
+
+    let manifest_bytes = envelope.to_bytes();
+    let mut seen = std::collections::HashSet::new();
+    let mut block_values = Vec::with_capacity(pages.len());
+    for page in &pages {
+        if !seen.insert(page.block) {
+            continue;
+        }
+        block_values.push(json!({
+            "block": page.block.to_hex(),
+            "mime": MIME_PAGE_CBOR,
+            "size": page.bytes.len(),
+            "bytes": hex_encode(&page.bytes),
+        }));
+    }
+    let bundle = json!({
+        "v": BUNDLE_FORMAT_VERSION,
+        "kind": "openmesh-page-bundle",
+        "site": manifest.site.to_hex(),
+        "version": manifest.version,
+        "profile": profile.name,
+        "manifest": hex_encode(&manifest_bytes),
+        "blocks": block_values,
+    });
+    let bundle_bytes = cbor_bytes(&bundle);
+    std::fs::write(out, &bundle_bytes)
+        .with_context(|| format!("writing bundle {}", out.display()))?;
+
+    println!(
+        "packed site {} v{} ({} page(s), index '{}') for {} / {}",
+        manifest.site.to_hex(),
+        manifest.version,
+        manifest.pages.len(),
+        manifest.index,
+        profile.name,
+        region.name
+    );
+    println!(
+        "manifest body {} B, envelope {} B ({}), target ≤ {} B",
+        manifest.canonical_bytes().len(),
+        envelope.size(),
+        envelope.envelope_id().to_hex(),
+        limits::MANIFEST_TARGET_BYTES
+    );
+    for page in &pages {
+        println!(
+            "  {:<12} {:>6}  {}  {}",
+            page.path,
+            util::format_bytes(page.bytes.len()),
+            page.block.to_hex(),
+            page.title
+        );
+    }
+    println!(
+        "bundle {} ({}), id {} -> {}",
+        util::format_bytes(bundle_bytes.len()),
+        MIME_PAGE_BUNDLE_CBOR,
+        block_id(&bundle_bytes).to_hex(),
+        out.display()
+    );
+    if descriptor.test_key_warning.is_some() || descriptor.test_key.is_some() {
+        eprintln!(
+            "warning: this bundle was signed with the TEST-ONLY key from site.json; never use it \
+             for a real site"
+        );
+    }
+    Ok(0)
+}
+
+fn validate_packed_site(dir: &Path, cap: Option<usize>) -> Result<Vec<String>> {
+    let envelope_path = dir.join("manifest-envelope.cbor");
+    let envelope_bytes = std::fs::read(&envelope_path)
+        .with_context(|| format!("reading {}", envelope_path.display()))?;
+    let envelope = ManifestEnvelope::from_bytes(&envelope_bytes)
+        .with_context(|| format!("{}: not a manifest envelope", envelope_path.display()))?;
+    let body: ManifestBody = cbor_from_bytes(&envelope.body).with_context(|| {
+        format!(
+            "{}: manifest body is not valid CBOR",
+            envelope_path.display()
+        )
+    })?;
+    let verified = verify_manifest(&envelope_bytes, &body.site).with_context(|| {
+        format!(
+            "{}: manifest signature/body check failed",
+            envelope_path.display()
+        )
+    })?;
+    if !verified.body.assets.is_empty() {
+        bail!(
+            "{}: v0.8 manifests carry an empty asset list, found {} asset(s)",
+            envelope_path.display(),
+            verified.body.assets.len()
+        );
+    }
+
+    let expected_path = dir.join("expected.json");
+    if expected_path.is_file() {
+        let expected: Value = serde_json::from_slice(
+            &std::fs::read(&expected_path)
+                .with_context(|| format!("reading {}", expected_path.display()))?,
+        )
+        .with_context(|| format!("{}: invalid JSON", expected_path.display()))?;
+        check_expected_manifest(
+            &expected,
+            &verified.body,
+            &verified.body_bytes,
+            &envelope_bytes,
+            &expected_path,
+        )?;
+    }
+
+    let mut lines = Vec::new();
+    for page in &verified.body.pages {
+        let block_path = dir.join("blocks").join(format!("{}.cbor", page.path));
+        let block_bytes = std::fs::read(&block_path).with_context(|| {
+            format!(
+                "{}: manifest references page '{}' but its block file is missing",
+                block_path.display(),
+                page.path
+            )
+        })?;
+        verify_block(&block_bytes, &page.block).with_context(|| {
+            format!(
+                "{}: bytes do not match the manifest block {} for page '{}'",
+                block_path.display(),
+                page.block.to_hex(),
+                page.path
+            )
+        })?;
+        if block_bytes.len() != page.size as usize {
+            bail!(
+                "{}: block is {} B but the manifest records {} B for page '{}'",
+                block_path.display(),
+                block_bytes.len(),
+                page.size,
+                page.path
+            );
+        }
+        if let Some(cap) = cap
+            && block_bytes.len() > cap
+        {
+            bail!(
+                "{}: block is {} B, over the transport cap of {} B for this profile; trim the \
+                 page or choose a faster profile",
+                block_path.display(),
+                block_bytes.len(),
+                cap
+            );
+        }
+        let document = Page::from_cbor(&block_bytes).with_context(|| {
+            format!(
+                "{}: not a canonical-CBOR OMPage document",
+                block_path.display()
+            )
+        })?;
+        let issues = page_issues(&document);
+        if !issues.is_empty() {
+            bail!(
+                "{}: {} problem(s)\n  {}",
+                block_path.display(),
+                issues.len(),
+                issues.join("\n  ")
+            );
+        }
+        validate_v08_pack(&document, &verified.body)
+            .with_context(|| format!("{}: not a v0.8 page block", block_path.display()))?;
+        lines.push(format!(
+            "  {:<12} {:>6}  {}  {}",
+            page.path,
+            util::format_bytes(block_bytes.len()),
+            page.block.to_hex(),
+            page.title
+        ));
+    }
+    lines.insert(
+        0,
+        format!(
+            "packed site: site {} v{}, index '{}', {} page(s), manifest {} B",
+            verified.body.site.to_hex(),
+            verified.body.version,
+            verified.body.index,
+            verified.body.pages.len(),
+            envelope_bytes.len()
+        ),
+    );
+    Ok(lines)
+}
+
+fn check_expected_manifest(
+    expected: &Value,
+    body: &ManifestBody,
+    body_bytes: &[u8],
+    envelope_bytes: &[u8],
+    path: &Path,
+) -> Result<()> {
+    let expected_site = expected.get("site").and_then(Value::as_str);
+    if let Some(site) = expected_site
+        && site != body.site.to_hex()
+    {
+        bail!(
+            "{}: site {} does not match the signed manifest site {}",
+            path.display(),
+            site,
+            body.site.to_hex()
+        );
+    }
+    if let Some(version) = expected.get("version").and_then(Value::as_u64)
+        && version != body.version
+    {
+        bail!(
+            "{}: version {} does not match the signed manifest version {}",
+            path.display(),
+            version,
+            body.version
+        );
+    }
+    if let Some(index) = expected.get("index").and_then(Value::as_str)
+        && index != body.index.as_str()
+    {
+        bail!(
+            "{}: index '{}' does not match the signed manifest index '{}'",
+            path.display(),
+            index,
+            body.index
+        );
+    }
+    if let Some(size) = expected
+        .get("manifest_envelope_size")
+        .and_then(Value::as_u64)
+        && size as usize != envelope_bytes.len()
+    {
+        bail!(
+            "{}: manifest_envelope_size {} does not match {} B",
+            path.display(),
+            size,
+            envelope_bytes.len()
+        );
+    }
+    if let Some(hash) = expected
+        .get("manifest_envelope_sha256")
+        .and_then(Value::as_str)
+        && hash != block_id(envelope_bytes).to_hex()
+    {
+        bail!(
+            "{}: manifest_envelope_sha256 {} does not match {}",
+            path.display(),
+            hash,
+            block_id(envelope_bytes).to_hex()
+        );
+    }
+    if let Some(hash) = expected.get("manifest_body_sha256").and_then(Value::as_str)
+        && hash != block_id(body_bytes).to_hex()
+    {
+        bail!(
+            "{}: manifest_body_sha256 {} does not match {}",
+            path.display(),
+            hash,
+            block_id(body_bytes).to_hex()
+        );
+    }
+    if let Some(expected_pages) = expected.get("pages").and_then(Value::as_array) {
+        if expected_pages.len() != body.pages.len() {
+            bail!(
+                "{}: expected {} page(s), manifest has {}",
+                path.display(),
+                expected_pages.len(),
+                body.pages.len()
+            );
+        }
+        for (index, expected_page) in expected_pages.iter().enumerate() {
+            let Some(entry) = body.pages.get(index) else {
+                continue;
+            };
+            if let Some(expected_path) = expected_page.get("path").and_then(Value::as_str)
+                && expected_path != entry.path.as_str()
+            {
+                bail!(
+                    "{}: pages[{index}].path '{}' does not match manifest '{}'",
+                    path.display(),
+                    expected_path,
+                    entry.path
+                );
+            }
+            if let Some(expected_block) = expected_page.get("block").and_then(Value::as_str)
+                && expected_block != entry.block.to_hex()
+            {
+                bail!(
+                    "{}: pages[{index}].block '{}' does not match manifest '{}'",
+                    path.display(),
+                    expected_block,
+                    entry.block.to_hex()
+                );
+            }
+            if let Some(expected_size) = expected_page.get("size").and_then(Value::as_u64)
+                && expected_size != entry.size as u64
+            {
+                bail!(
+                    "{}: pages[{index}].size {} does not match manifest {}",
+                    path.display(),
+                    expected_size,
+                    entry.size
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn looks_like_bundle(value: &Value) -> bool {
+    value.get("v").is_some()
+        && value.get("manifest").and_then(Value::as_str).is_some()
+        && value.get("blocks").and_then(Value::as_array).is_some()
+}
+
+fn try_parse_bundle_value(bytes: &[u8]) -> Option<Value> {
+    let first = bytes.iter().find(|byte| !byte.is_ascii_whitespace())?;
+    let value = if *first == b'{' {
+        serde_json::from_slice::<Value>(bytes).ok()?
+    } else {
+        cbor_from_bytes::<Value>(bytes).ok()?
+    };
+    looks_like_bundle(&value).then_some(value)
+}
+
+fn validate_bundle_value(value: &Value, cap: Option<usize>) -> Result<LoadedBundle> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("bundle must be a CBOR/JSON map"))?;
+    let version = object
+        .get("v")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("bundle is missing an integer v"))?;
+    if version != BUNDLE_FORMAT_VERSION {
+        bail!("unsupported bundle format v{version} (this CLI writes v{BUNDLE_FORMAT_VERSION})");
+    }
+    let manifest_hex = object
+        .get("manifest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bundle is missing a manifest hex string"))?;
+    let manifest_bytes = hex_decode(manifest_hex).context("bundle manifest is not hex")?;
+    let envelope = ManifestEnvelope::from_bytes(&manifest_bytes)
+        .context("bundle manifest is not a valid manifest envelope")?;
+    let body: ManifestBody =
+        cbor_from_bytes(&envelope.body).context("bundle manifest body is not valid CBOR")?;
+    let verified = verify_manifest(&manifest_bytes, &body.site)
+        .context("bundle manifest signature/body check failed")?;
+    if let Some(site) = object.get("site").and_then(Value::as_str)
+        && site != verified.body.site.to_hex()
+    {
+        bail!(
+            "bundle site '{site}' does not match the signed manifest site {}",
+            verified.body.site.to_hex()
+        );
+    }
+    if let Some(version) = object.get("version").and_then(Value::as_u64)
+        && version != verified.body.version
+    {
+        bail!(
+            "bundle version {version} does not match the signed manifest version {}",
+            verified.body.version
+        );
+    }
+    let profile = object
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let block_values = object
+        .get("blocks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("bundle is missing a blocks array"))?;
+    let mut blocks = Vec::with_capacity(block_values.len());
+    let mut seen = std::collections::HashSet::new();
+    for (index, block) in block_values.iter().enumerate() {
+        let block = block
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("bundle blocks[{index}] must be an object"))?;
+        let block_hex = block
+            .get("block")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("bundle blocks[{index}].block must be hex"))?;
+        let expected = BlockId::from_hex(block_hex)
+            .with_context(|| format!("bundle blocks[{index}].block is not a block id"))?;
+        let mime = block
+            .get("mime")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("bundle blocks[{index}].mime must be a string"))?
+            .to_owned();
+        let bytes_hex = block
+            .get("bytes")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("bundle blocks[{index}].bytes must be hex"))?;
+        let bytes = hex_decode(bytes_hex)
+            .with_context(|| format!("bundle blocks[{index}].bytes is not hex"))?;
+        if !seen.insert(expected) {
+            bail!(
+                "bundle blocks[{index}] duplicates block {}; each content address must appear once",
+                expected.to_hex()
+            );
+        }
+        if block_id(&bytes) != expected {
+            bail!(
+                "bundle blocks[{index}]: bytes hash to {}, not {}",
+                block_id(&bytes).to_hex(),
+                expected.to_hex()
+            );
+        }
+        if let Some(size) = block.get("size").and_then(Value::as_u64)
+            && size != bytes.len() as u64
+        {
+            bail!(
+                "bundle blocks[{index}]: size {size} does not match {} B",
+                bytes.len()
+            );
+        }
+        blocks.push(BundleBlock {
+            block: expected,
+            mime,
+            bytes,
+        });
+    }
+
+    let mut referenced = std::collections::HashSet::new();
+    for page in &verified.body.pages {
+        referenced.insert(page.block);
+        let block = blocks
+            .iter()
+            .find(|block| block.block == page.block)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "manifest references page '{}' block {} but the bundle does not contain it",
+                    page.path,
+                    page.block.to_hex()
+                )
+            })?;
+        if let Some(cap) = cap
+            && block.bytes.len() > cap
+        {
+            bail!(
+                "page '{}' block is {} B, over the transport cap of {} B for this profile",
+                page.path,
+                block.bytes.len(),
+                cap
+            );
+        }
+        let encoding = PageEncoding::from_mime(&block.mime).with_context(|| {
+            format!(
+                "page '{}' block has MIME '{}', expected {} or {}",
+                page.path,
+                block.mime,
+                PageEncoding::Cbor.mime(),
+                PageEncoding::Json.mime()
+            )
+        })?;
+        let document = Page::decode(&block.bytes, encoding).with_context(|| {
+            format!(
+                "page '{}' block does not decode as {}",
+                page.path,
+                encoding_label(encoding)
+            )
+        })?;
+        let issues = page_issues(&document);
+        if !issues.is_empty() {
+            bail!(
+                "page '{}' has {} problem(s)\n  {}",
+                page.path,
+                issues.len(),
+                issues.join("\n  ")
+            );
+        }
+        validate_v08_pack(&document, &verified.body)
+            .with_context(|| format!("page '{}' is not a v0.8 page block", page.path))?;
+    }
+    for asset in &verified.body.assets {
+        referenced.insert(asset.block);
+        let block = blocks
+            .iter()
+            .find(|block| block.block == asset.block)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "manifest references asset block {} but the bundle does not contain it",
+                    asset.block.to_hex()
+                )
+            })?;
+        if block.mime != asset.mime {
+            bail!(
+                "asset block {} MIME '{}' does not match the manifest '{}'",
+                asset.block.to_hex(),
+                block.mime,
+                asset.mime
+            );
+        }
+    }
+    if let Some(extra) = blocks
+        .iter()
+        .find(|block| !referenced.contains(&block.block))
+    {
+        bail!(
+            "bundle contains unreferenced block {}; a bundle carries only manifest-referenced \
+             blocks",
+            extra.block.to_hex()
+        );
+    }
+
+    Ok(LoadedBundle {
+        manifest_bytes,
+        body: verified.body,
+        blocks,
+        profile,
+    })
+}
+
+async fn pages_publish(cli: &Cli, bundle_path: &Path, yes: bool) -> Result<u8> {
+    let bundle_bytes = std::fs::read(bundle_path)
+        .with_context(|| format!("reading bundle {}", bundle_path.display()))?;
+    let value = try_parse_bundle_value(&bundle_bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}: not an .ompb bundle written by `openmesh-cli pages pack`",
+            bundle_path.display()
+        )
+    })?;
+    let bundle = validate_bundle_value(&value, None).with_context(|| {
+        format!(
+            "{}: refusing to publish an invalid bundle",
+            bundle_path.display()
+        )
+    })?;
+    let token = resolve_token(cli)?;
+    if !yes {
+        confirm_action(&format!(
+            "Publish site {} v{} ({} page(s), {}) to {}?",
+            bundle.body.site.to_hex(),
+            bundle.body.version,
+            bundle.body.pages.len(),
+            util::format_bytes(bundle_bytes.len()),
+            api_base(cli)
+        ))?;
+    }
+    // The bridge's `POST /api/pages/publish` contract is JSON: base64 envelope plus a map of
+    // block id -> base64 bytes, with an explicit confirm flag (docs/design/pages.md §10.1).
+    let body = publish_request_body(&bundle);
+    let encoded_body = serde_json::to_vec(&body).context("encoding the publish request")?;
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let response = http_request(
+        "POST",
+        &api_base(cli),
+        "/api/pages/publish",
+        &token,
+        Some("application/json"),
+        &headers,
+        &encoded_body,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(publish_error(response.status, &response, &token));
+    }
+    let value = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        let local_site = bundle.body.site.to_hex();
+        let site = value
+            .get("site")
+            .and_then(Value::as_str)
+            .unwrap_or(&local_site);
+        let version = value
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or(bundle.body.version);
+        let pages = value
+            .get("pages")
+            .and_then(Value::as_u64)
+            .unwrap_or(bundle.body.pages.len() as u64);
+        let blocks = value
+            .get("blocks")
+            .and_then(Value::as_u64)
+            .unwrap_or(bundle.blocks.len() as u64);
+        let payload_bytes = value
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                (bundle.manifest_bytes.len()
+                    + bundle
+                        .blocks
+                        .iter()
+                        .map(|block| block.bytes.len())
+                        .sum::<usize>()) as u64
+            });
+        println!(
+            "published site {site} v{version}: {pages} page(s), {blocks} block(s), {} payload, {} request, profile {}",
+            util::format_bytes(payload_bytes as usize),
+            util::format_bytes(encoded_body.len()),
+            bundle.profile.as_deref().unwrap_or("not recorded")
+        );
+        if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
+            println!("bridge already had this exact version/body; nothing changed");
+        }
+        if let Some(evicted) = value.get("evicted").and_then(Value::as_u64)
+            && evicted > 0
+        {
+            println!("evicted {evicted} older site(s) to make room");
+        }
+        if let Some(ignored) = value.get("ignored_blocks").and_then(Value::as_array)
+            && !ignored.is_empty()
+        {
+            println!(
+                "warning: the bridge ignored {} unreferenced block(s)",
+                ignored.len()
+            );
+        }
+        if let Some(array) = value.get("page_list").and_then(Value::as_array)
+            && !array.is_empty()
+        {
+            for page in array {
+                if let Some(path) = page.get("path").and_then(Value::as_str) {
+                    println!("  {path}");
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Shape the documented JSON publish request: confirm plus base64 manifest/blocks.
+///
+/// `public` and `pinned` default to true on the bridge; sending them explicitly documents that a
+/// CLI-published site is a public, locally authored site (eligible for flow-C serving).
+fn publish_request_body(bundle: &LoadedBundle) -> Value {
+    let blocks = bundle
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.block.to_hex(),
+                Value::String(base64_encode(&block.bytes)),
+            )
+        })
+        .collect::<serde_json::Map<String, Value>>();
+    json!({
+        "confirm": true,
+        "manifest": base64_encode(&bundle.manifest_bytes),
+        "blocks": blocks,
+        "public": true,
+        "pinned": true,
+    })
+}
+
+/// Translate a non-2xx publish response into an actionable error. The bearer token never appears
+/// in the message: only the server's own error/message field is echoed.
+fn publish_error(status: u16, response: &HttpResponse, token: &str) -> anyhow::Error {
+    let detail = redact_secret(&bridge_error_detail(response), token);
+    let hint = match status {
+        400 => "the bridge rejected the bundle request as malformed",
+        401 => {
+            "authentication failed; pass --token/--token-file or set OPENMESH_TOKEN \
+                (the token is never printed)"
+        }
+        404 | 405 => "this bridge has no pages publish endpoint (v0.8 pages support is missing)",
+        409 => {
+            "the bridge has a newer or different manifest version for this site key; bump \
+                site.json version, repack, and publish again"
+        }
+        413 => "the bundle is larger than the bridge page-store quota or request limit",
+        422 => "the bundle failed the bridge's signature/block verification or v0.8 pack rules",
+        _ => "the bridge returned an unexpected error",
+    };
+    if detail.is_empty() {
+        anyhow::anyhow!("publish failed with HTTP {status}: {hint}")
+    } else {
+        anyhow::anyhow!("publish failed with HTTP {status}: {hint}\nbridge said: {detail}")
+    }
+}
+
+fn bridge_error_detail(response: &HttpResponse) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(&response.body) else {
+        return String::from_utf8_lossy(&response.body).trim().to_string();
+    };
+    value
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Never echo a bearer token, even if a misbehaving bridge reflects it in an error body.
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
+async fn pages_browse(cli: &Cli, address: &str) -> Result<u8> {
+    let address = PageAddress::parse(address).with_context(|| {
+        format!(
+            "'{address}' is not a canonical mesh address; use om://<64-hex-site-key>/<page-path>"
+        )
+    })?;
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let site_path = format!("/api/pages/sites/{}", address.site.to_hex());
+    let metadata_response = http_request("GET", &base, &site_path, &token, None, &[], &[]).await?;
+    if !(200..300).contains(&metadata_response.status) {
+        let detail = redact_secret(&bridge_error_detail(&metadata_response), &token);
+        if metadata_response.status == 404 {
+            bail!(
+                "site {} is not cached on this bridge. The v0.8 CLI has no peer-fetch flag; \
+                 open the address from a node or web client that can fetch it explicitly, \
+                 then browse it again. Bridge said: {detail}",
+                address.site.short_hex()
+            );
+        }
+        if metadata_response.status == 401 {
+            bail!(
+                "authentication failed while reading the site (401); check --token/--token-file \
+                 or OPENMESH_TOKEN. The token is never printed."
+            );
+        }
+        bail!(
+            "bridge could not describe site {} (HTTP {}): {detail}",
+            address.site.short_hex(),
+            metadata_response.status
+        );
+    }
+    let metadata: Value = serde_json::from_slice(&metadata_response.body)
+        .context("bridge site response is not valid JSON")?;
+    // `SiteDetail` has a string `site` key; only unwrap a nested object wrapper.
+    let site_object = metadata
+        .get("site")
+        .filter(|value| value.is_object())
+        .unwrap_or(&metadata);
+    let index = site_object
+        .get("index")
+        .and_then(Value::as_str)
+        .unwrap_or("index");
+    let page_path = match &address.path {
+        Some(path) => path.clone(),
+        None => PagePath::parse(index)
+            .with_context(|| format!("bridge reported an invalid index path '{index}'"))?,
+    };
+    let page_label = page_path.as_str();
+    let page_request = format!(
+        "/api/pages/sites/{}/page?path={}",
+        address.site.to_hex(),
+        page_label
+    );
+    let response = http_request("GET", &base, &page_request, &token, None, &[], &[]).await?;
+    if !(200..300).contains(&response.status) {
+        let detail = redact_secret(&bridge_error_detail(&response), &token);
+        bail!(
+            "bridge could not serve page '{page_label}' for site {} (HTTP {}): {detail}\n\
+             The page may not be cached; open it from a node that has it or ask the bridge to \
+             fetch it explicitly.",
+            address.site.short_hex(),
+            response.status
+        );
+    }
+    let page = decode_page_response(&response)
+        .with_context(|| format!("decoding page '{page_label}' from the bridge"))?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&page)?);
+        return Ok(0);
+    }
+    let version = site_object
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached = site_object
+        .get("cached")
+        .and_then(Value::as_bool)
+        .or_else(|| metadata.get("cached").and_then(Value::as_bool));
+    let title = site_object
+        .get("pages")
+        .and_then(Value::as_array)
+        .and_then(|pages| {
+            pages.iter().find_map(|page| {
+                (page.get("path").and_then(Value::as_str) == Some(page_label))
+                    .then(|| page.get("title").and_then(Value::as_str))
+                    .flatten()
+            })
+        });
+    println!(
+        "From site {} · verified by bridge{} · page '{page_label}'{}",
+        address.site.short_hex(),
+        if version > 0 {
+            format!(" · v{version}")
+        } else {
+            String::new()
+        },
+        match cached {
+            Some(true) => " · from cache (0 airtime)",
+            Some(false) => " · fetched now",
+            None => "",
+        }
+    );
+    if let Some(title) = title {
+        println!("{title}");
+    }
+    println!();
+    print!("{}", render_page(&page, 80));
+    Ok(0)
+}
+
+fn decode_page_response(response: &HttpResponse) -> Result<Page> {
+    let content_type = response.content_type.to_ascii_lowercase();
+    let first = response
+        .body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .copied();
+    if content_type.contains("json") || first == Some(b'{') {
+        let value: Value = serde_json::from_slice(&response.body)
+            .context("bridge page response is not valid JSON")?;
+        if let Some(error) = value.get("error") {
+            bail!("bridge error: {error}");
+        }
+        let candidate = value.get("page").unwrap_or(&value);
+        if candidate.get("v").is_some() && candidate.get("blocks").is_some() {
+            return Page::from_json(
+                &serde_json::to_vec(candidate).context("re-encoding page JSON")?,
+            )
+            .context("bridge page JSON is not an OMPage v1 document");
+        }
+        if candidate.get("blocks").is_some() {
+            let wrapped = json!({ "v": 1, "blocks": candidate.get("blocks") });
+            return Page::from_json(
+                &serde_json::to_vec(&wrapped).context("re-encoding page JSON")?,
+            )
+            .context("bridge page JSON is not an OMPage v1 document");
+        }
+        for key in ["data", "bytes", "cbor"] {
+            if let Some(encoded) = candidate.get(key) {
+                if let Some(text) = encoded.as_str() {
+                    let bytes = decode_base64_or_hex(text)
+                        .with_context(|| format!("bridge page field '{key}' is not base64/hex"))?;
+                    return page_from_encoded_bytes(&bytes);
+                }
+                if let Some(array) = encoded.as_array() {
+                    let bytes = array
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_u64()
+                                .and_then(|value| u8::try_from(value).ok())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "bridge page field '{key}' must be an array of bytes"
+                                    )
+                                })
+                        })
+                        .collect::<Result<Vec<u8>>>()?;
+                    return page_from_encoded_bytes(&bytes);
+                }
+            }
+        }
+        bail!(
+            "bridge page response has no v/blocks object, page wrapper or data/bytes field; \
+             the pages REST response shape is not defined by the v0.8 contract"
+        );
+    }
+    page_from_encoded_bytes(&response.body)
+}
+
+fn page_from_encoded_bytes(bytes: &[u8]) -> Result<Page> {
+    let first = bytes.iter().find(|byte| !byte.is_ascii_whitespace());
+    if first == Some(&b'{') {
+        Page::from_json(bytes).context("encoded page is not valid OMPage JSON")
+    } else {
+        Page::from_cbor(bytes).context("encoded page is not valid canonical-CBOR OMPage")
+    }
+}
+
+async fn pages_sites(cli: &Cli) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    let value = http_json("GET", &api_base(cli), "/api/pages/sites", &token, None).await?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    let sites = value
+        .get("sites")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if sites.is_empty() {
+        println!("no sites in the bridge page store");
+        println!(
+            "Publish one with: openmesh-cli pages publish <bundle> --yes (after `pages pack`)"
+        );
+        return Ok(0);
+    }
+    println!(
+        "{:<64}  {:>7}  {:>5}  {:>10}  updated_ms",
+        "site key", "version", "pages", "bytes"
+    );
+    for site in sites {
+        let key = site
+            .get("site")
+            .or_else(|| site.get("site_key"))
+            .or_else(|| site.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let version = site.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let pages = site
+            .get("pages")
+            .and_then(Value::as_array)
+            .map(|pages| pages.len() as u64)
+            .or_else(|| site.get("page_count").and_then(Value::as_u64))
+            .or_else(|| site.get("pages").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let bytes = site
+            .get("bytes")
+            .or_else(|| site.get("total_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let updated = site
+            .get("updated_ms")
+            .and_then(Value::as_u64)
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{key:<64}  {version:>7}  {pages:>5}  {:>10}  {updated}",
+            util::format_bytes(bytes as usize)
+        );
+    }
+    Ok(0)
+}
+
+async fn pages_cache_stats(cli: &Cli) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    let value = http_json("GET", &api_base(cli), "/api/pages/cache", &token, None).await?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    let cache = value.get("cache").unwrap_or(&value);
+    let field = |key: &str| cache.get(key).and_then(Value::as_u64).unwrap_or(0);
+    println!(
+        "page cache: {} in {} site(s) and {} block(s), {} eviction(s)",
+        util::format_bytes(field("bytes") as usize),
+        field("sites"),
+        field("blocks"),
+        field("evictions")
+    );
+    if let Some(quota) = cache
+        .get("max_bytes")
+        .or_else(|| cache.get("quota_bytes"))
+        .and_then(Value::as_u64)
+    {
+        println!("quota: {}", util::format_bytes(quota as usize));
+        if let Some(per_site) = cache.get("per_site_bytes").and_then(Value::as_u64) {
+            println!("per-site quota: {}", util::format_bytes(per_site as usize));
+        }
+    }
+    if let Some(manifest_bytes) = cache.get("manifest_bytes").and_then(Value::as_u64) {
+        println!(
+            "manifest envelopes: {}",
+            util::format_bytes(manifest_bytes as usize)
+        );
+    }
+    if let Some(private) = cache.get("cache_private").and_then(Value::as_bool) {
+        println!(
+            "private pages: {}",
+            if private {
+                "cached (opt-in)"
+            } else {
+                "session-only (default)"
+            }
+        );
+    }
+    Ok(0)
+}
+
+async fn pages_cache_clear(cli: &Cli, yes: bool) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    if !yes {
+        confirm_action("Delete every cached page and manifest from the bridge page store?")?;
+    }
+    let response = http_request(
+        "DELETE",
+        &api_base(cli),
+        "/api/pages/cache?confirm=true",
+        &token,
+        Some("application/json"),
+        &[("X-OpenMesh-Confirm", "true"), ("X-OpenMesh-Client", "cli")],
+        br#"{"confirm":true}"#,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        let detail = redact_secret(&bridge_error_detail(&response), &token);
+        bail!(
+            "bridge refused to clear the page cache (HTTP {}): {detail}",
+            response.status
+        );
+    }
+    let value = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("page cache cleared");
+        if let Some(sites) = value.get("sites_removed").and_then(Value::as_u64) {
+            println!("removed {sites} site(s)");
+        }
+        if let Some(bytes) = value.get("bytes_removed").and_then(Value::as_u64) {
+            println!("freed {}", util::format_bytes(bytes as usize));
+        }
+    }
+    Ok(0)
+}
+
+fn confirm_action(prompt: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "{prompt}\nRefusing without confirmation because stdin is not a terminal; \
+             pass --yes for a non-interactive run"
+        );
+    }
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush().context("flushing the prompt")?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("reading the confirmation")?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        bail!("aborted: no confirmation");
+    }
+    Ok(())
+}
+
+struct HttpResponse {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+async fn http_request(
+    method: &str,
+    base: &str,
+    path: &str,
+    token: &str,
+    content_type: Option<&str>,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<HttpResponse> {
+    if base.starts_with("https://") || base.starts_with("wss://") {
+        bail!(
+            "the REST API helper does not support TLS ({base}); use a loopback http:// bridge, \
+             or reach a remote bridge through an SSH tunnel/VPN"
+        );
+    }
+    let rest = base.strip_prefix("http://").unwrap_or(base);
+    let (authority, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut stream = TcpStream::connect(authority)
+        .await
+        .with_context(|| format!("connecting to bridge API at {base}"))?;
+    let mut request = format!(
+        "{method} {prefix}{path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+    );
+    if let Some(content_type) = content_type {
+        request.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    stream.write_all(&bytes).await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("bridge returned a malformed HTTP response"))?;
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let content_type = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    Ok(HttpResponse {
+        status,
+        content_type,
+        body: response[split + 4..].to_vec(),
+    })
+}
+
+fn render_page(page: &Page, width: usize) -> String {
+    let width = width.max(32);
+    let mut out = String::new();
+    for block in &page.blocks {
+        match block {
+            Block::Heading { level, text } => {
+                let hashes = "#".repeat((*level as usize).clamp(1, 4));
+                out.push_str(&format!("{hashes} {text}\n\n"));
+            }
+            Block::Paragraph { text } => {
+                for line in wrap_text(text, width) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            Block::List { variant, items } => {
+                for (index, item) in items.iter().enumerate() {
+                    let marker = match variant {
+                        openmesh_core::pages::ListVariant::Bullet => "-".to_string(),
+                        openmesh_core::pages::ListVariant::Number => format!("{}.", index + 1),
+                    };
+                    let indent = marker.len() + 1;
+                    let wrapped = wrap_text(item, width.saturating_sub(indent));
+                    for (line_index, line) in wrapped.iter().enumerate() {
+                        if line_index == 0 {
+                            out.push_str(&format!("{marker} {line}\n"));
+                        } else {
+                            out.push_str(&format!("{}  {line}\n", " ".repeat(marker.len())));
+                        }
+                    }
+                }
+                out.push('\n');
+            }
+            Block::Quote { text, attribution } => {
+                for line in wrap_text(text, width.saturating_sub(2)) {
+                    out.push_str(&format!("> {line}\n"));
+                }
+                if let Some(attribution) = attribution {
+                    out.push_str(&format!("> — {attribution}\n"));
+                }
+                out.push('\n');
+            }
+            Block::Code { text, lang } => {
+                if let Some(lang) = lang {
+                    out.push_str(&format!("[{lang}]\n"));
+                }
+                for line in text.lines() {
+                    out.push_str(&format!("    {line}\n"));
+                }
+                out.push('\n');
+            }
+            Block::Table { columns, rows } => {
+                render_table(&mut out, columns, rows);
+                out.push('\n');
+            }
+            Block::Image {
+                block,
+                alt,
+                caption,
+            } => {
+                out.push_str(&format!(
+                    "[image: {alt}] (block {}…)\n",
+                    &block.to_hex()[..8]
+                ));
+                if let Some(caption) = caption {
+                    out.push_str(&format!("  {caption}\n"));
+                }
+                out.push('\n');
+            }
+            Block::Link { text, to } => {
+                if parse_link_target(to).is_err() {
+                    // pages.md §4.6: a hostile/broken site may carry a blocked target; show the
+                    // text with an explicit note and never navigate.
+                    out.push_str(&format!("{text} (blocked external link: {to})\n\n"));
+                } else {
+                    out.push_str(&format!("{text} -> {to}\n\n"));
+                }
+            }
+            Block::Divider => out.push_str("---\n\n"),
+            Block::Callout {
+                variant,
+                title,
+                text,
+            } => {
+                let label = match variant {
+                    openmesh_core::pages::CalloutVariant::Info => "INFO",
+                    openmesh_core::pages::CalloutVariant::Tip => "TIP",
+                    openmesh_core::pages::CalloutVariant::Warning => "WARNING",
+                };
+                match title {
+                    Some(title) => out.push_str(&format!("[{label}] {title}\n")),
+                    None => out.push_str(&format!("[{label}]\n")),
+                }
+                for line in wrap_text(text, width.saturating_sub(2)) {
+                    out.push_str(&format!("  {line}\n"));
+                }
+                out.push('\n');
+            }
+            Block::Unsupported => {
+                out.push_str("[block not supported by this app — update OpenMesh]\n\n");
+            }
+        }
+    }
+    if page.unsupported_blocks() > 0 {
+        out.push_str(&format!(
+            "({} block(s) skipped because this app does not support them)\n",
+            page.unsupported_blocks()
+        ));
+    }
+    out
+}
+
+fn render_table(out: &mut String, columns: &[String], rows: &[Vec<String>]) {
+    let mut widths = columns
+        .iter()
+        .map(|cell| cell.chars().count())
+        .collect::<Vec<_>>();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            if let Some(width) = widths.get_mut(index) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+    }
+    let separator = widths
+        .iter()
+        .map(|width| "-".repeat(*width + 2))
+        .collect::<Vec<_>>()
+        .join("+");
+    out.push('+');
+    out.push_str(&separator);
+    out.push_str("+\n");
+    out.push('|');
+    for (index, column) in columns.iter().enumerate() {
+        out.push_str(&format!(" {:<width$} |", column, width = widths[index]));
+    }
+    out.push('\n');
+    out.push('+');
+    out.push_str(&separator);
+    out.push_str("+\n");
+    for row in rows {
+        out.push('|');
+        for (index, cell) in row.iter().enumerate() {
+            out.push_str(&format!(
+                " {:<width$} |",
+                cell,
+                width = widths.get(index).copied().unwrap_or(0)
+            ));
+        }
+        out.push('\n');
+    }
+    out.push('+');
+    out.push_str(&separator);
+    out.push_str("+\n");
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let mut line = String::new();
+        for word in raw.split_whitespace() {
+            if line.is_empty() {
+                line.push_str(word);
+            } else if line.chars().count() + 1 + word.chars().count() <= width {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line.push_str(word);
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(input: &str) -> Result<Vec<u8>> {
+    let trimmed = input.trim();
+    if trimmed.len() % 2 != 0 {
+        bail!("hex string has an odd number of characters");
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let high = hex_value(pair[0]).ok_or_else(|| anyhow::anyhow!("not a hex character"))?;
+        let low = hex_value(pair[1]).ok_or_else(|| anyhow::anyhow!("not a hex character"))?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64_or_hex(input: &str) -> Result<Vec<u8>> {
+    if input.len() % 2 == 0 && input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return hex_decode(input);
+    }
+    base64_decode(input)
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u8;
+    let mut padding = 0usize;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            continue;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => bail!("not a base64 character"),
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    if padding > 2 || bits >= 6 {
+        bail!("invalid base64 padding");
+    }
+    Ok(out)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let packed = (first << 16) | (second << 8) | third;
+        out.push(TABLE[((packed >> 18) & 63) as usize] as char);
+        out.push(TABLE[((packed >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((packed >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(packed & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn print_backbone_info(info: &Value, json: bool) -> Result<()> {
@@ -3474,6 +5800,623 @@ mod tests {
         assert!(
             !chain.contains("MARKER_INLINE_TOKEN"),
             "error chain disclosed the inline token: {chain}"
+        );
+    }
+
+    // --- OpenWeb pages ---------------------------------------------------------------------
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "openmesh-cli-pages-{}-{}-{label}",
+                std::process::id(),
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn join(&self, path: &str) -> PathBuf {
+            self.0.join(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn fixture_site() -> PathBuf {
+        repo_root().join("content/pages/fixtures/text-site")
+    }
+
+    fn fixture_site_key() -> String {
+        "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220".to_string()
+    }
+
+    fn page_json(blocks: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "v": 1, "blocks": blocks })).expect("page json")
+    }
+
+    #[test]
+    fn pages_addresses_and_paths_parse_and_normalize() {
+        let key = fixture_site_key();
+        let address = PageAddress::parse(&format!("  om://{}/about  ", key.to_uppercase()))
+            .expect("uppercase key normalizes");
+        assert_eq!(address.site.to_hex(), key);
+        assert_eq!(address.path.as_ref().map(PagePath::as_str), Some("about"));
+        assert_eq!(address.to_canonical(), format!("om://{key}/about"));
+
+        for bare in [format!("om://{key}"), format!("om://{key}/")] {
+            let address = PageAddress::parse(&bare).expect("bare address");
+            assert_eq!(address.path, None);
+            assert_eq!(
+                address
+                    .resolve(&PagePath::parse("index").expect("index"))
+                    .as_str(),
+                "index"
+            );
+            assert_eq!(address.to_canonical(), format!("om://{key}"));
+        }
+
+        for rejected in [
+            format!("https://{key}/about"),
+            format!("om://{key}//about"),
+            format!("om://{key}/about/"),
+            format!("om://{key}/../etc"),
+            format!("om://{key}/UPPER"),
+            format!("om://0x{key}/about"),
+            format!("om://{}/about", &key[..32]),
+        ] {
+            assert!(
+                PageAddress::parse(&rejected).is_err(),
+                "{rejected:?} must be rejected"
+            );
+        }
+
+        for valid in ["index", "about", "notes/2026", "a-b_c.d/e"] {
+            assert!(PagePath::parse(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "", "/index", "index/", "a//b", "../etc", ".hidden", "UPPER", "a b",
+        ] {
+            assert!(PagePath::parse(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn pages_validation_reports_path_block_index_and_limit() {
+        let dir = TempDir::new("bad-page");
+        let path = dir.join("bad.json");
+        let blocks = json!([
+            { "type": "paragraph", "text": "x".repeat(1_001) },
+            { "type": "link", "text": "web", "to": "https://example.com" }
+        ]);
+        std::fs::write(&path, page_json(blocks)).expect("write bad page");
+        let error = pages_validate(&path, None, "EU868").expect_err("must reject");
+        let text = format!("{error:#}");
+        assert!(text.contains("bad.json"), "{text}");
+        assert!(text.contains("block 0 (paragraph)"), "{text}");
+        assert!(text.contains("1000"), "{text}");
+        assert!(text.contains("block 1 (link)"), "{text}");
+        assert!(text.contains("not allowed"), "{text}");
+
+        // The checked-in fixture page is valid.
+        let fixture_page = fixture_site().join("pages/index.json");
+        assert!(pages_validate(&fixture_page, None, "EU868").is_ok());
+
+        let missing = dir.join("nope.json");
+        let error = pages_validate(&missing, None, "EU868").expect_err("missing path");
+        assert!(format!("{error:#}").contains("no such file"));
+    }
+
+    #[test]
+    fn pages_pack_enforces_the_profile_cap_including_long_slow() {
+        let dir = TempDir::new("cap-site");
+        std::fs::create_dir_all(dir.join("pages")).expect("create pages dir");
+        std::fs::write(
+            dir.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "updated_ms": 1_767_225_600_000u64,
+                "index": "index",
+                "test_key": { "seed_hex": "54".repeat(32), "warning": "TEST ONLY" },
+                "pages": [{ "path": "index", "title": "Too big", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write site.json");
+        let blocks = json!([
+            { "type": "paragraph", "text": "a".repeat(600) },
+            { "type": "paragraph", "text": "b".repeat(600) }
+        ]);
+        std::fs::write(dir.join("pages/index.json"), page_json(blocks)).expect("write page");
+        let out = dir.join("site.ompb");
+        let error = pages_pack(&dir.0, &out, "LONG_SLOW", "EU868").expect_err("cap");
+        let text = format!("{error:#}");
+        assert!(text.contains("transport cap"), "{text}");
+        assert!(text.contains("1080"), "{text}");
+        assert!(!out.exists(), "a rejected pack must not write a bundle");
+
+        // A page file is rejected by `validate --profile` too.
+        let error = pages_validate(&dir.join("pages/index.json"), Some("LONG_SLOW"), "EU868")
+            .expect_err("cap");
+        assert!(format!("{error:#}").contains("transport cap"));
+    }
+
+    #[test]
+    fn pages_pack_matches_the_text_site_fixture_and_is_deterministic() {
+        let site = fixture_site();
+        let dir = TempDir::new("pack");
+        let first = dir.join("first.ompb");
+        let second = dir.join("second.ompb");
+        pages_pack(&site, &first, "MEDIUM_FAST", "EU868").expect("pack");
+        pages_pack(&site, &second, "MEDIUM_FAST", "EU868").expect("pack again");
+        let first_bytes = std::fs::read(&first).expect("read first");
+        let second_bytes = std::fs::read(&second).expect("read second");
+        assert_eq!(
+            first_bytes, second_bytes,
+            "pack output must be deterministic"
+        );
+
+        let value = try_parse_bundle_value(&first_bytes).expect("bundle value");
+        let bundle = validate_bundle_value(&value, None).expect("valid bundle");
+        assert_eq!(bundle.body.site.to_hex(), fixture_site_key());
+        assert_eq!(bundle.body.version, 7);
+        assert_eq!(bundle.body.index.as_str(), "index");
+        assert_eq!(bundle.profile.as_deref(), Some("MEDIUM_FAST"));
+        assert_eq!(
+            bundle.manifest_bytes,
+            std::fs::read(site.join("manifest-envelope.cbor")).expect("manifest")
+        );
+
+        let expected: Value =
+            serde_json::from_slice(&std::fs::read(site.join("expected.json")).expect("expected"))
+                .expect("expected json");
+        let expected_pages = expected["pages"].as_array().expect("pages");
+        assert_eq!(bundle.body.pages.len(), expected_pages.len());
+        for (entry, expected_page) in bundle.body.pages.iter().zip(expected_pages) {
+            assert_eq!(entry.path.as_str(), expected_page["path"].as_str().unwrap());
+            assert_eq!(
+                entry.block.to_hex(),
+                expected_page["block"].as_str().unwrap()
+            );
+            assert_eq!(entry.size as u64, expected_page["size"].as_u64().unwrap());
+            let fixture_block = std::fs::read(
+                site.join("blocks")
+                    .join(format!("{}.cbor", entry.path.as_str())),
+            )
+            .expect("fixture block");
+            let bundle_block = bundle
+                .blocks
+                .iter()
+                .find(|block| block.block == entry.block)
+                .expect("bundle block");
+            assert_eq!(bundle_block.bytes, fixture_block);
+            assert_eq!(bundle_block.mime, MIME_PAGE_CBOR);
+        }
+    }
+
+    #[test]
+    fn pages_pack_reports_the_missing_production_signing_contract() {
+        let dir = TempDir::new("no-key");
+        std::fs::create_dir_all(dir.join("pages")).expect("create pages dir");
+        std::fs::write(
+            dir.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "updated_ms": 1u64,
+                "index": "index",
+                "pages": [{ "path": "index", "title": "No key", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write site.json");
+        std::fs::write(
+            dir.join("pages/index.json"),
+            page_json(json!([{ "type": "paragraph", "text": "hello" }])),
+        )
+        .expect("write page");
+        let error =
+            pages_pack(&dir.0, &dir.join("out.ompb"), "MEDIUM_FAST", "EU868").expect_err("no key");
+        let text = format!("{error:#}");
+        assert!(text.contains("no test_key"), "{text}");
+        assert!(text.contains("contract gap"), "{text}");
+    }
+
+    #[test]
+    fn pages_bundle_validation_rejects_hash_tamper_duplicates_and_missing_blocks() {
+        let dir = TempDir::new("tamper");
+        let out = dir.join("site.ompb");
+        pages_pack(&fixture_site(), &out, "MEDIUM_FAST", "EU868").expect("pack");
+        let bytes = std::fs::read(&out).expect("bundle");
+        let value = try_parse_bundle_value(&bytes).expect("bundle value");
+
+        let mut tampered = value.clone();
+        let original = tampered["blocks"][0]["bytes"]
+            .as_str()
+            .expect("hex")
+            .to_string();
+        let flipped = format!(
+            "{}{}",
+            if original.starts_with("00") {
+                "01"
+            } else {
+                "00"
+            },
+            &original[2..]
+        );
+        tampered["blocks"][0]["bytes"] = Value::String(flipped);
+        let error = validate_bundle_value(&tampered, None).expect_err("hash tamper");
+        assert!(format!("{error:#}").contains("bytes hash"), "{error:#}");
+
+        let mut duplicate = value.clone();
+        let first = duplicate["blocks"][0].clone();
+        duplicate["blocks"].as_array_mut().unwrap().push(first);
+        let error = validate_bundle_value(&duplicate, None).expect_err("duplicate");
+        assert!(format!("{error:#}").contains("duplicates"), "{error:#}");
+
+        let mut missing = value.clone();
+        missing["blocks"].as_array_mut().unwrap().remove(0);
+        let error = validate_bundle_value(&missing, None).expect_err("missing block");
+        assert!(
+            format!("{error:#}").contains("does not contain it"),
+            "{error:#}"
+        );
+    }
+
+    fn sample_render_page() -> Page {
+        let json = page_json(json!([
+            { "type": "heading", "level": 2, "text": "Trail notes" },
+            { "type": "paragraph", "text": "Water is available at the hut until 20:00." },
+            { "type": "list", "variant": "bullet", "items": ["hut", "spring"] },
+            { "type": "list", "variant": "number", "items": ["first", "second"] },
+            { "type": "quote", "text": "Stay dry.", "attribution": "Ranger" },
+            { "type": "code", "text": "let x = 1;", "lang": "rust" },
+            { "type": "table", "columns": ["A", "B"], "rows": [["1", "2"]] },
+            {
+                "type": "image",
+                "block": "11".repeat(32),
+                "alt": "ridge map",
+                "caption": "The ridge"
+            },
+            { "type": "link", "text": "About", "to": "about" },
+            { "type": "link", "text": "Web", "to": "https://example.com" },
+            { "type": "divider" },
+            {
+                "type": "callout",
+                "variant": "warning",
+                "title": "Careful",
+                "text": "The pass closes at dusk."
+            },
+            { "type": "future-widget" }
+        ]));
+        Page::from_json(&json).expect("sample page")
+    }
+
+    #[test]
+    fn pages_terminal_renderer_covers_every_v1_block_type() {
+        let page = sample_render_page();
+        let rendered = render_page(&page, 80);
+        for needle in [
+            "## Trail notes",
+            "Water is available",
+            "- hut",
+            "1. first",
+            "> Stay dry.",
+            "> — Ranger",
+            "[rust]",
+            "let x = 1;",
+            "+---+---+",
+            "| A | B |",
+            "[image: ridge map]",
+            "The ridge",
+            "About -> about",
+            "Web (blocked external link: https://example.com)",
+            "---",
+            "[WARNING] Careful",
+            "block not supported by this app",
+            "1 block(s) skipped",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "missing {needle:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_browse_decodes_json_wrappers_data_fields_and_raw_cbor() {
+        let page = Page::new(vec![Block::Paragraph {
+            text: "from the bridge".into(),
+        }]);
+        let page_value: Value =
+            serde_json::from_slice(&page.to_json().expect("json")).expect("value");
+
+        let direct = HttpResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&page_value).unwrap(),
+        };
+        assert_eq!(
+            decode_page_response(&direct).expect("direct").blocks,
+            page.blocks
+        );
+
+        let wrapped = HttpResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&json!({ "page": page_value })).unwrap(),
+        };
+        assert_eq!(
+            decode_page_response(&wrapped).expect("wrapped").blocks,
+            page.blocks
+        );
+
+        let blocks_only = HttpResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&json!({ "blocks": page_value["blocks"] })).unwrap(),
+        };
+        assert_eq!(
+            decode_page_response(&blocks_only)
+                .expect("blocks only")
+                .blocks,
+            page.blocks
+        );
+
+        let cbor = page.to_cbor().expect("cbor");
+        let data = HttpResponse {
+            status: 200,
+            content_type: "application/json".into(),
+            body: serde_json::to_vec(&json!({ "data": base64_encode(&cbor) })).unwrap(),
+        };
+        assert_eq!(
+            decode_page_response(&data).expect("data field").blocks,
+            page.blocks
+        );
+
+        let raw = HttpResponse {
+            status: 200,
+            content_type: "application/openmesh-page+cbor".into(),
+            body: cbor,
+        };
+        assert_eq!(
+            decode_page_response(&raw).expect("raw cbor").blocks,
+            page.blocks
+        );
+    }
+
+    #[test]
+    fn pages_publish_errors_are_actionable_and_never_include_the_token() {
+        let response = HttpResponse {
+            status: 401,
+            content_type: "application/json".into(),
+            body: br#"{"error":"unauthorized","message":"bad bearer token"}"#.to_vec(),
+        };
+        let error = format!("{:#}", publish_error(401, &response, "MARKER_TOKEN"));
+        assert!(error.contains("authentication failed"), "{error}");
+        assert!(error.contains("bad bearer token"), "{error}");
+        for (status, needle) in [
+            (400, "malformed"),
+            (401, "authentication failed"),
+            (404, "no pages publish endpoint"),
+            (409, "newer or different manifest version"),
+            (413, "page-store quota"),
+            (422, "signature/block verification"),
+        ] {
+            let error = format!("{:#}", publish_error(status, &response, "MARKER_TOKEN"));
+            assert!(error.contains(needle), "HTTP {status}: {error}");
+            assert!(!error.contains("MARKER_TOKEN"), "{error}");
+        }
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8_192];
+        loop {
+            let read = socket.read(&mut chunk).await.expect("read request");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..head_end]);
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        buffer
+    }
+
+    #[tokio::test]
+    async fn pages_publish_shapes_the_bridge_request_against_a_local_server() {
+        let dir = TempDir::new("publish");
+        let bundle_path = dir.join("site.ompb");
+        pages_pack(&fixture_site(), &bundle_path, "MEDIUM_FAST", "EU868").expect("pack");
+        let bundle_bytes = std::fs::read(&bundle_path).expect("bundle");
+        let bundle = validate_bundle_value(
+            &try_parse_bundle_value(&bundle_bytes).expect("bundle value"),
+            None,
+        )
+        .expect("valid bundle");
+        let expected_manifest = bundle.manifest_bytes.clone();
+        let expected_blocks = bundle.blocks.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let request = read_http_request(&mut socket).await;
+            let body = format!(
+                r#"{{"site":"{}","version":7,"pages":5}}"#,
+                "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            sender.send(request).expect("send request");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "publish",
+            bundle_path.to_str().expect("bundle path"),
+            "--yes",
+        ]);
+        assert_eq!(
+            pages_publish(&cli, &bundle_path, true)
+                .await
+                .expect("publish"),
+            0
+        );
+        let request = receiver.await.expect("request bytes");
+        server.await.expect("server");
+
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        let head = String::from_utf8_lossy(&request[..head_end]);
+        let body = &request[head_end + 4..];
+        assert!(
+            head.starts_with("POST /api/pages/publish HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{head}"
+        );
+        assert!(head.contains("Content-Type: application/json"), "{head}");
+        assert!(head.contains("X-OpenMesh-Client: cli"), "{head}");
+        assert!(!body.windows(12).any(|window| window == b"MARKER_TOKEN"));
+
+        let request_body: Value = serde_json::from_slice(body).expect("publish JSON");
+        assert_eq!(request_body["confirm"], json!(true));
+        assert_eq!(request_body["public"], json!(true));
+        assert_eq!(request_body["pinned"], json!(true));
+        let manifest = request_body["manifest"].as_str().expect("manifest base64");
+        assert_eq!(
+            base64_decode(manifest).expect("manifest bytes"),
+            expected_manifest
+        );
+        let blocks = request_body["blocks"].as_object().expect("blocks object");
+        assert_eq!(blocks.len(), expected_blocks.len());
+        for block in &expected_blocks {
+            let encoded = blocks
+                .get(&block.block.to_hex())
+                .and_then(Value::as_str)
+                .expect("block base64");
+            assert_eq!(base64_decode(encoded).expect("block bytes"), block.bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_browse_resolves_the_index_and_requests_one_page() {
+        let key = fixture_site_key();
+        let page = Page::new(vec![Block::Heading {
+            level: 1,
+            text: "Trail notes".into(),
+        }]);
+        let cbor = page.to_cbor().expect("cbor");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server_key = key.clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                requests.push(read_http_request(&mut socket).await);
+                if index == 0 {
+                    let body = serde_json::to_vec(&json!({
+                        "site": server_key,
+                        "version": 7,
+                        "index": "index",
+                        "pages": [{ "path": "index", "title": "Trail notes" }]
+                    }))
+                    .expect("metadata json");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.expect("head");
+                    socket.write_all(&body).await.expect("body");
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/openmesh-page+cbor\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        cbor.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.expect("head");
+                    socket.write_all(&cbor).await.expect("page cbor");
+                }
+            }
+            sender.send(requests).expect("send requests");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "browse",
+            &format!("om://{key}"),
+        ]);
+        assert_eq!(
+            pages_browse(&cli, &format!("om://{key}"))
+                .await
+                .expect("browse"),
+            0
+        );
+        let requests = receiver.await.expect("requests");
+        server.await.expect("server");
+        let first = String::from_utf8_lossy(&requests[0]);
+        let second = String::from_utf8_lossy(&requests[1]);
+        assert!(
+            first.starts_with(&format!("GET /api/pages/sites/{key} HTTP/1.1")),
+            "{first}"
+        );
+        assert!(
+            second.starts_with(&format!(
+                "GET /api/pages/sites/{key}/page?path=index HTTP/1.1"
+            )),
+            "{second}"
         );
     }
 }
