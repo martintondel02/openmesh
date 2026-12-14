@@ -24,9 +24,33 @@ explicitly.
   address bar/cache/provenance, the `Pages and sites` help topic and a mobile viewport; runs as an
   independent `web-e2e` CI job.
 
+- Bridge: v0.9 page-delta ingest — `application/openmesh-page-delta+cbor` resources are verified
+  and applied against the cached base (fail-closed on base version/hash, replay, rollback,
+  equivocation, tamper, size and quota), carried blocks are written content-addressed, the target
+  manifest and site record are swapped atomically, stale blocks go through the existing grace/GC,
+  and a new `POST /api/pages/delta` applies a delta locally (`{"confirm":true,"delta":"<base64>"}`).
+- CLI: `pages pack --delta-from <base.ompb>` emits the canonical `.ompd` delta (byte-identical to
+  the checked-in fixture: 1 003 B, 291 B carried payload, 57 % saving vs a full transfer),
+  `pages validate --base` applies and checks a delta, and `pages publish` auto-detects a delta and
+  posts it to `/api/pages/delta`.
+- Firmware: opt-in repeater/room-server page cache (default off, public-channel content only) with
+  a 2 KiB slot unit, per-board size-policy ceilings (16–64 KiB), LRU + quota, content-addressed
+  write-once blocks with CRC-checked index, `om_cfg.bin` v5 (`pages.cache`, `pages.max_bytes`,
+  `pages.ttl`; v2–v4 still load), flow-C serving from cache with the existing rate/duty gates, and
+  a factory-reset clear hook. Contract: [`docs/design/pages-repeater-cache.md`](docs/design/pages-repeater-cache.md).
+  Host suite 71 cases / 4 275 assertions; all four board envs build.
+- Web: version/delta-aware page cache — detects newer/rollback/equivocation from bridge metadata
+  without reimplementing crypto, reuses unchanged saved pages with zero refetch, refetches only
+  changed pages, drops removed pages, persists an "update available" state offline, and reports
+  per-site versions/stale counts; the bridge remains the verifier.
+- Docs: proposed [ADR-0019](docs/adr/0019-openweb-mirroring.md) and the
+  [`pages-mirroring.md`](docs/design/pages-mirroring.md) contract for opt-in backbone URL→OMPage
+  mirroring (sanitization profile, dedicated mirror key, provenance, refresh/deltas, takedown,
+  abuse limits). Owner sign-off is required before implementation; ADR §9 lists the open decisions.
+
 ### Fixed
-- Web: `/help/pages`, `/help/agents` and `/help/backbone` deep links opened the top-level screen
-  instead of the help topic (URL route ordering).
+- API: the OpenAPI `PageSiteDetail` schema no longer conflicts with `PageSiteSummary` (the summary
+  `pages` integer vs the detail page array); it is now a standalone object.
 
 ## [0.8.0] - 2026-12-14
 

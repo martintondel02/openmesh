@@ -600,7 +600,9 @@ Every page surface shows, in beginner language:
 * **"From site 3f9a2c10…"** (short form; full key in the site-info sheet);
 * **"Checked"** when the manifest signature and every block hash verified against the address,
   **"Not checked"** when the copy came from an unverified source (should not happen in v0.8 —
-  pages are only stored after verification — but the state exists for mirrors in v0.9);
+  pages are only stored after verification — but the state exists for mirrors in v0.9, which are
+  separate signed copies labelled by [pages-mirroring.md](pages-mirroring.md), never "verified as
+  the source");
 * **"Saved on this device / from your bridge"** vs **"fetched now"**, with the cached time;
 * the author's `updated_ms` labelled "site says updated …" (author-claimed, §5.4);
 * "Verified" MUST be explained once in the UI and help corpus as *signed by this site key*, not
@@ -706,7 +708,7 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 | Site catalog / announce and discovery (so an address is not the only entry point) | v0.9 | catalog block format, announce scope and rate, abuse policy |
 | Android Compose renderer parity against the same fixtures | v0.9 | UniFFI surface for pages, fixture replay in the JVM suite |
 | Image tiers inside bundles and profile-aware "load images" | v0.9 | image block fetch UX, size/tier table reuse, per-image airtime labels |
-| Backbone URL→OMPage mirroring, provenance labels, sanitisation, takedown | v0.9 | [ADR-0019 (planned)](../adr/0013-openweb-pages.md#7-deferrals-and-owners) |
+| Backbone URL→OMPage mirroring, provenance labels, sanitisation, takedown | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); contract [pages-mirroring.md](pages-mirroring.md) |
 | Signed WASM app bundles with a capability sandbox | v1.1 | [ADR-0020 (planned)](../adr/0013-openweb-pages.md#7-deferrals-and-owners) (threat model before any code) |
 | Forms, declarative actions, feeds, NomadNet/Micron import | v1.1 | request payloads/permissions model; importer licence review |
 
@@ -718,9 +720,9 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 | --- | --- |
 | **1. OMPage schema details (components, actions, feeds) and renderer parity policy** | **Resolved for static pages**: §4 defines the v1 block set and limits; §5 fixes JSON/CBOR and the signature; parity policy = one normative schema + golden fixtures in `content/pages/`, web is the reference renderer in v0.8, Android passes the same fixtures in v0.9, TUI renders the text subset. **Actions/feeds deferred** to the v1.1 apps arc (they need request payloads, permissions and state — [ROADMAP v1.1](../ROADMAP.md#v11--apps--interop-24-focused-weeks)). |
 | **2. Bundle size caps and cache quota defaults per board class** | **Partially resolved**: page/block caps follow the existing profile policy (§6.2); bridge quota defaults proposed in §8.3. **Board-class defaults deferred to v0.9** with the repeater cache, because flash wear data does not exist yet. |
-| **3. Mirroring policy** | **Scoped out of v0.8** (non-goal). Backbone URL→OMPage mirroring, provenance labels, sanitisation and takedown belong to v0.9 and need their own ADR: **ADR-0019 (planned)**. (ADR-0018 is assigned to a concurrent hardware-status-indicators proposal; the next free numbers are 0019 and 0020. Confirm at merge time.) |
+| **3. Mirroring policy** | **Resolved for v0.9 by [ADR-0019](../adr/0019-openweb-mirroring.md)** (proposed): opt-in URL→OMPage mirroring, text-only sanitisation, signed provenance, takedown and quotas; contract [pages-mirroring.md](pages-mirroring.md). ADR-0018 is the hardware-status-indicators decision. |
 | **4. Cache placement (bridge / room server / repeater / all)** | **Resolved for v0.8**: bridge-only durable cache, clients cache only what they render, repeaters opt in during v0.9. Never a silent repeater cache. |
-| **5. WASM app sandbox threat model before v1.1** | **Scoped out of v0.8** (non-goal). No executable content in pages; the sandbox threat model needs **ADR-0020 (planned)** before the v1.1 apps arc. If the owner prefers a single "OpenWeb extensions" ADR, 0019 can carry both, but that is a worse review boundary. |
+| **5. WASM app sandbox threat model before v1.1** | **Scoped out of v0.8** (non-goal). No executable content in pages; the sandbox threat model needs **ADR-0020 (planned)** before the v1.1 apps arc. Keep the mirroring decision ([ADR-0019](../adr/0019-openweb-mirroring.md)) and the sandbox decision separate; they have different review boundaries. |
 
 Unresolved owner decisions are listed in §11.
 
@@ -738,7 +740,7 @@ Unresolved owner decisions are listed in §11.
 | `apps/web` | OMPage renderer using existing design tokens, address bar + site view, cached/live/offline states, provenance labels, explicit fetch + prefetch dialogs, HelpTips; no new runtime dependencies. |
 | `apps/android` | v0.9 parity; v0.8 keeps the app working (page messages/resources ignored gracefully). |
 | `crates/openmesh-cli` | `pages pack` (from a source dir to `.ompb`: canonical CBOR, hashes, signature, limit/cap checks per `--profile`; signs through the bridge authoring-key/sign routes when no TEST-ONLY key is present, and keeps the fixture key path for deterministic tests), `pages validate`, `pages publish` (to a local/remote bridge), `pages serve` (authoring preview server), `pages browse` (TUI), `pages cache` (list/clear). |
-| MCP | v0.8 read tools `pages_get`/`pages_cache`, write tool `pages_publish` with `confirm: true`; `pages_mirror` deferred to v0.9. AI-NATIVE.md §1.1 and `docs/agents/mcp.md` must be updated in the same change (contract parity). |
+| MCP | v0.8 read tools `pages_get`/`pages_cache`, write tool `pages_publish` with `confirm: true`; `pages_mirror` deferred to v0.9 ([ADR-0019](../adr/0019-openweb-mirroring.md)). AI-NATIVE.md §1.1 and `docs/agents/mcp.md` must be updated in the same change (contract parity). |
 | Docs/help | This document + ADR-0013; new help topic "Pages and sites" in `content/help/` + `index.json`; operator notes (cache quotas, private-page defaults) in the relevant guide. |
 
 Authoring-key routes added for production packing:

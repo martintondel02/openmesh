@@ -245,7 +245,7 @@ anchors; required by the UX spec for controls that cost airtime, battery or priv
 
 ---
 
-## OpenWeb pages (v0.8 proposal)
+## OpenWeb pages (v0.8; v0.9 mirroring)
 
 **OpenWeb** — the mesh-native sites arc ([ROADMAP §4](ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11)):
 small declarative pages published once as a signed, content-addressed bundle and rendered by the
@@ -276,6 +276,30 @@ changes.
 **Page bundle** — a site's manifest, signature and all referenced blocks as one distributable
 unit. On disk it is the `.ompb` authoring/export container; on the wire the blocks travel
 individually as attachment resources (the bundle itself is not a frame).
+
+**Mirroring (OpenWeb)** — an opt-in bridge feature that fetches a configured public HTTPS page,
+converts it to a text-only OMPage under profile `omp-mirror-html/1`, and publishes the copy as a
+separate signed site under the mirror operator's key. One mirror site per bridge and at most four
+pages in v0.9; scripts, styles, forms, iframes, SVG and images are dropped. It is not a browser,
+proxy or crawler. Contract: [ADR-0019](adr/0019-openweb-mirroring.md),
+[pages-mirroring.md](design/pages-mirroring.md).
+
+**Mirror key** — the dedicated Ed25519 key that signs a mirror site's manifests. It is stored
+encrypted at rest (ADR-0014), is never the node identity/authoring key, and is never a source
+key. The signature uses the existing `openmesh/v1/page-manifest` domain; provenance is in the
+signed `mirror` metadata, so there is no second signing domain.
+
+**Provenance (mirrored page)** — signed attribution naming the source URL, mirror operator and
+sanitizer profile. The UI labels the copy "Mirrored", never "authored by" the source; volatile
+fetch facts (ETag, last check, raw source hash) stay in unsigned bridge metadata. A mandatory
+"Mirrored copy" callout means v0.8 readers that ignore the new manifest key still see the label.
+
+**Source URL** — the configured HTTPS address of one mirrored page. v0.9 requires port 443, no
+userinfo, query string or fragment, and a host on the mirror allowlist; the URL is public
+provenance, so it must not carry credentials or secrets.
+
+**Example content** — demo-mode or fixture pages included for review. It is labelled "Example"
+and never presented as authored or mirrored.
 
 ---
 

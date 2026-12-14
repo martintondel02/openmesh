@@ -432,7 +432,7 @@ factory reset clears the page store, including private data.
 | --- | --- | --- |
 | Block-level deltas and version manifests | v0.9 | Typical update target 100–800 B; needs delta encoding and stale-block GC |
 | Repeater / room-server page cache | v0.9 | Opt-in, quotas, LRU and flash-wear data per board class |
-| Backbone URL → OMPage mirroring | v0.9 | ADR-0019 (planned); provenance, sanitisation, takedown |
+| Backbone URL → OMPage mirroring | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); provenance, sanitisation, takedown |
 | Android Compose renderer parity | v0.9 | Same schema and golden fixtures; UniFFI surface |
 | Site catalog / announce discovery | v0.9 | An address is the only entry point in v0.8 |
 | Image tiers inside bundles | v0.9 | Profile-aware load-images affordance and airtime labels |
