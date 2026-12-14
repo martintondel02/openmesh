@@ -1,0 +1,217 @@
+/**
+ * OpenWeb pages (OMPage v1) client types.
+ *
+ * Normative source: `docs/design/pages.md` (schema §4, addressing §7, cache §8,
+ * bridge API §9) and `docs/adr/0013-openweb-pages.md`. Field names on the wire are
+ * owned by the bridge; these are the client-side domain types after normalisation.
+ *
+ * Page content is data, never markup: every text field here is rendered as a React
+ * text node, and link targets are classified before they can trigger navigation.
+ */
+
+/** One of the ten OMPage v1 block types, or a forward-compatible placeholder. */
+export type PageBlock =
+  | { type: 'heading'; level: 1 | 2 | 3 | 4; text: string }
+  | { type: 'paragraph'; text: string }
+  | { type: 'list'; variant: 'bullet' | 'number'; items: string[] }
+  | { type: 'quote'; text: string; attribution?: string }
+  | { type: 'code'; text: string; lang?: string }
+  | { type: 'table'; columns: string[]; rows: string[][] }
+  | { type: 'image'; block: string; alt: string; caption?: string }
+  | { type: 'link'; text: string; target: PageLinkTarget }
+  | { type: 'divider' }
+  | { type: 'callout'; variant: 'info' | 'tip' | 'warning'; title?: string; text: string }
+  | { type: 'unknown'; index: number }
+  | { type: 'invalid'; index: number };
+
+/** Where a `link` block points, after validation per pages.md §4.6. */
+export type PageLinkTarget =
+  | { kind: 'same-site'; path: string }
+  | { kind: 'mesh'; site: string; path: string | null; address: string }
+  | { kind: 'blocked'; reason: 'external' | 'scheme' | 'invalid'; raw: string };
+
+export interface PageDocument {
+  v: 1;
+  blocks: PageBlock[];
+  /** Unknown block types skipped but counted (pages.md §4.5). */
+  unknownBlocks: number;
+  /** Known-type blocks with invalid fields; rendered as a placeholder. */
+  invalidBlocks: number;
+  /** Text fields shortened to the v1 limits (a hostile page must not blow up the UI). */
+  truncatedFields: number;
+  /** Text fields from which control or bidi-spoofing characters were removed (pages.md §4.3). */
+  sanitizedFields: number;
+}
+
+export interface PageSummary {
+  path: string;
+  title: string;
+  /** SHA-256 of the transported page bytes (lowercase hex), when the bridge knows it. */
+  block?: string | null;
+  size?: number | null;
+}
+
+export interface PageAssetSummary {
+  block: string;
+  mime: string;
+  size: number;
+}
+
+export interface PageSiteSummary {
+  /** Full 64-hex Ed25519 site key from the address. */
+  site: string;
+  title: string;
+  version: number;
+  /** Author-claimed manifest timestamp; display only (pages.md §5.4). */
+  updatedMs: number | null;
+  index: string;
+  pageCount: number;
+  bytes: number | null;
+  /** True only when the bridge says the manifest signature and block hashes verified. */
+  verified: boolean;
+  /** Private sites are session-only in the web cache (pages.md §8.1). */
+  private: boolean;
+  cachedAtMs: number | null;
+  /** Seeded from the checked-in golden fixture (demo mode only). */
+  demo?: boolean;
+}
+
+export interface PageSiteDetail extends PageSiteSummary {
+  pages: PageSummary[];
+  assets: PageAssetSummary[];
+  manifestSha256?: string | null;
+  /** True when the site metadata itself came from this device's cache. */
+  fromCache?: boolean;
+}
+
+/** One page document as returned by a pages source (`bridge` or demo fixture). */
+export interface PageSourcePage {
+  site: string;
+  path: string;
+  title: string;
+  version: number;
+  updatedMs: number | null;
+  index: string;
+  pages?: PageSummary[];
+  mime: string;
+  document: PageDocument;
+  verified: boolean;
+  private: boolean;
+  demo?: boolean;
+  block?: string | null;
+  sizeBytes?: number | null;
+  cachedAtMs?: number | null;
+  /** The source itself re-hashed the block (demo fixture path). */
+  blockHashChecked?: boolean;
+}
+
+/** Provenance shown above every rendered page (pages.md §7.3). */
+export interface PageProvenance {
+  site: string;
+  shortSite: string;
+  version: number;
+  updatedMs: number | null;
+  verified: boolean;
+  demo: boolean;
+  fromCache: boolean;
+  cachedAtMs: number | null;
+  source: 'bridge' | 'device' | 'demo';
+  /** The block hash was checked in this browser (demo fixture path only). */
+  blockHashChecked: boolean;
+  /** Where this copy lives: device storage, this session only, or not saved. */
+  storage: 'device' | 'session' | 'none';
+}
+
+export type PageFailureKind =
+  | 'invalid-address'
+  | 'invalid-path'
+  | 'site-not-found'
+  | 'page-not-found'
+  | 'not-cached'
+  | 'offline'
+  | 'unauthorized'
+  | 'unsupported'
+  | 'unsupported-version'
+  | 'rollback'
+  | 'equivocation'
+  | 'tamper'
+  | 'invalid-page'
+  | 'unknown';
+
+/**
+ * A user-facing failure. Copy is produced centrally in `lib/pages/failures.ts`
+ * so screens never invent their own wording and tests can assert it.
+ */
+export interface PageFailure {
+  kind: PageFailureKind;
+  title: string;
+  message: string;
+  helpTopic: string;
+  detail?: string;
+  retryable?: boolean;
+  offeredVersion?: number | null;
+  cachedVersion?: number | null;
+}
+
+export interface PageCachedCopy {
+  site: PageSiteDetail;
+  page: PageSummary;
+  document: PageDocument;
+  provenance: PageProvenance;
+}
+
+export interface PageOpenSuccess {
+  ok: true;
+  site: PageSiteDetail;
+  page: PageSummary;
+  document: PageDocument;
+  provenance: PageProvenance;
+  fromCache: boolean;
+  cacheStatus: 'saved' | 'session-only' | 'not-saved';
+}
+
+export type PageOpenResult = PageOpenSuccess | { ok: false; failure: PageFailure; cached?: PageCachedCopy };
+
+export interface PagesCatalogEntry extends PageSiteSummary {
+  pages: PageSummary[];
+  /** True when at least this site's metadata/pages are on this device. */
+  cached: boolean;
+  demo?: boolean;
+}
+
+export interface PagesCatalogResult {
+  entries: PagesCatalogEntry[];
+  /** True when the list came from the local cache after the bridge call failed. */
+  cacheOnly: boolean;
+  failure: PageFailure | null;
+}
+
+/** Local (browser) cache report; mirrors the bridge report shape where it makes sense. */
+export interface PagesCacheReport {
+  entries: number;
+  sites: number;
+  bytes: number;
+  privateEntries: number;
+  quotaBytes: number;
+  maxSites: number;
+  /** False when browser storage is unavailable (pages then live for this session only). */
+  persistent: boolean;
+}
+
+/** `GET /api/pages/cache` (advanced diagnostics; bridge-side numbers). */
+export interface BridgePagesCacheReport {
+  bytes: number;
+  sites: number;
+  blocks: number;
+  quotaBytes: number;
+  evictions: number;
+  privateBytes: number;
+  privatePages: number;
+}
+
+/** A pages source: the live bridge REST client or the seeded golden-fixture demo. */
+export interface PagesSource {
+  listSites(): Promise<PageSiteSummary[]>;
+  getSite(siteKey: string): Promise<PageSiteDetail>;
+  getPage(siteKey: string, path: string): Promise<PageSourcePage>;
+}

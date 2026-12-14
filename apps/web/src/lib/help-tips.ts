@@ -514,6 +514,44 @@ export const HELP_TIPS: Record<string, HelpTipContent> = {
     topic: 'regulatory-and-emergency',
   },
 
+
+  /* ---------------- OpenWeb pages (v0.8) ---------------- */
+  'pages.address': {
+    what: 'A mesh site lives at om:// plus a site key: a 64-character fingerprint of the site owner’s signing key.',
+    why: 'The address proves which key signed the site, even when you read a saved copy offline. Copy the full address; the short form is only for display.',
+    topic: 'faq',
+  },
+  'pages.provenance': {
+    what: 'Checked means the site’s signed page list and each page’s hash matched the site key.',
+    why: 'It does not mean the content is true or safe — verification is about who signed it. Compare the short site key with the owner if in doubt.',
+    topic: 'security',
+  },
+  'pages.cache': {
+    what: 'Pages you open are saved on this device so they open instantly and work offline.',
+    why: 'Checked public pages and the bundled example are saved. Private pages stay in memory until you close the app, and you can clear saved pages at any time.',
+    topic: 'security',
+  },
+  'pages.newer': {
+    what: 'The page uses a block type this version of OpenMesh does not know.',
+    why: 'Unknown blocks are skipped and counted; the rest of the page still renders. Update the app to read the newer parts.',
+    topic: 'faq',
+  },
+  'pages.links': {
+    what: 'Links inside a mesh page can open another page on the same site or another om:// site.',
+    why: 'Web links are blocked because a mesh page must never load remote content. Nothing opens until you tap it.',
+    topic: 'security',
+  },
+  'pages.image': {
+    what: 'The page refers to an image, but images are not part of pages in this version.',
+    why: 'Nothing is downloaded and no radio time is spent. The text of the page still works.',
+    topic: 'media',
+  },
+  'pages.airtime': {
+    what: 'Reading a saved page uses no radio time; opening a page that is not saved asks the mesh for it.',
+    why: 'Airtime is shared with everyone nearby, so pages are small and fetched only on an explicit tap.',
+    topic: 'radio-and-region',
+  },
+
   /* ---------------- generic ---------------- */
   'common.help': {
     what: 'Opens the in-app handbook, offline too.',

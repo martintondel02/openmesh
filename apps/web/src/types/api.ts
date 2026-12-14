@@ -455,7 +455,7 @@ export interface Contact extends ContactData {
   seeded?: boolean;
 }
 
-export type Screen = 'chats' | 'map' | 'nodes' | 'contacts' | 'backbone' | 'agents' | 'help' | 'settings';
+export type Screen = 'chats' | 'pages' | 'map' | 'nodes' | 'contacts' | 'backbone' | 'agents' | 'help' | 'settings';
 
 /** A conversation row in the chats sidebar. */
 export interface Conversation {

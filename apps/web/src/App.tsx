@@ -9,6 +9,7 @@ import { ContactsScreen } from './screens/ContactsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { BackboneScreen } from './screens/BackboneScreen';
 import { HelpCenterScreen } from './screens/HelpCenterScreen';
+import { PagesScreen } from './screens/PagesScreen';
 import { AgentsScreen } from './screens/AgentsScreen';
 import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { parseHelpRoute } from './lib/help';
@@ -17,6 +18,7 @@ import { MapScreen } from './screens/MapScreen';
 
 const TITLES: Record<string, string> = {
   chats: 'Chats',
+  pages: 'Pages',
   map: 'Mesh map',
   nodes: 'Nodes',
   contacts: 'Contacts',
@@ -58,6 +60,10 @@ export default function App() {
         useAppStore.setState({ screen: 'agents' });
         return;
       }
+      if (/\/pages\/?$/.test(path)) {
+        useAppStore.setState({ screen: 'pages' });
+        return;
+      }
       useAppStore.setState({ screen: 'chats', helpSlug: null, helpAnchor: null });
     };
     window.addEventListener('popstate', onPopState);
@@ -83,6 +89,7 @@ export default function App() {
     <>
       <AppShell>
         {screen === 'chats' ? <ChatsScreen /> : null}
+        {screen === 'pages' ? <PagesScreen /> : null}
         {screen === 'map' ? <MapScreen /> : null}
         {screen === 'nodes' ? <NodesScreen /> : null}
         {screen === 'contacts' ? <ContactsScreen /> : null}

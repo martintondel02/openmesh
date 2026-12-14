@@ -43,6 +43,13 @@ import { BackboneRestClient } from '../lib/backbone-api';
 import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, mergeBackboneConfig, normalizeBackboneConfig, normalizeBackboneSetup } from '../lib/backbone';
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
+import type { BridgePagesCacheReport, PageDocument, PageFailure, PageOpenResult, PageProvenance, PageSiteDetail, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import { PagesCache } from '../lib/pages/cache';
+import { PagesRestClient } from '../lib/pages/api';
+import { DemoPagesSource } from '../lib/pages/demo';
+import { PagesRepository, pageAddress } from '../lib/pages/repository';
+import { formatOmAddress } from '../lib/pages/address';
+import { offlineFailure } from '../lib/pages/failures';
 import { type UiMode, DEFAULT_UI_MODE, loadUiMode, persistUiMode, resolveUiModeOverride } from '../lib/mode';
 import {
   buildDemoQuickSetupResult,
@@ -125,13 +132,14 @@ type Resolver<T> = { resolve: (value: T) => void; reject: (error: Error) => void
 
 const SETTINGS_KEY = 'openmesh.settings.v1';
 
-const SCREEN_NAMES: Screen[] = ['chats', 'map', 'nodes', 'contacts', 'backbone', 'agents', 'help', 'settings'];
+const SCREEN_NAMES: Screen[] = ['chats', 'pages', 'map', 'nodes', 'contacts', 'backbone', 'agents', 'help', 'settings'];
 
 /** Allow deep links/screenshots: ?screen=map&demo=1, /help/slug, /agents. */
 function initialScreenFromUrl(): Screen {
   try {
     if (/\/backbone\/?$/.test(window.location.pathname)) return 'backbone';
     if (/\/agents\/?$/.test(window.location.pathname)) return 'agents';
+    if (/\/pages\/?$/.test(window.location.pathname)) return 'pages';
     if (parseHelpRoute(window.location.pathname, window.location.search, window.location.hash)) return 'help';
     const requested = new URLSearchParams(window.location.search).get('screen');
     if (requested && (SCREEN_NAMES as string[]).includes(requested)) return requested as Screen;
@@ -414,6 +422,25 @@ export interface AppState {
   /** Remote MCP HTTP status when exposed/seeded; null means render file-config guidance only. */
   mcpStatus: McpHttpStatus | null;
 
+  /* OpenWeb pages (v0.8) */
+  pagesSites: PagesCatalogEntry[] | null;
+  pagesSitesLoading: boolean;
+  pagesSitesFailure: PageFailure | null;
+  pagesSitesCacheOnly: boolean;
+  pagesActiveSite: PageSiteDetail | null;
+  pagesActivePage: PageSummary | null;
+  pagesActiveDocument: PageDocument | null;
+  pagesActiveProvenance: PageProvenance | null;
+  pagesActiveAddress: string | null;
+  pagesPageLoading: boolean;
+  pagesPageFailure: PageFailure | null;
+  pagesCache: PagesCacheReport;
+  pagesBridgeCache: BridgePagesCacheReport | null;
+  pagesBridgeCacheFailure: PageFailure | null;
+  pagesCacheLoading: boolean;
+  /** Set by the shell address-bar button so the Pages screen focuses its input. */
+  pagesFocusAddress: boolean;
+
   /* actions */
   bootstrap: () => Promise<void>;
   retryConnection: () => Promise<void>;
@@ -489,6 +516,14 @@ export interface AppState {
   saveBackboneLink: (input: BackboneLinkInput) => Promise<boolean>;
   setBackboneLinkEnabled: (name: string, enabled: boolean) => Promise<boolean>;
   deleteBackboneLink: (name: string) => Promise<boolean>;
+  openPages: (address?: string | null, focusAddress?: boolean) => void;
+  openPageAddress: (input: string) => Promise<void>;
+  openPageAt: (site: string, path: string) => Promise<void>;
+  loadPagesSites: () => Promise<void>;
+  refreshPagesPage: () => Promise<void>;
+  loadPagesCache: () => Promise<void>;
+  clearPagesCache: () => void;
+  consumePagesAddressFocus: () => void;
   pushToast: (toast: Omit<Toast, 'id'>) => void;
   dismissToast: (id: string) => void;
   handleEvent: (event: Envelope) => void;
@@ -549,6 +584,103 @@ function opsRestClient(settings: AppSettings): OpsRestClient {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* OpenWeb pages (v0.8)                                               */
+/* ------------------------------------------------------------------ */
+
+let pagesCacheRef: PagesCache | null = null;
+
+function pagesCache(): PagesCache {
+  if (!pagesCacheRef) pagesCacheRef = new PagesCache();
+  return pagesCacheRef;
+}
+
+function pagesRepository(settings: AppSettings, mode: TransportMode): PagesRepository {
+  const cache = pagesCache();
+  if (mode === 'demo') {
+    return new PagesRepository({ source: new DemoPagesSource(), cache });
+  }
+  const client = new PagesRestClient({
+    baseUrl: settings.bridgeUrl,
+    token: settings.token || null,
+    timeoutMs: 8000,
+  });
+  return new PagesRepository({ source: client, cache, getBridgeCache: () => client.getCache() });
+}
+
+function sortPagesCatalog(entries: PagesCatalogEntry[]): PagesCatalogEntry[] {
+  return [...entries].sort((left, right) => {
+    if (left.demo && !right.demo) return -1;
+    if (right.demo && !left.demo) return 1;
+    return left.title < right.title ? -1 : left.title > right.title ? 1 : 0;
+  });
+}
+
+/** Apply one repository open result to the store (shared by open/refresh). */
+function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, cache: PagesCache): void {
+  if (result.ok) {
+    const site = result.site;
+    const current = get().pagesSites;
+    const next = current
+      ? sortPagesCatalog([
+          ...current.filter((entry) => entry.site !== site.site),
+          {
+            site: site.site,
+            title: site.title,
+            version: site.version,
+            updatedMs: site.updatedMs,
+            index: site.index,
+            pageCount: site.pages.length || site.pageCount,
+            bytes: site.bytes,
+            verified: site.verified,
+            private: site.private,
+            cachedAtMs: site.cachedAtMs,
+            demo: site.demo,
+            pages: site.pages,
+            cached: result.fromCache || result.cacheStatus !== 'not-saved',
+          },
+        ])
+      : null;
+    set({
+      pagesPageLoading: false,
+      pagesPageFailure: null,
+      pagesActiveSite: site,
+      pagesActivePage: result.page,
+      pagesActiveDocument: result.document,
+      pagesActiveProvenance: result.provenance,
+      pagesActiveAddress: pageAddress(site.site, result.page.path),
+      pagesSites: next,
+      pagesCache: cache.report(),
+    });
+    return;
+  }
+
+  const cached = result.cached;
+  if (cached) {
+    set({
+      pagesPageLoading: false,
+      pagesPageFailure: result.failure,
+      pagesActiveSite: cached.site,
+      pagesActivePage: cached.page,
+      pagesActiveDocument: cached.document,
+      pagesActiveProvenance: cached.provenance,
+      pagesActiveAddress: pageAddress(cached.site.site, cached.page.path),
+      pagesCache: cache.report(),
+    });
+    return;
+  }
+
+  set({
+    pagesPageLoading: false,
+    pagesPageFailure: result.failure,
+    pagesActiveSite: null,
+    pagesActivePage: null,
+    pagesActiveDocument: null,
+    pagesActiveProvenance: null,
+    pagesCache: cache.report(),
+  });
+}
+
 function demoChannelInvite(channel: { channel_id: string; name: string } | undefined): string {
   const id = channel?.channel_id ?? 'demo-channel';
   const name = channel?.name ?? 'Private channel';
@@ -584,21 +716,27 @@ function syncScreenUrl(screen: Screen, helpSlug: string | null = null, helpAncho
     const url = new URL(window.location.href);
     const previous = url.toString();
     if (screen === 'backbone') {
-      url.pathname = `${url.pathname.replace(/\/(backbone|agents|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '')}/backbone`.replace(/\/+/g, '/');
+      url.pathname = `${url.pathname.replace(/\/(backbone|agents|pages|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '')}/backbone`.replace(/\/+/g, '/');
       url.searchParams.delete('screen');
       url.hash = '';
     } else if (screen === 'agents') {
-      url.pathname = `${url.pathname.replace(/\/(backbone|agents|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '')}/agents`.replace(/\/+/g, '/');
+      url.pathname = `${url.pathname.replace(/\/(backbone|agents|pages|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '')}/agents`.replace(/\/+/g, '/');
       url.searchParams.delete('screen');
       url.hash = '';
+    } else if (screen === 'pages') {
+      url.pathname = `${url.pathname.replace(/\/(backbone|agents|pages|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '')}/pages`.replace(/\/+/g, '/');
+      url.searchParams.delete('screen');
+      url.searchParams.delete('site');
+      url.searchParams.delete('path');
+      url.hash = '';
     } else if (screen === 'help') {
-      const base = url.pathname.replace(/\/(backbone|agents|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '');
+      const base = url.pathname.replace(/\/(backbone|agents|pages|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '');
       url.pathname = `/help${helpSlug ? `/${encodeURIComponent(helpSlug)}` : ''}`.replace(/\/+/g, '/');
       if (base && base !== '/') url.pathname = `${base.replace(/\/$/, '')}${url.pathname}`.replace(/\/+/g, '/');
       url.searchParams.delete('screen');
       url.hash = helpAnchor ? `#${helpAnchor}` : '';
     } else {
-      url.pathname = url.pathname.replace(/\/(backbone|agents|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '/');
+      url.pathname = url.pathname.replace(/\/(backbone|agents|pages|help(?:\/[A-Za-z0-9-]+)?)\/?$/, '/');
       url.searchParams.delete('screen');
       url.hash = '';
     }
@@ -881,6 +1019,22 @@ export const useAppStore = create<AppState>()((set, get) => ({
   backboneLinksError: null,
   backboneLinksUnsupported: false,
   backboneLinkSaving: null,
+  pagesSites: null,
+  pagesSitesLoading: false,
+  pagesSitesFailure: null,
+  pagesSitesCacheOnly: false,
+  pagesActiveSite: null,
+  pagesActivePage: null,
+  pagesActiveDocument: null,
+  pagesActiveProvenance: null,
+  pagesActiveAddress: null,
+  pagesPageLoading: false,
+  pagesPageFailure: null,
+  pagesCache: pagesCache().report(),
+  pagesBridgeCache: null,
+  pagesBridgeCacheFailure: null,
+  pagesCacheLoading: false,
+  pagesFocusAddress: false,
   mcpStatus: null,
 
   resolveAttachmentUrl: async (attachmentId, mime) => {
@@ -1088,6 +1242,176 @@ export const useAppStore = create<AppState>()((set, get) => ({
   closeThread: () => set({ activeThread: null, replyTo: null }),
 
   setReplyTo: (msgId) => set({ replyTo: msgId }),
+
+  /* -------------------- OpenWeb pages (v0.8) -------------------- */
+
+  openPages: (address = null, focusAddress = false) => {
+    const target = address?.trim() || null;
+    if (get().screen !== 'pages') {
+      set({ screen: 'pages', helpAnchor: null, pagesFocusAddress: focusAddress && !target });
+      syncScreenUrl('pages');
+    } else {
+      set({ pagesFocusAddress: focusAddress && !target });
+    }
+    if (target) void get().openPageAddress(target);
+  },
+
+  openPageAddress: async (input) => {
+    const trimmed = input.trim();
+    if (get().screen !== 'pages') {
+      set({ screen: 'pages', helpAnchor: null });
+      syncScreenUrl('pages');
+    }
+    const cache = pagesCache();
+    set({
+      pagesPageLoading: true,
+      pagesPageFailure: null,
+      pagesFocusAddress: false,
+      pagesActiveAddress: trimmed,
+    });
+    try {
+      const result = await pagesRepository(get().settings, get().mode).openPageAddress(trimmed);
+      applyPagesResult(set, get, result, cache);
+    } catch (error) {
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  openPageAt: async (site, path) => {
+    if (get().screen !== 'pages') {
+      set({ screen: 'pages', helpAnchor: null });
+      syncScreenUrl('pages');
+    }
+    const cache = pagesCache();
+    set({
+      pagesPageLoading: true,
+      pagesPageFailure: null,
+      pagesFocusAddress: false,
+      pagesActiveAddress: formatOmAddress(site, path),
+    });
+    try {
+      const result = await pagesRepository(get().settings, get().mode).openPageAt(site, path);
+      applyPagesResult(set, get, result, cache);
+    } catch (error) {
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  loadPagesSites: async () => {
+    if (get().pagesSitesLoading) return;
+    const cache = pagesCache();
+    set({ pagesSitesLoading: true, pagesSitesFailure: null });
+    try {
+      const result = await pagesRepository(get().settings, get().mode).catalog({
+        offline: get().connection === 'offline',
+      });
+      set({
+        pagesSites: result.entries,
+        pagesSitesLoading: false,
+        pagesSitesFailure: result.failure,
+        pagesSitesCacheOnly: result.cacheOnly,
+        pagesCache: cache.report(),
+      });
+    } catch (error) {
+      set({
+        pagesSitesLoading: false,
+        pagesSitesCacheOnly: true,
+        pagesSitesFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  refreshPagesPage: async () => {
+    const state = get();
+    const site = state.pagesActiveSite;
+    const page = state.pagesActivePage;
+    if (!site || !page) return;
+    const before = state.pagesActiveProvenance?.version ?? site.version;
+    const cache = pagesCache();
+    set({ pagesPageLoading: true, pagesPageFailure: null });
+    try {
+      const result = await pagesRepository(get().settings, get().mode).openPageAt(site.site, page.path, { refresh: true });
+      applyPagesResult(set, get, result, cache);
+      if (result.ok) {
+        if (result.provenance.version > before) {
+          get().pushToast({
+            kind: 'success',
+            title: 'Page updated',
+            message: `Now showing version ${result.provenance.version} (was ${before}).`,
+          });
+        } else {
+          get().pushToast({
+            kind: 'info',
+            title: 'You already have the newest copy',
+            message: 'The bridge offered the same version, so the saved page stays as it was.',
+          });
+        }
+      }
+    } catch (error) {
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  loadPagesCache: async () => {
+    if (get().pagesCacheLoading) return;
+    const cache = pagesCache();
+    set({ pagesCacheLoading: true, pagesBridgeCacheFailure: null });
+    try {
+      const report = await pagesRepository(get().settings, get().mode).cacheReport();
+      set({
+        pagesCache: report.local,
+        pagesBridgeCache: report.bridge,
+        pagesBridgeCacheFailure: report.bridgeFailure,
+        pagesCacheLoading: false,
+      });
+    } catch (error) {
+      set({
+        pagesCacheLoading: false,
+        pagesBridgeCacheFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  clearPagesCache: () => {
+    const cache = pagesCache();
+    const cleared = cache.clear();
+    const state = get();
+    set({
+      pagesCache: cache.report(),
+      pagesBridgeCache: null,
+      pagesSites: state.pagesSites ? state.pagesSites.map((entry) => ({ ...entry, cached: false })) : null,
+      pagesActiveSite: null,
+      pagesActivePage: null,
+      pagesActiveDocument: null,
+      pagesActiveProvenance: null,
+      pagesActiveAddress: null,
+      pagesPageFailure: null,
+    });
+    get().pushToast({
+      kind: 'info',
+      title: 'Saved pages cleared',
+      message:
+        cleared.entries === 0
+          ? 'There were no saved pages on this device.'
+          : `Removed ${cleared.entries} saved page${cleared.entries === 1 ? '' : 's'} from this device. The bridge keeps its own copy.`,
+    });
+  },
+
+  consumePagesAddressFocus: () => set({ pagesFocusAddress: false }),
 
   /* -------------------- settings -------------------- */
 

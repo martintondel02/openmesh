@@ -6,7 +6,7 @@
 import type { HelpAudience } from '../types/help';
 import { HELP_TIPS } from './help-tips';
 
-export type ControlScreen = 'chats' | 'map' | 'nodes' | 'contacts' | 'settings' | 'backbone' | 'agents' | 'onboarding';
+export type ControlScreen = 'chats' | 'pages' | 'map' | 'nodes' | 'contacts' | 'settings' | 'backbone' | 'agents' | 'onboarding';
 
 export interface ControlEntry {
   /** Stable id used by UI code/tests. */
@@ -27,6 +27,15 @@ export const CONTROL_REGISTRY: ControlEntry[] = [
   { id: 'onboarding.secure', screen: 'onboarding', label: 'Secure my node', helpKey: 'onboarding.secure', audience: 'beginner' },
   { id: 'onboarding.checklist', screen: 'onboarding', label: 'Setup checklist', helpKey: 'onboarding.checklist', audience: 'beginner' },
   { id: 'onboarding.invite', screen: 'onboarding', label: 'Channel invite', helpKey: 'onboarding.invite', audience: 'beginner' },
+
+  /* OpenWeb pages (v0.8) */
+  { id: 'pages.address', screen: 'pages', label: 'Mesh site address', helpKey: 'pages.address', audience: 'beginner' },
+  { id: 'pages.provenance', screen: 'pages', label: 'Checked provenance', helpKey: 'pages.provenance', audience: 'beginner' },
+  { id: 'pages.cache', screen: 'pages', label: 'Saved pages', helpKey: 'pages.cache', audience: 'beginner' },
+  { id: 'pages.airtime', screen: 'pages', label: 'Radio use for pages', helpKey: 'pages.airtime', audience: 'beginner' },
+  { id: 'pages.newer', screen: 'pages', label: 'Newer block', helpKey: 'pages.newer', audience: 'beginner' },
+  { id: 'pages.links', screen: 'pages', label: 'Page links', helpKey: 'pages.links', audience: 'beginner' },
+  { id: 'pages.image', screen: 'pages', label: 'Page image', helpKey: 'pages.image', audience: 'beginner' },
 
   /* settings — node & radio */
   { id: 'settings.node.name', screen: 'settings', label: 'Node name', helpKey: 'settings.node.name', audience: 'beginner' },

@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import {
   BookOpen,
   Bot,
+  Compass,
   ChevronDown,
   Copy,
   Map,
@@ -65,13 +66,14 @@ export function LogoMark({ size = 28, className }: { size?: number; className?: 
 /* ------------------------------------------------------------------ */
 
 interface NavItem {
-  screen: 'chats' | 'map' | 'nodes' | 'contacts' | 'backbone' | 'agents' | 'help' | 'settings';
+  screen: 'chats' | 'pages' | 'map' | 'nodes' | 'contacts' | 'backbone' | 'agents' | 'help' | 'settings';
   label: string;
   icon: LucideIcon;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { screen: 'chats', label: 'Chats', icon: MessageSquare },
+  { screen: 'pages', label: 'Pages', icon: Compass },
   { screen: 'map', label: 'Map', icon: Map },
   { screen: 'nodes', label: 'Nodes', icon: Radio },
   { screen: 'contacts', label: 'Contacts', icon: Users },
@@ -455,6 +457,7 @@ function Sidebar() {
 
 const SCREEN_TITLES: Record<string, { title: string; subtitle: string }> = {
   chats: { title: 'Chats', subtitle: 'Direct messages and shared channels' },
+  pages: { title: 'Pages', subtitle: 'Mesh sites at om:// addresses, cached for offline reading' },
   map: { title: 'Mesh map', subtitle: 'Live node positions and links' },
   nodes: { title: 'Nodes', subtitle: 'Everything your radio has heard' },
   contacts: { title: 'Contacts', subtitle: 'Verified identities you trust' },
@@ -475,6 +478,7 @@ function TopBar() {
   const backbonePeers = useAppStore((state) => state.backbonePeers.length);
   const setScreen = useAppStore((state) => state.setScreen);
   const openHelp = useAppStore((state) => state.openHelp);
+  const openPages = useAppStore((state) => state.openPages);
   const meta = SCREEN_TITLES[screen] ?? SCREEN_TITLES.chats!;
   const threadOpen = screen === 'chats' && Boolean(activeThread);
   const radioLink = describeRadioLink(hello, bridgeStatus);
@@ -526,6 +530,16 @@ function TopBar() {
             </button>
           ) : null}
         </div>
+        <button
+          type="button"
+          onClick={() => openPages(null, true)}
+          aria-label="Open a mesh site (om://)"
+          title="Open a mesh site (om://)"
+          className="focus-ring inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 text-slate-400 hover:border-emerald-400/25 hover:text-emerald-200"
+        >
+          <Compass className="h-3.5 w-3.5" aria-hidden="true" />
+          <span className="hidden font-mono text-3xs lg:inline">om://</span>
+        </button>
         <button
           type="button"
           onClick={() => openHelp()}
