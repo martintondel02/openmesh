@@ -423,6 +423,20 @@ Three flows, all over existing primitives:
 verifies the manifest, stores every block, and serves pages to its own clients with zero airtime.
 This is what makes cached navigation instant.
 
+**Authoring key and signing flow (implementation detail under ADR-0013).** The node identity's
+Ed25519 key is the default site key (ADR-0013 §9 item 6). Keeping the seed out of the CLI, the
+bridge exposes two token-authenticated routes: `GET /api/pages/authoring-key` returns only the
+public site key (`{"site_key":"<64 hex>","algorithm":"ed25519"}`), and `POST /api/pages/sign`
+accepts `{"confirm":true,"manifest_body":"<base64 canonical ManifestBody>"}`, checks that the
+body's `site` equals the bridge identity's public key, enforces the §5.2 manifest limits, and
+returns the detached Ed25519 signature plus the canonical `ManifestEnvelope` (`400`
+malformed/unsupported, `401` unauthenticated, `409` site mismatch, `413` oversize). Signing is
+deterministic, so the same body always yields the same signature. `pages pack` uses these routes
+through its existing `--api`/`--token` client when `site.json` has no TEST-ONLY `test_key`; the
+seed is never read or sent. The checked-in TEST-ONLY fixture key remains the deterministic offline
+path for tests. If no bridge is reachable, `pages pack` fails with an actionable message instead
+of inventing an offline key format.
+
 **B. Publish to a remote bridge (v0.8).**
 The author's bridge sends the manifest and each referenced block as ordinary **attachment
 resources** to the serving bridge's node id, exactly like media today
@@ -720,12 +734,20 @@ Unresolved owner decisions are listed in §11.
 | --- | --- |
 | `crates/openmesh-core/src/pages.rs` (new) | OMPage v1 types, limits, JSON↔canonical CBOR, path/address validation, block ids, manifest body/envelope, sign/verify using the existing Ed25519 identity, version/downgrade checks. IO-free, usable by bridge/CLI/FFI. |
 | `crates/openmesh-bridge/src/pages.rs` (new) | Page store (§8), ingest on page-MIME resources, manifest verification, quotas/LRU, publish/pack ingest, request server rules (§6.3). |
-| Bridge REST/WS | `POST /api/pages/publish` (bundle upload, token-authenticated, confirm-gated like other writes), `GET /api/pages/sites`, `GET /api/pages/sites/:key` (site metadata + page list), `GET /api/pages/sites/:key/page?path=<page-path>` (one page; query param keeps `/`-bearing paths unambiguous), `GET /api/pages/cache`, `DELETE /api/pages/cache`; WS events `page_site`, `page_fetch_progress`, `page_cache`. All routes must be added to `docs/api/openapi.json` (`scripts/check_openapi.py`). Additive event/command types only ([WEBSOCKET-API §7](../architecture/WEBSOCKET-API.md#7-versioning)). |
+| Bridge REST/WS | `GET /api/pages/authoring-key` (public site key only) and `POST /api/pages/sign` (confirm-gated signature over a canonical manifest body; never returns the seed), `POST /api/pages/publish` (bundle upload, token-authenticated, confirm-gated like other writes), `GET /api/pages/sites`, `GET /api/pages/sites/:key` (site metadata + page list), `GET /api/pages/sites/:key/page?path=<page-path>` (one page; query param keeps `/`-bearing paths unambiguous), `GET /api/pages/cache`, `DELETE /api/pages/cache`; WS events `page_site`, `page_fetch_progress`, `page_cache`. All routes must be added to `docs/api/openapi.json` (`scripts/check_openapi.py`). Additive event/command types only ([WEBSOCKET-API §7](../architecture/WEBSOCKET-API.md#7-versioning)). |
 | `apps/web` | OMPage renderer using existing design tokens, address bar + site view, cached/live/offline states, provenance labels, explicit fetch + prefetch dialogs, HelpTips; no new runtime dependencies. |
 | `apps/android` | v0.9 parity; v0.8 keeps the app working (page messages/resources ignored gracefully). |
-| `crates/openmesh-cli` | `pages pack` (from a source dir to `.ompb`: canonical CBOR, hashes, signature, limit/cap checks per `--profile`), `pages validate`, `pages publish` (to a local/remote bridge), `pages serve` (authoring preview server), `pages browse` (TUI), `pages cache` (list/clear). |
+| `crates/openmesh-cli` | `pages pack` (from a source dir to `.ompb`: canonical CBOR, hashes, signature, limit/cap checks per `--profile`; signs through the bridge authoring-key/sign routes when no TEST-ONLY key is present, and keeps the fixture key path for deterministic tests), `pages validate`, `pages publish` (to a local/remote bridge), `pages serve` (authoring preview server), `pages browse` (TUI), `pages cache` (list/clear). |
 | MCP | v0.8 read tools `pages_get`/`pages_cache`, write tool `pages_publish` with `confirm: true`; `pages_mirror` deferred to v0.9. AI-NATIVE.md §1.1 and `docs/agents/mcp.md` must be updated in the same change (contract parity). |
 | Docs/help | This document + ADR-0013; new help topic "Pages and sites" in `content/help/` + `index.json`; operator notes (cache quotas, private-page defaults) in the relevant guide. |
+
+Authoring-key routes added for production packing:
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/api/pages/authoring-key` | `200` `{ "site_key": "<64 lowercase hex>", "algorithm": "ed25519" }` derived from the public key only; token required. |
+| `POST` | `/api/pages/sign` | `200` `{ "site_key", "signature": "<base64 64-byte Ed25519>", "envelope": "<base64 canonical ManifestEnvelope>" }`; body `{ "confirm": true, "manifest_body": "<base64 canonical ManifestBody>" }`; `400` malformed/unsupported/limits/missing confirm, `401` unauthenticated, `409` site-key mismatch, `413` oversize. |
+
 
 ### 10.2 Tests, fixtures and gates
 

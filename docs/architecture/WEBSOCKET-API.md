@@ -450,6 +450,8 @@ address, and is not returned by the API.
 | GET | `/api/contacts` | Contacts. |
 | GET | `/api/attachments/:id` | Raw bytes with `Content-Type` from the stored metadata. |
 | POST | `/api/attachments` | Raw body upload (`Content-Type` required, `X-OpenMesh-Filename` optional). Returns `{ "id": "att_…", "size": n, "sha256": "…" }`. Max 32 MiB. |
+| GET | `/api/pages/authoring-key` | Bridge OMPage authoring key: `{ "site_key": "<64 hex>", "algorithm": "ed25519" }`, derived from the node identity's public key only (never the seed). `pages pack` uses it for production authoring. |
+| POST | `/api/pages/sign` | Sign one canonical OMPage manifest body with the bridge node identity. JSON `{ "confirm": true, "manifest_body": "<base64 canonical ManifestBody>" }`; returns `{ "site_key", "signature": "<base64 64-byte Ed25519>", "envelope": "<base64 canonical ManifestEnvelope>" }`. `400` malformed/unsupported/missing confirm, `401` unauthenticated, `409` manifest site ≠ authoring key, `413` oversize. Deterministic and idempotent; never returns or logs the seed. |
 | POST | `/api/pages/publish` | Publish a signed OMPage bundle (JSON; `confirm:true`). Verifies signature and every block hash before storing; `409` for rollback/equivocation, `413` for oversize. |
 | GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. |
 | GET | `/api/pages/sites/:key` | Cached site metadata, page list, MIME and reader diagnostics. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest (flow C, `202`). |

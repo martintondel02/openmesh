@@ -3529,6 +3529,68 @@
           }
         ]
       },
+      "PagesAuthoringKey": {
+        "type": "object",
+        "required": [
+          "site_key",
+          "algorithm"
+        ],
+        "properties": {
+          "site_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Full 32-byte Ed25519 public key of the bridge node identity (the OMPage site key), lowercase hex."
+          },
+          "algorithm": {
+            "type": "string",
+            "const": "ed25519",
+            "description": "Signature algorithm of the authoring key."
+          }
+        }
+      },
+      "PagesSignRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "manifest_body"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Explicit confirmation for this write."
+          },
+          "manifest_body": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Canonical CBOR `ManifestBody` bytes (`ManifestBody::canonical_bytes`). Its `site` must equal the bridge authoring key."
+          }
+        }
+      },
+      "PagesSignResult": {
+        "type": "object",
+        "required": [
+          "site_key",
+          "signature",
+          "envelope"
+        ],
+        "properties": {
+          "site_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "signature": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Base64 of the 64-byte Ed25519 signature over `openmesh/v1/page-manifest || SHA-256(body bytes)`."
+          },
+          "envelope": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Base64 canonical CBOR manifest envelope `{body:bstr,sig:bstr(64)}` for `POST /api/pages/publish`."
+          }
+        }
+      },
       "PagesPublishRequest": {
         "type": "object",
         "required": [
@@ -7344,6 +7406,151 @@
                 "example": {
                   "error": "internal",
                   "message": "…"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/authoring-key": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Get the bridge authoring site key",
+        "description": "Returns the Ed25519 public key that the bridge uses as the OMPage site key for production authoring (ADR-0013 §9 item 6). Only the public key is exposed; the identity seed never leaves the bridge. `pages pack` uses it to discover the site key before asking `POST /api/pages/sign` for a signature.",
+        "responses": {
+          "200": {
+            "description": "Bridge authoring key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagesAuthoringKey"
+                },
+                "example": {
+                  "site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+                  "algorithm": "ed25519"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized",
+                  "code": "unauthorized",
+                  "message": "…",
+                  "help_topic": "getting-started"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/sign": {
+      "post": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Sign a canonical OMPage manifest body",
+        "description": "Signs one canonical `ManifestBody` with the bridge node identity without exposing the seed. The body is parsed as the core `ManifestBody`, must satisfy the v1 manifest limits (≤ 8 pages, ≤ 16 assets, unique paths, index present), and its `site` must equal `GET /api/pages/authoring-key`. The response is deterministic and idempotent for the same body. `confirm` must be `true`; the body is bounded and oversized requests are rejected with `413`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PagesSignRequest"
+              },
+              "example": {
+                "confirm": true,
+                "manifest_body": "p2J2AXNzaXRlWB…"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Detached signature and signed manifest envelope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagesSignResult"
+                },
+                "example": {
+                  "site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+                  "signature": "uL3V…",
+                  "envelope": "omJib2R5WB…"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON/base64/CBOR body, missing confirmation, unsupported manifest version or failed manifest limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bad_request",
+                  "code": "bad_request",
+                  "message": "…",
+                  "help_topic": "getting-started"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized",
+                  "code": "unauthorized",
+                  "message": "…",
+                  "help_topic": "getting-started"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Manifest `site` does not match the bridge authoring key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "conflict",
+                  "code": "conflict",
+                  "message": "…",
+                  "help_topic": "getting-started"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body or manifest body exceeds the sign endpoint limits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too_large",
+                  "code": "too_large",
+                  "message": "…",
+                  "help_topic": "getting-started"
                 }
               }
             }

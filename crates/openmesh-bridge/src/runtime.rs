@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
-use openmesh_core::pages::{BlockId, PagePath, SiteKey};
+use openmesh_core::pages::{BlockId, ManifestBody, ManifestEnvelope, PagePath, SiteKey};
 use openmesh_core::regulatory;
 use openmesh_core::services::{caps, group_signature_payload};
 use openmesh_core::{
@@ -363,6 +363,35 @@ pub async fn queue_command(shared: &Shared, kind: CommandKind) -> Result<(), Com
         .map_err(|_| CommandError::new("unavailable", "bridge engine is not available"))
 }
 
+/// Signing capability for OpenWeb page manifests (ADR-0013 §9 item 6).
+///
+/// Holds the bridge node identity owned by the runtime so the REST authoring routes can sign a
+/// canonical [`ManifestBody`] without ever exposing, copying into an API response, or logging the
+/// seed. Only the public site key and detached signatures leave this type.
+pub struct PageAuthoring {
+    identity: Identity,
+    site_key: SiteKey,
+}
+
+impl PageAuthoring {
+    /// Wrap the bridge identity. The caller keeps ownership of its own copy for the engine.
+    pub fn new(identity: Identity) -> Self {
+        // Compute the public site key once; the GET route never needs the signing key.
+        let site_key = SiteKey::from_identity(&identity);
+        Self { identity, site_key }
+    }
+
+    /// Site key derived from the identity's Ed25519 public key only (`om://` authoring address).
+    pub fn site_key(&self) -> SiteKey {
+        self.site_key
+    }
+
+    /// Validate and sign one canonical manifest body with the bridge identity.
+    pub fn sign(&self, body: &ManifestBody) -> openmesh_core::Result<ManifestEnvelope> {
+        body.sign(&self.identity)
+    }
+}
+
 /// Everything the API layer and transports share with the engine task.
 pub struct Shared {
     pub snapshot: Arc<RwLock<Snapshot>>,
@@ -370,6 +399,8 @@ pub struct Shared {
     pub attachments: Arc<AttachmentStore>,
     /// OpenWeb page bundle store (pages.md §8).
     pub pages: Arc<PageStore>,
+    /// Bridge authoring key capability: public site key + manifest signatures, never the seed.
+    pub authoring: Arc<PageAuthoring>,
     pub events: broadcast::Sender<Arc<str>>,
     pub commands: mpsc::Sender<EngineInput>,
     pub started_at_ms: u64,

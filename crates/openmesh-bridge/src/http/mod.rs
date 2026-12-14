@@ -25,7 +25,8 @@ use crate::pages::{MAX_PUBLISH_BODY_BYTES, PageError, PageRead};
 use crate::runtime::{self, CommandError, CommandKind, Shared};
 use crate::store::Store;
 use crate::transport::backbone::BackboneManager;
-use openmesh_core::pages::{BlockId, PagePath, SiteKey};
+use openmesh_core::pages::{BlockId, ManifestBody, PagePath, SiteKey, limits};
+use openmesh_core::services::cbor_from_bytes;
 
 use serde_json::Value;
 
@@ -33,6 +34,8 @@ use serde_json::Value;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum body for non-attachment endpoints.
 const MAX_JSON_BODY: usize = 1024 * 1024;
+/// Maximum body for `POST /api/pages/sign` (base64 `ManifestBody` plus JSON framing).
+const MAX_SIGN_BODY_BYTES: usize = 16 * 1024;
 /// Maximum concurrent HTTP/WS connections handled at once (loopback API; generous but bounded).
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// Deadline for receiving a complete request head and body.
@@ -614,6 +617,14 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
             HttpResponse::json(outcome.status, outcome.body)
         }
         // --- OpenWeb pages (docs/design/pages.md §8/§10.3) --------------------------------
+        ("GET", "/api/pages/authoring-key") => HttpResponse::json(
+            200,
+            serde_json::json!({
+                "site_key": state.shared.authoring.site_key().to_hex(),
+                "algorithm": "ed25519",
+            }),
+        ),
+        ("POST", "/api/pages/sign") => sign_pages(request, state),
         ("POST", "/api/pages/publish") => publish_pages(request, state).await,
         ("GET", "/api/pages/sites") => match state.shared.pages.list_sites() {
             Ok(sites) => HttpResponse::json(200, serde_json::json!({ "sites": sites })),
@@ -1038,6 +1049,9 @@ fn summarize_activity(request: &HttpRequest) -> String {
         ("POST", "/api/pages/publish") => {
             format!("publish page bundle ({} bytes)", request.body.len())
         }
+        ("POST", "/api/pages/sign") => {
+            format!("sign page manifest ({} bytes)", request.body.len())
+        }
         ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
@@ -1271,6 +1285,84 @@ fn fetch_peer(request: &HttpRequest) -> Result<openmesh_core::NodeId, HttpRespon
                 }),
             )
         })
+}
+
+#[derive(serde::Deserialize)]
+struct PageSignBody {
+    #[serde(default)]
+    confirm: bool,
+    manifest_body: String,
+}
+
+/// Sign one canonical `ManifestBody` with the bridge authoring identity.
+///
+/// Token authentication happens before the router; this endpoint adds the bounded-body,
+/// `confirm`, v1 manifest-limit and site-key checks from docs/design/pages.md §10.1. The identity
+/// seed never appears in the request, the response or the activity log.
+fn sign_pages(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_SIGN_BODY_BYTES {
+        return HttpResponse::error(413, "too_large");
+    }
+    let body: PageSignBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(&format!("invalid sign body: {error}")),
+    };
+    if !body.confirm {
+        return confirmation_required("confirm must be true to sign a page manifest");
+    }
+    let Some(body_bytes) = crate::json::b64_decode(&body.manifest_body) else {
+        return bad_request("manifest_body must be base64 of the canonical ManifestBody bytes");
+    };
+    if body_bytes.len() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
+        return page_error_response(PageError::TooLarge(format!(
+            "manifest body is {} B, over the hard limit of {} B",
+            body_bytes.len(),
+            limits::MAX_MANIFEST_ENVELOPE_BYTES
+        )));
+    }
+    let manifest: ManifestBody = match cbor_from_bytes(&body_bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return bad_request(&format!(
+                "manifest_body is not a valid canonical ManifestBody: {error}"
+            ));
+        }
+    };
+    if let Err(error) = manifest.validate() {
+        return bad_request(&format!("manifest_body is invalid: {error}"));
+    }
+    if manifest.canonical_bytes() != body_bytes {
+        return bad_request(
+            "manifest_body must be canonical CBOR produced from the same ManifestBody fields",
+        );
+    }
+    let site_key = state.shared.authoring.site_key();
+    if manifest.site != site_key {
+        return page_error_response(PageError::Conflict(format!(
+            "manifest site {} does not match the bridge authoring key {}",
+            manifest.site.to_hex(),
+            site_key.to_hex()
+        )));
+    }
+    match state.shared.authoring.sign(&manifest) {
+        Ok(envelope) => {
+            let envelope_bytes = envelope.to_bytes();
+            HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "site_key": site_key.to_hex(),
+                    "signature": b64(&envelope.sig),
+                    "envelope": b64(&envelope_bytes),
+                }),
+            )
+        }
+        Err(openmesh_core::Error::PayloadTooLarge { size, max }) => {
+            page_error_response(PageError::TooLarge(format!(
+                "manifest envelope is {size} B, over the hard limit of {max} B"
+            )))
+        }
+        Err(error) => bad_request(&format!("signing the manifest failed: {error}")),
+    }
 }
 
 async fn publish_pages(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
@@ -1651,6 +1743,7 @@ async fn read_request(
                     let body_cap = match target.split('?').next() {
                         Some("/api/attachments") => MAX_ATTACHMENT_BYTES,
                         Some("/api/pages/publish") => MAX_PUBLISH_BODY_BYTES,
+                        Some("/api/pages/sign") => MAX_SIGN_BODY_BYTES,
                         _ => MAX_JSON_BODY,
                     };
                     if content_length > body_cap
@@ -1997,6 +2090,205 @@ mod tests {
             upload.starts_with("HTTP/1.1 413 "),
             "oversized upload body must be a 413: {upload}"
         );
+    }
+
+    fn response_json(response: &str) -> Value {
+        let (_, body) = response
+            .split_once("\r\n\r\n")
+            .expect("response has a body");
+        serde_json::from_str(body).expect("response JSON")
+    }
+
+    fn response_status(response: &str) -> u16 {
+        response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("response status")
+    }
+
+    async fn post_pages_sign(addr: SocketAddr, token: Option<&str>, body: &Value) -> String {
+        let payload = serde_json::to_vec(body).expect("sign body JSON");
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "POST /api/pages/sign HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let mut request = head.into_bytes();
+        request.extend_from_slice(&payload);
+        raw_request(addr, request).await
+    }
+
+    async fn bridge_authoring_key(addr: SocketAddr, authenticated: bool) -> String {
+        let auth = if authenticated {
+            "Authorization: Bearer integration-test-token\r\n"
+        } else {
+            ""
+        };
+        raw_request(
+            addr,
+            format!(
+                "GET /api/pages/authoring-key HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n"
+            )
+            .into_bytes(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn pages_authoring_key_and_sign_returns_a_verifiable_deterministic_envelope() {
+        let bridge = start_api_only_bridge().await;
+
+        let response = bridge_authoring_key(bridge.addr, true).await;
+        assert_eq!(response_status(&response), 200, "{response}");
+        let value = response_json(&response);
+        let site_hex = value["site_key"].as_str().expect("site key").to_string();
+        assert_eq!(site_hex.len(), 64, "site key must be full 32-byte hex");
+        assert!(
+            site_hex
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(value["algorithm"], "ed25519");
+
+        let site = SiteKey::from_hex(&site_hex).expect("site key parses");
+        let index = PagePath::parse("index").expect("index path");
+        let manifest = ManifestBody::new(
+            site,
+            7,
+            1_700_000_000_000,
+            index.clone(),
+            vec![openmesh_core::pages::PageEntry {
+                path: index,
+                title: "Bridge signed".into(),
+                block: BlockId::from_bytes([7; 32]),
+                size: 42,
+            }],
+        );
+        let request = serde_json::json!({
+            "confirm": true,
+            "manifest_body": b64(&manifest.canonical_bytes()),
+        });
+
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 200, "{response}");
+        let value = response_json(&response);
+        assert_eq!(value["site_key"], site_hex);
+        let signature = crate::json::b64_decode(value["signature"].as_str().expect("signature"))
+            .expect("signature base64");
+        assert_eq!(signature.len(), 64);
+        let envelope_bytes = crate::json::b64_decode(value["envelope"].as_str().expect("envelope"))
+            .expect("envelope base64");
+        let verified = openmesh_core::pages::verify_manifest(&envelope_bytes, &site)
+            .expect("bridge signature verifies");
+        assert_eq!(verified.body, manifest);
+        assert_eq!(&verified.signature[..], &signature[..]);
+
+        // Same body -> same signature and envelope, byte for byte.
+        let repeat = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&repeat), 200, "{repeat}");
+        let repeat = response_json(&repeat);
+        assert_eq!(repeat["signature"], value["signature"]);
+        assert_eq!(repeat["envelope"], value["envelope"]);
+
+        bridge.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pages_sign_rejects_wrong_site_malformed_oversize_and_unauthenticated() {
+        let bridge = start_api_only_bridge().await;
+
+        let response = bridge_authoring_key(bridge.addr, true).await;
+        let site_hex = response_json(&response)["site_key"]
+            .as_str()
+            .expect("site key")
+            .to_string();
+        let index = PagePath::parse("index").expect("index path");
+        let valid = |site: SiteKey| {
+            ManifestBody::new(
+                site,
+                7,
+                1_700_000_000_000,
+                index.clone(),
+                vec![openmesh_core::pages::PageEntry {
+                    path: index.clone(),
+                    title: "Index".into(),
+                    block: BlockId::from_bytes([8; 32]),
+                    size: 12,
+                }],
+            )
+        };
+
+        // Wrong site: structurally valid, but signed by a different identity -> 409.
+        let other = valid(SiteKey::from_bytes([0x11; 32]));
+        let request = serde_json::json!({
+            "confirm": true,
+            "manifest_body": b64(&other.canonical_bytes()),
+        });
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 409, "{response}");
+        assert_eq!(response_json(&response)["code"], "conflict");
+
+        // Malformed base64 -> 400.
+        let request = serde_json::json!({ "confirm": true, "manifest_body": "not base64!" });
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 400, "{response}");
+
+        // Valid base64 but not canonical ManifestBody CBOR -> 400.
+        let request = serde_json::json!({
+            "confirm": true,
+            "manifest_body": b64(b"not a manifest body"),
+        });
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 400, "{response}");
+
+        // Unsupported manifest format version -> 400 (core validates v1 only).
+        let mut unsupported = valid(SiteKey::from_hex(&site_hex).expect("site"));
+        unsupported.v = 2;
+        let request = serde_json::json!({
+            "confirm": true,
+            "manifest_body": b64(&unsupported.canonical_bytes()),
+        });
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 400, "{response}");
+
+        // Missing confirm -> 400 confirmation_required.
+        let good = valid(SiteKey::from_hex(&site_hex).expect("site"));
+        let request = serde_json::json!({ "manifest_body": b64(&good.canonical_bytes()) });
+        let response = post_pages_sign(bridge.addr, Some("integration-test-token"), &request).await;
+        assert_eq!(response_status(&response), 400, "{response}");
+        assert_eq!(
+            response_json(&response)["code"],
+            "confirmation_required",
+            "{response}"
+        );
+
+        // Unauthenticated -> 401; the key endpoint uses the same normal auth middleware.
+        let request = serde_json::json!({
+            "confirm": true,
+            "manifest_body": b64(&good.canonical_bytes()),
+        });
+        let response = post_pages_sign(bridge.addr, None, &request).await;
+        assert_eq!(response_status(&response), 401, "{response}");
+        let response = bridge_authoring_key(bridge.addr, false).await;
+        assert_eq!(response_status(&response), 401, "{response}");
+
+        // Oversized body is rejected from the declared Content-Length before buffering -> 413.
+        let response = raw_request(
+            bridge.addr,
+            format!(
+                "POST /api/pages/sign HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer integration-test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_SIGN_BODY_BYTES + 1
+            )
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(response_status(&response), 413, "{response}");
+
+        bridge.shutdown().await;
     }
 
     #[test]

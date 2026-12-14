@@ -159,6 +159,9 @@ impl Bridge {
         let attachments = Arc::new(AttachmentStore::open(&options.data_dir, store.clone())?);
         let seed = token::load_or_create_seed(&options.identity_seed_path)?;
         let identity = Identity::from_seed(&seed);
+        // The REST authoring routes sign page manifests through a capability that only exposes
+        // the public site key and detached signatures; the engine keeps its own identity copy.
+        let authoring = Arc::new(runtime::PageAuthoring::new(identity.clone()));
 
         // 2. Runtime configuration: persisted, overridable from the command line.
         let mut config: RuntimeConfig = store.get_meta_json("config")?.unwrap_or_default();
@@ -369,6 +372,7 @@ impl Bridge {
             store: store.clone(),
             attachments: attachments.clone(),
             pages: pages.clone(),
+            authoring: authoring.clone(),
             events: events.clone(),
             commands: commands_tx.clone(),
             started_at_ms,

@@ -266,9 +266,13 @@ enum PagesCommand {
     /// Pack a site directory into a deterministic .ompb bundle (canonical CBOR + signed manifest).
     ///
     /// The source directory holds `site.json` (version, updated_ms, index, pages) and the
-    /// authoring page files it lists. Signing uses the TEST-ONLY `test_key.seed_hex` recorded in
-    /// that descriptor; the v0.8 contract does not expose the bridge node identity to an offline
-    /// command, so production signing is reported as a gap rather than inventing a key format.
+    /// authoring page files it lists. For production authoring (no TEST-ONLY `test_key` in
+    /// site.json) the command asks the bridge at --api/--token for its authoring site key
+    /// (`GET /api/pages/authoring-key`) and a detached signature over the canonical manifest
+    /// body (`POST /api/pages/sign`); the identity seed never leaves the bridge. The checked-in
+    /// TEST-ONLY `test_key.seed_hex` fixture path remains for deterministic offline tests. If no
+    /// bridge is reachable, the command fails with an actionable message; it never reads identity
+    /// files or seeds.
     Pack {
         /// Site directory with site.json and its authoring pages.
         site_dir: PathBuf,
@@ -2355,7 +2359,7 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
             out,
             profile,
             region,
-        } => pages_pack(site_dir, out, profile, region),
+        } => pages_pack(cli, site_dir, out, profile, region).await,
         PagesCommand::Publish { bundle, yes } => pages_publish(cli, bundle, *yes).await,
         PagesCommand::Browse { address } => pages_browse(cli, address).await,
         PagesCommand::Sites => pages_sites(cli).await,
@@ -2437,7 +2441,7 @@ fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
     let mut summary = Vec::new();
 
     if descriptor_path.is_file() {
-        match build_site_from_descriptor(dir, None) {
+        match build_site_from_descriptor(dir, None, None) {
             Ok((_descriptor, pages, manifest, envelope)) => {
                 let mut total = 0usize;
                 for (index, page) in pages.iter().enumerate() {
@@ -2877,6 +2881,7 @@ struct BuiltPage {
 fn build_site_from_descriptor(
     dir: &Path,
     identity: Option<&Identity>,
+    site_override: Option<SiteKey>,
 ) -> Result<(
     SiteDescriptor,
     Vec<BuiltPage>,
@@ -2889,9 +2894,12 @@ fn build_site_from_descriptor(
         .or_else(|| descriptor.test_key.as_ref().map(Identity::from_seed));
     // Validation does not need a key: a descriptor without one gets a placeholder site key and
     // no envelope, and the caller reports that the manifest cannot be signed/verified offline.
+    // Production packing passes the bridge authoring key as `site_override` and asks the bridge
+    // for the signature afterwards (the seed never reaches this process).
     let site = signing_identity
         .as_ref()
         .map(SiteKey::from_identity)
+        .or(site_override)
         .unwrap_or_else(|| SiteKey::from_bytes([0u8; 32]));
     let index = PagePath::parse(&descriptor.index).with_context(|| {
         format!(
@@ -3127,7 +3135,114 @@ fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
     Ok(base.join(candidate))
 }
 
-fn pages_pack(site_dir: &Path, out: &Path, profile_name: &str, region_name: &str) -> Result<u8> {
+/// Fetch the bridge authoring site key for production `pages pack`.
+///
+/// Only the Ed25519 public key is requested. The bridge signs later; this process never sees or
+/// reads the identity seed. A missing bridge is a clear, actionable failure (never a silent
+/// fallback to an offline key format that does not exist in v0.8).
+async fn fetch_authoring_site_key(cli: &Cli) -> Result<SiteKey> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let value = http_json("GET", &base, "/api/pages/authoring-key", &token, None)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot sign this site: site.json has no TEST-ONLY test_key and the bridge \
+                 authoring key at {base} is unavailable. Start the bridge \
+                 (`openmesh-bridge --demo`) and retry, or pass --api/--token pointing at a \
+                 running bridge. The bridge node identity is the authoring key; never put a \
+                 production seed in site.json."
+            )
+        })?;
+    let algorithm = value
+        .get("algorithm")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if algorithm != "ed25519" {
+        bail!(
+            "bridge authoring key uses unsupported algorithm '{algorithm}' (expected ed25519); \
+             upgrade the bridge or use the checked-in TEST-ONLY fixture key for offline tests"
+        );
+    }
+    let key = value
+        .get("site_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bridge authoring key response has no site_key"))?;
+    SiteKey::from_hex(key).context("bridge authoring key response is not a 64-hex site key")
+}
+
+/// Ask the bridge to sign the canonical manifest body and rebuild the envelope locally.
+///
+/// The response also carries `envelope`; it is parsed and verified against the bridge site key so
+/// a misbehaving or stale bridge cannot make `pages pack` emit a bundle that `pages publish`
+/// would later reject.
+async fn sign_manifest_via_bridge(cli: &Cli, manifest: &ManifestBody) -> Result<ManifestEnvelope> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let body_bytes = manifest.canonical_bytes();
+    let request = json!({
+        "confirm": true,
+        "manifest_body": base64_encode(&body_bytes),
+    });
+    let value = http_json("POST", &base, "/api/pages/sign", &token, Some(request))
+        .await
+        .with_context(|| {
+            format!(
+                "the bridge at {base} could not sign the page manifest (POST /api/pages/sign); \
+                 check that the bridge is running with the same identity and that this CLI token \
+                 is valid"
+            )
+        })?;
+    let returned_key = value
+        .get("site_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bridge sign response has no site_key"))?;
+    let returned_key = SiteKey::from_hex(returned_key)
+        .context("bridge sign response site_key is not a 64-hex site key")?;
+    if returned_key != manifest.site {
+        bail!(
+            "bridge sign response is for site {}, but the packed manifest is for {}; the bridge \
+             identity changed while packing",
+            returned_key.to_hex(),
+            manifest.site.to_hex()
+        );
+    }
+    let signature = value
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bridge sign response has no signature"))?;
+    let signature = base64_decode(signature).context("bridge signature is not base64")?;
+    if signature.len() != 64 {
+        bail!("bridge signature is {} bytes, expected 64", signature.len());
+    }
+    let envelope = value
+        .get("envelope")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("bridge sign response has no envelope"))?;
+    let envelope_bytes = base64_decode(envelope).context("bridge envelope is not base64")?;
+    let parsed = ManifestEnvelope::from_bytes(&envelope_bytes)
+        .context("bridge envelope is not a canonical manifest envelope")?;
+    if parsed.body != body_bytes {
+        bail!("bridge envelope body differs from the canonical manifest body that was signed");
+    }
+    if parsed.sig[..] != signature[..] {
+        bail!("bridge signature field does not match the returned manifest envelope");
+    }
+    let verified = verify_manifest(&envelope_bytes, &manifest.site)
+        .context("bridge returned an invalid manifest signature")?;
+    if verified.body.canonical_bytes() != body_bytes {
+        bail!("bridge returned a manifest body that does not round-trip canonically");
+    }
+    Ok(parsed)
+}
+
+async fn pages_pack(
+    cli: &Cli,
+    site_dir: &Path,
+    out: &Path,
+    profile_name: &str,
+    region_name: &str,
+) -> Result<u8> {
     if !site_dir.is_dir() {
         bail!(
             "{}: site directory does not exist (expected site.json and its page files)",
@@ -3136,29 +3251,41 @@ fn pages_pack(site_dir: &Path, out: &Path, profile_name: &str, region_name: &str
     }
     let (profile, region) = page_profile(profile_name, region_name)?;
     let cap = util::max_attachment_bytes(profile, region);
-    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None)?;
-    let Some(envelope) = envelope else {
-        bail!(
-            "{}: site.json has no test_key.seed_hex. The v0.8 contract makes the bridge node \
-             identity the authoring key but exposes no offline identity/sign API, and defines no \
-             --identity/--key-file flag. Signing for production is a contract gap; use the \
-             checked-in TEST-ONLY fixture key or ask the owner to define the key flow.",
-            site_dir.join("site.json").display()
-        );
+    let (descriptor, pages, mut manifest, envelope) =
+        build_site_from_descriptor(site_dir, None, None)?;
+    let envelope = match envelope {
+        Some(envelope) => {
+            // Checked-in TEST-ONLY fixture path: deterministic and fully offline.
+            if !descriptor
+                .test_key_warning
+                .as_deref()
+                .unwrap_or("")
+                .contains("TEST")
+            {
+                bail!(
+                    "{}: test_key.warning must contain \"TEST\". Offline signing is limited to \
+                     the documented TEST-ONLY fixture key; a production seed must never be \
+                     smuggled in through site.json.",
+                    site_dir.join("site.json").display()
+                );
+            }
+            envelope
+        }
+        None => {
+            // Production authoring: the bridge node identity is the authoring key (ADR-0013
+            // §9 item 6). Ask the bridge for its public site key, then for a signature over the
+            // canonical body. Nothing here reads identity files or a seed.
+            let site = fetch_authoring_site_key(cli).await?;
+            manifest.site = site;
+            manifest.validate().with_context(|| {
+                format!(
+                    "{}: the bridge authoring key yields an invalid manifest",
+                    site_dir.join("site.json").display()
+                )
+            })?;
+            sign_manifest_via_bridge(cli, &manifest).await?
+        }
     };
-    if !descriptor
-        .test_key_warning
-        .as_deref()
-        .unwrap_or("")
-        .contains("TEST")
-    {
-        bail!(
-            "{}: test_key.warning must contain \"TEST\". Offline signing is limited to the \
-             documented TEST-ONLY fixture key; the bridge node identity is not exposed to this \
-             command, so a production seed must not be smuggled in through site.json.",
-            site_dir.join("site.json").display()
-        );
-    }
 
     for page in &pages {
         if page.bytes.len() > cap {
@@ -5918,8 +6045,8 @@ mod tests {
         assert!(format!("{error:#}").contains("no such file"));
     }
 
-    #[test]
-    fn pages_pack_enforces_the_profile_cap_including_long_slow() {
+    #[tokio::test]
+    async fn pages_pack_enforces_the_profile_cap_including_long_slow() {
         let dir = TempDir::new("cap-site");
         std::fs::create_dir_all(dir.join("pages")).expect("create pages dir");
         std::fs::write(
@@ -5940,7 +6067,10 @@ mod tests {
         ]);
         std::fs::write(dir.join("pages/index.json"), page_json(blocks)).expect("write page");
         let out = dir.join("site.ompb");
-        let error = pages_pack(&dir.0, &out, "LONG_SLOW", "EU868").expect_err("cap");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        let error = pages_pack(&cli, &dir.0, &out, "LONG_SLOW", "EU868")
+            .await
+            .expect_err("cap");
         let text = format!("{error:#}");
         assert!(text.contains("transport cap"), "{text}");
         assert!(text.contains("1080"), "{text}");
@@ -5952,14 +6082,19 @@ mod tests {
         assert!(format!("{error:#}").contains("transport cap"));
     }
 
-    #[test]
-    fn pages_pack_matches_the_text_site_fixture_and_is_deterministic() {
+    #[tokio::test]
+    async fn pages_pack_matches_the_text_site_fixture_and_is_deterministic() {
         let site = fixture_site();
         let dir = TempDir::new("pack");
         let first = dir.join("first.ompb");
         let second = dir.join("second.ompb");
-        pages_pack(&site, &first, "MEDIUM_FAST", "EU868").expect("pack");
-        pages_pack(&site, &second, "MEDIUM_FAST", "EU868").expect("pack again");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &site, &first, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack");
+        pages_pack(&cli, &site, &second, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack again");
         let first_bytes = std::fs::read(&first).expect("read first");
         let second_bytes = std::fs::read(&second).expect("read second");
         assert_eq!(
@@ -6005,8 +6140,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pages_pack_reports_the_missing_production_signing_contract() {
+    #[tokio::test]
+    async fn pages_pack_reports_an_unreachable_production_signing_bridge() {
         let dir = TempDir::new("no-key");
         std::fs::create_dir_all(dir.join("pages")).expect("create pages dir");
         std::fs::write(
@@ -6025,18 +6160,40 @@ mod tests {
             page_json(json!([{ "type": "paragraph", "text": "hello" }])),
         )
         .expect("write page");
-        let error =
-            pages_pack(&dir.0, &dir.join("out.ompb"), "MEDIUM_FAST", "EU868").expect_err("no key");
+        // Reserve and drop a loopback port so the bridge lookup fails fast and deterministically.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        drop(listener);
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "sites",
+        ]);
+        let error = pages_pack(&cli, &dir.0, &dir.join("out.ompb"), "MEDIUM_FAST", "EU868")
+            .await
+            .expect_err("no key");
         let text = format!("{error:#}");
-        assert!(text.contains("no test_key"), "{text}");
-        assert!(text.contains("contract gap"), "{text}");
+        assert!(text.contains("cannot sign this site"), "{text}");
+        assert!(text.contains("authoring key"), "{text}");
+        assert!(text.contains("Start the bridge"), "{text}");
+        assert!(!text.contains("contract gap"), "{text}");
+        assert!(!text.contains("MARKER_TOKEN"), "{text}");
     }
 
-    #[test]
-    fn pages_bundle_validation_rejects_hash_tamper_duplicates_and_missing_blocks() {
+    #[tokio::test]
+    async fn pages_bundle_validation_rejects_hash_tamper_duplicates_and_missing_blocks() {
         let dir = TempDir::new("tamper");
         let out = dir.join("site.ompb");
-        pages_pack(&fixture_site(), &out, "MEDIUM_FAST", "EU868").expect("pack");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &fixture_site(), &out, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack");
         let bytes = std::fs::read(&out).expect("bundle");
         let value = try_parse_bundle_value(&bytes).expect("bundle value");
 
@@ -6251,7 +6408,16 @@ mod tests {
     async fn pages_publish_shapes_the_bridge_request_against_a_local_server() {
         let dir = TempDir::new("publish");
         let bundle_path = dir.join("site.ompb");
-        pages_pack(&fixture_site(), &bundle_path, "MEDIUM_FAST", "EU868").expect("pack");
+        let pack_cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(
+            &pack_cli,
+            &fixture_site(),
+            &bundle_path,
+            "MEDIUM_FAST",
+            "EU868",
+        )
+        .await
+        .expect("pack");
         let bundle_bytes = std::fs::read(&bundle_path).expect("bundle");
         let bundle = validate_bundle_value(
             &try_parse_bundle_value(&bundle_bytes).expect("bundle value"),
@@ -6341,6 +6507,133 @@ mod tests {
                 .expect("block base64");
             assert_eq!(base64_decode(encoded).expect("block bytes"), block.bytes);
         }
+    }
+
+    #[tokio::test]
+    async fn pages_pack_signs_with_the_bridge_authoring_key_and_is_deterministic() {
+        let dir = TempDir::new("bridge-sign");
+        std::fs::create_dir_all(dir.join("pages")).expect("create pages dir");
+        std::fs::write(
+            dir.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 3,
+                "updated_ms": 1_767_225_600_000u64,
+                "index": "index",
+                "pages": [{ "path": "index", "title": "Signed by bridge", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write site.json");
+        std::fs::write(
+            dir.join("pages/index.json"),
+            page_json(json!([{ "type": "paragraph", "text": "authoring key flow" }])),
+        )
+        .expect("write page");
+
+        let identity = Identity::from_seed(&[0x6d; 32]);
+        let site_key = SiteKey::from_identity(&identity);
+        let expected_site = site_key.to_hex();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server_identity = identity.clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let request = read_http_request(&mut socket).await;
+                let head_end = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("head end");
+                let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                let request_body = &request[head_end + 4..];
+                let body = if head.starts_with("GET /api/pages/authoring-key ") {
+                    serde_json::to_vec(&json!({
+                        "site_key": expected_site,
+                        "algorithm": "ed25519",
+                    }))
+                    .expect("authoring key json")
+                } else {
+                    assert!(head.starts_with("POST /api/pages/sign "), "{head}");
+                    let request: Value =
+                        serde_json::from_slice(request_body).expect("sign request json");
+                    assert_eq!(request["confirm"], json!(true));
+                    let body_bytes =
+                        base64_decode(request["manifest_body"].as_str().expect("manifest body"))
+                            .expect("manifest body base64");
+                    let manifest: ManifestBody =
+                        cbor_from_bytes(&body_bytes).expect("manifest body cbor");
+                    assert_eq!(manifest.site, site_key, "pack must use the bridge site key");
+                    let signature = server_identity.sign(
+                        &openmesh_core::pages::manifest_signature_payload(&body_bytes),
+                    );
+                    let envelope = ManifestEnvelope {
+                        body: body_bytes.clone(),
+                        sig: signature,
+                    };
+                    serde_json::to_vec(&json!({
+                        "site_key": expected_site,
+                        "signature": base64_encode(&signature),
+                        "envelope": base64_encode(&envelope.to_bytes()),
+                    }))
+                    .expect("sign json")
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response head");
+                socket.write_all(&body).await.expect("response body");
+                requests.push(request);
+            }
+            sender.send(requests).expect("send requests");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "sites",
+        ]);
+        let first = dir.join("first.ompb");
+        let second = dir.join("second.ompb");
+        pages_pack(&cli, &dir.0, &first, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack with bridge signature");
+        pages_pack(&cli, &dir.0, &second, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack again with bridge signature");
+        let requests = receiver.await.expect("requests");
+        server.await.expect("server");
+
+        let first_bytes = std::fs::read(&first).expect("first bundle");
+        let second_bytes = std::fs::read(&second).expect("second bundle");
+        assert_eq!(
+            first_bytes, second_bytes,
+            "bridge signing must be deterministic"
+        );
+        let bundle =
+            validate_bundle_value(&try_parse_bundle_value(&first_bytes).expect("value"), None)
+                .expect("valid bundle");
+        assert_eq!(bundle.body.site, site_key);
+        verify_manifest(&bundle.manifest_bytes, &site_key).expect("signed envelope");
+        assert_eq!(
+            requests.len(),
+            4,
+            "two packs must ask for the key and signature each"
+        );
+        assert!(requests.iter().all(|request| {
+            !String::from_utf8_lossy(request).contains(&hex_encode(&identity.seed()))
+        }));
     }
 
     #[tokio::test]
