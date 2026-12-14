@@ -43,13 +43,14 @@ import { BackboneRestClient } from '../lib/backbone-api';
 import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, mergeBackboneConfig, normalizeBackboneConfig, normalizeBackboneSetup } from '../lib/backbone';
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
-import type { BridgePagesCacheReport, PageDocument, PageFailure, PageOpenResult, PageProvenance, PageSiteDetail, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import type { BridgePagesCacheReport, PageDocument, PageFailure, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
 import { PagesCache } from '../lib/pages/cache';
-import { PagesRestClient } from '../lib/pages/api';
+import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent } from '../lib/pages/api';
 import { DemoPagesSource } from '../lib/pages/demo';
 import { PagesRepository, pageAddress } from '../lib/pages/repository';
 import { formatOmAddress } from '../lib/pages/address';
-import { offlineFailure } from '../lib/pages/failures';
+import { offlineFailure, removedPageFailure } from '../lib/pages/failures';
+import { siteUpdateState } from '../lib/pages/versions';
 import { type UiMode, DEFAULT_UI_MODE, loadUiMode, persistUiMode, resolveUiModeOverride } from '../lib/mode';
 import {
   buildDemoQuickSetupResult,
@@ -436,6 +437,8 @@ export interface AppState {
   pagesActiveAddress: string | null;
   pagesPageLoading: boolean;
   pagesPageFailure: PageFailure | null;
+  /** v0.9 version state per site (update available / rollback / equivocation / tamper). */
+  pagesUpdates: Record<string, PageSiteUpdate>;
   pagesCache: PagesCacheReport;
   pagesBridgeCache: BridgePagesCacheReport | null;
   pagesBridgeCacheFailure: PageFailure | null;
@@ -523,6 +526,8 @@ export interface AppState {
   openPageAt: (site: string, path: string) => Promise<void>;
   loadPagesSites: () => Promise<void>;
   refreshPagesPage: () => Promise<void>;
+  checkPagesUpdate: () => Promise<void>;
+  updatePagesSite: () => Promise<void>;
   loadPagesCache: () => Promise<void>;
   clearPagesCache: () => void;
   consumePagesAddressFocus: () => void;
@@ -618,6 +623,50 @@ function sortPagesCatalog(entries: PagesCatalogEntry[]): PagesCatalogEntry[] {
   });
 }
 
+/** Keep a catalog row's version/page count in step with the accepted cache record. */
+function syncCatalogFromCache(
+  entries: PagesCatalogEntry[] | null,
+  cache: PagesCache,
+  siteKey: string,
+): PagesCatalogEntry[] | null {
+  const cached = cache.getSite(siteKey);
+  if (!entries || !cached) return entries;
+  return entries.map((entry) =>
+    entry.site === siteKey
+      ? {
+          ...entry,
+          title: cached.title || entry.title,
+          version: cached.version,
+          updatedMs: cached.updatedMs,
+          index: cached.index,
+          pageCount: cached.pages.length || entry.pageCount,
+          bytes: cache.siteBytes(siteKey),
+          verified: cached.verified,
+          private: cached.private,
+          cachedAtMs: cached.cachedAtMs,
+          pages: cached.pages,
+          cached: true,
+        }
+      : entry,
+  );
+}
+
+/** Build a user-facing failure state for rollback/equivocation/tamper from a page result. */
+function pagesUpdateFailureState(
+  siteKey: string,
+  failure: PageFailure,
+  cachedVersion: number | null,
+  availableVersion: number | null,
+): PageSiteUpdate | null {
+  if (failure.kind !== 'rollback' && failure.kind !== 'equivocation' && failure.kind !== 'tamper') return null;
+  return siteUpdateState(siteKey, failure.kind, {
+    cachedVersion: failure.cachedVersion ?? cachedVersion,
+    availableVersion: failure.offeredVersion ?? availableVersion,
+    failure,
+    checkedAtMs: Date.now(),
+  });
+}
+
 /** Apply one repository open result to the store (shared by open/refresh). */
 function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, cache: PagesCache): void {
   if (result.ok) {
@@ -652,6 +701,7 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
       pagesActiveProvenance: result.provenance,
       pagesActiveAddress: pageAddress(site.site, result.page.path),
       pagesSites: next,
+      ...(result.update ? { pagesUpdates: { ...get().pagesUpdates, [site.site]: result.update } } : {}),
       pagesCache: cache.report(),
     });
     return;
@@ -659,6 +709,12 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
 
   const cached = result.cached;
   if (cached) {
+    const failureState = pagesUpdateFailureState(
+      cached.site.site,
+      result.failure,
+      cached.site.version,
+      result.failure.offeredVersion ?? null,
+    );
     set({
       pagesPageLoading: false,
       pagesPageFailure: result.failure,
@@ -667,11 +723,16 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
       pagesActiveDocument: cached.document,
       pagesActiveProvenance: cached.provenance,
       pagesActiveAddress: pageAddress(cached.site.site, cached.page.path),
+      ...(failureState ? { pagesUpdates: { ...get().pagesUpdates, [cached.site.site]: failureState } } : {}),
       pagesCache: cache.report(),
     });
     return;
   }
 
+  const activeSite = get().pagesActiveSite;
+  const failureState = activeSite
+    ? pagesUpdateFailureState(activeSite.site, result.failure, activeSite.version, result.failure.offeredVersion ?? null)
+    : null;
   set({
     pagesPageLoading: false,
     pagesPageFailure: result.failure,
@@ -679,6 +740,7 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
     pagesActivePage: null,
     pagesActiveDocument: null,
     pagesActiveProvenance: null,
+    ...(failureState && activeSite ? { pagesUpdates: { ...get().pagesUpdates, [activeSite.site]: failureState } } : {}),
     pagesCache: cache.report(),
   });
 }
@@ -1032,6 +1094,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   pagesActiveAddress: null,
   pagesPageLoading: false,
   pagesPageFailure: null,
+  pagesUpdates: {},
   pagesCache: pagesCache().report(),
   pagesBridgeCache: null,
   pagesBridgeCacheFailure: null,
@@ -1367,6 +1430,118 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
+  checkPagesUpdate: async () => {
+    const state = get();
+    const site = state.pagesActiveSite;
+    if (!site) return;
+    const cache = pagesCache();
+    set({ pagesPageLoading: true, pagesPageFailure: null });
+    try {
+      const update = await pagesRepository(get().settings, get().mode).checkForUpdates(site.site);
+      const updates = { ...get().pagesUpdates, [site.site]: update };
+      const activeSite = get().pagesActiveSite?.site === site.site ? get().pagesActiveSite : site;
+      const activeRecord =
+        state.pagesActivePage && activeSite
+          ? cache.getPage(site.site, state.pagesActivePage.path)
+          : null;
+      const pagesActiveProvenance =
+        state.pagesActiveProvenance && activeRecord
+          ? {
+              ...state.pagesActiveProvenance,
+              version: activeRecord.version,
+              updatedMs: activeRecord.updatedMs,
+              stale: activeRecord.stale === true,
+              availableVersion:
+                update.status === 'update-available' && activeRecord.stale === true ? update.availableVersion : null,
+            }
+          : state.pagesActiveProvenance;
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: update.failure ?? null,
+        pagesUpdates: updates,
+        pagesActiveProvenance,
+        pagesSites: syncCatalogFromCache(get().pagesSites, cache, site.site),
+        pagesCache: cache.report(),
+      });
+      if (update.status === 'update-available') {
+        get().pushToast({
+          kind: 'info',
+          title: 'Update available',
+          message: `This site has version ${update.availableVersion}; your saved pages are from version ${update.cachedVersion}. Update when you are ready — nothing was replaced.`,
+        });
+      } else if (update.status === 'current') {
+        get().pushToast({
+          kind: 'info',
+          title: 'You already have the newest copy',
+          message: 'The bridge offers the same version and page list as your saved copy.',
+        });
+      }
+    } catch (error) {
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
+  updatePagesSite: async () => {
+    const state = get();
+    const site = state.pagesActiveSite;
+    const page = state.pagesActivePage;
+    if (!site) return;
+    const cache = pagesCache();
+    set({ pagesPageLoading: true, pagesPageFailure: null });
+    try {
+      const repository = pagesRepository(get().settings, get().mode);
+      const update = await repository.updateSite(site.site);
+      const updates = { ...get().pagesUpdates, [site.site]: update };
+      if (update.failure) {
+        set({
+          pagesPageLoading: false,
+          pagesPageFailure: update.failure,
+          pagesUpdates: updates,
+          pagesCache: cache.report(),
+        });
+        get().pushToast({
+          kind: 'warn',
+          title: 'The update was not applied',
+          message: 'Your saved copy is unchanged. Open the page to see what this node offered, then retry.',
+        });
+        return;
+      }
+      let pageResult: PageOpenResult | null = null;
+      if (page) {
+        // Re-read the now-current cached body (or keep the verified new one) without a fetch.
+        pageResult = await repository.openPageAt(site.site, page.path);
+        applyPagesResult(set, get, pageResult, cache);
+      }
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: pageResult && !pageResult.ok ? pageResult.failure : null,
+        pagesUpdates: { ...get().pagesUpdates, [site.site]: update },
+        pagesSites: syncCatalogFromCache(get().pagesSites, cache, site.site),
+        pagesCache: cache.report(),
+      });
+      get().pushToast({
+        kind: update.status === 'current' ? 'success' : 'info',
+        title: update.status === 'current' ? 'Site updated' : 'Update is still in progress',
+        message:
+          update.status === 'current'
+            ? update.updatedPaths?.length
+              ? `Replaced ${update.updatedPaths.length} changed saved page${update.updatedPaths.length === 1 ? '' : 's'}. Unchanged pages were kept without fetching them again.`
+              : 'Your saved pages already match the newest version.'
+            : 'Some changed saved pages could not be updated yet. They stay readable offline until you retry.',
+      });
+    } catch (error) {
+      set({
+        pagesPageLoading: false,
+        pagesPageFailure: offlineFailure(errorMessage(error)),
+        pagesCache: cache.report(),
+      });
+    }
+  },
+
   loadPagesCache: async () => {
     if (get().pagesCacheLoading) return;
     const cache = pagesCache();
@@ -1395,6 +1570,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
     set({
       pagesCache: cache.report(),
       pagesBridgeCache: null,
+      pagesUpdates: {},
       pagesSites: state.pagesSites ? state.pagesSites.map((entry) => ({ ...entry, cached: false })) : null,
       pagesActiveSite: null,
       pagesActivePage: null,
@@ -3089,6 +3265,101 @@ export const useAppStore = create<AppState>()((set, get) => ({
         });
         break;
       }
+      case 'page_site': {
+        // v0.9: the bridge reports a verified manifest version (possibly after applying
+        // a delta). Compare it to the saved copy, mark stale bodies, drop removed pages
+        // and offer an explicit update. Never fetch page bodies from an event.
+        const detail = normalizePageSiteEvent(event.data);
+        if (!detail) break;
+        const cache = pagesCache();
+        const previous = state.pagesUpdates[detail.site];
+        const result = pagesRepository(get().settings, get().mode).applySiteEvent(detail);
+        const update = result.update;
+        const cachedSite = cache.getSite(detail.site);
+        const activeSite = state.pagesActiveSite?.site === detail.site ? state.pagesActiveSite : null;
+        const activeRecord =
+          activeSite && state.pagesActivePage ? cache.getPage(detail.site, state.pagesActivePage.path) : null;
+        const siteAfter = result.detail;
+        const acceptedNewer =
+          Boolean(cachedSite) &&
+          (update.status === 'update-available' || update.status === 'current') &&
+          siteAfter.version >= (activeSite?.version ?? 0);
+
+        let pagesSites = syncCatalogFromCache(state.pagesSites, cache, detail.site);
+        if (!cachedSite && pagesSites) {
+          pagesSites = pagesSites.map((entry) =>
+            entry.site === detail.site
+              ? {
+                  ...entry,
+                  title: detail.title || entry.title,
+                  version: detail.version,
+                  updatedMs: detail.updatedMs,
+                  index: detail.index,
+                  pageCount: detail.pages.length || entry.pageCount,
+                  verified: detail.verified,
+                  private: detail.private,
+                }
+              : entry,
+          );
+        }
+
+        const patch: Partial<AppState> = {
+          pagesUpdates: { ...state.pagesUpdates, [detail.site]: update },
+          pagesSites,
+          pagesCache: cache.report(),
+        };
+        if (activeSite && acceptedNewer) {
+          patch.pagesActiveSite = siteAfter;
+          if (state.pagesActiveProvenance && activeRecord) {
+            patch.pagesActiveProvenance = {
+              ...state.pagesActiveProvenance,
+              version: activeRecord.version,
+              updatedMs: activeRecord.updatedMs,
+              stale: activeRecord.stale === true,
+              availableVersion:
+                activeRecord.stale === true && update.status === 'update-available' ? update.availableVersion : null,
+            };
+          }
+          if (state.pagesActivePage && update.removedPaths.includes(state.pagesActivePage.path)) {
+            patch.pagesPageFailure = removedPageFailure();
+          } else if (update.failure) {
+            patch.pagesPageFailure = update.failure;
+          } else if (
+            state.pagesPageFailure &&
+            (state.pagesPageFailure.kind === 'rollback' ||
+              state.pagesPageFailure.kind === 'equivocation' ||
+              state.pagesPageFailure.kind === 'tamper')
+          ) {
+            // A later verified version resolves an earlier rollback/equivocation banner.
+            patch.pagesPageFailure = null;
+          }
+        } else if (activeSite && update.failure) {
+          patch.pagesPageFailure = update.failure;
+        }
+        set(patch);
+
+        if (
+          update.status === 'update-available' &&
+          (previous?.status !== 'update-available' || previous.availableVersion !== update.availableVersion)
+        ) {
+          get().pushToast({
+            kind: 'info',
+            title: 'Update available',
+            message: `“${detail.title}” has version ${update.availableVersion}; your saved pages are from version ${update.cachedVersion}. Nothing was replaced.`,
+          });
+        } else if (update.failure && previous?.status !== update.status) {
+          get().pushToast({ kind: 'warn', title: update.failure.title, message: update.failure.message });
+        }
+        break;
+      }
+      case 'page_cache': {
+        const report = parsePageCacheEvent(event.data);
+        if (report) set({ pagesBridgeCache: report });
+        break;
+      }
+      case 'page_fetch_progress':
+        // Flow-C progress is currently diagnostics-only; known and safely ignored (§3.16).
+        break;
       case 'backbone_status': {
         const data = event.data as BackboneStatusEvent;
         // The bridge may piggyback the redacted config on responses (get_backbone,

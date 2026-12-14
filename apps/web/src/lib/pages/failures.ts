@@ -72,29 +72,10 @@ export function failureFromApiError(error: PagesErrorLike, context: PagesFailure
     if (includesAny(code, ['rollback', 'downgrade', 'older_version']) || includesAny(message, ['rollback', 'older than the cached'])) {
       const cached = context.cachedVersion ?? error.cachedVersion ?? null;
       const offered = error.offeredVersion ?? null;
-      const versions =
-        cached !== null && offered !== null ? ` Your saved copy is version ${cached}; this node offered version ${offered}.` : '';
-      return {
-        kind: 'rollback',
-        title: 'The copy you have is newer',
-        message: `The copy you have is newer than what this node is offering.${versions} The saved copy is shown below; nothing was replaced.`,
-        helpTopic: 'security',
-        detail,
-        retryable: true,
-        offeredVersion: offered,
-        cachedVersion: cached,
-      };
+      return rollbackFailure(offered, cached, detail);
     }
     if (includesAny(code, ['equivocat', 'duplicate', 'same_version']) || includesAny(message, ['equivocation', 'same number'])) {
-      return {
-        kind: 'equivocation',
-        title: 'This site published two different versions with the same number',
-        message:
-          'Two versions claim the same version number, so this node refused both. Your saved copy is still readable below; ask the site owner to publish a higher version.',
-        helpTopic: 'security',
-        detail,
-        retryable: true,
-      };
+      return equivocationFailure(detail);
     }
     return tamperFailure(detail);
   }
@@ -177,6 +158,54 @@ export function tamperFailure(detail?: string): PageFailure {
     message:
       'The copy did not match the site key or its signed page list, so nothing from it was rendered. A saved copy from an earlier visit is still readable below.',
     helpTopic: 'security',
+    detail,
+    retryable: false,
+  };
+}
+
+/** The bridge offered a manifest version older than the saved copy (pages.md §5.4). */
+export function rollbackFailure(
+  offeredVersion: number | null = null,
+  cachedVersion: number | null = null,
+  detail?: string,
+): PageFailure {
+  const versions =
+    cachedVersion !== null && offeredVersion !== null
+      ? ` Your saved copy is version ${cachedVersion}; this node offered version ${offeredVersion}.`
+      : '';
+  return {
+    kind: 'rollback',
+    title: 'The copy you have is newer',
+    message: `The copy you have is newer than what this node is offering.${versions} The saved copy is shown below; nothing was replaced.`,
+    helpTopic: 'security',
+    detail,
+    retryable: true,
+    offeredVersion,
+    cachedVersion,
+  };
+}
+
+/** Same version number, different signed manifest body (pages.md §5.4 / pages-deltas.md §7). */
+export function equivocationFailure(detail?: string): PageFailure {
+  return {
+    kind: 'equivocation',
+    title: 'This site published two different versions with the same number',
+    message:
+      'Two versions claim the same version number, so this node refused both. Your saved copy is still readable below; ask the site owner to publish a higher version.',
+    helpTopic: 'security',
+    detail,
+    retryable: true,
+  };
+}
+
+/** A verified newer manifest no longer lists a page the user had saved. */
+export function removedPageFailure(detail?: string): PageFailure {
+  return {
+    kind: 'page-not-found',
+    title: 'This page is no longer part of the site',
+    message:
+      'The site’s newer version removed this page. Your saved copy was dropped so an old page is not shown as current; open the site’s start page for what the site offers now.',
+    helpTopic: 'faq',
     detail,
     retryable: false,
   };

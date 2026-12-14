@@ -13,6 +13,7 @@ import type {
   PageOpenResult,
   PageProvenance,
   PageSiteDetail,
+  PageSiteUpdate,
   PageSourcePage,
   PageSummary,
   PagesCacheReport,
@@ -29,8 +30,17 @@ import {
   failureFromApiError,
   invalidPageFailure,
   offlineFailure,
+  removedPageFailure,
+  rollbackFailure,
+  tamperFailure,
   unsupportedVersionFailure,
 } from './failures';
+import {
+  cachedSnapshot,
+  compareSiteVersions,
+  siteUpdateState,
+  versionRelationFailure,
+} from './versions';
 
 export interface PagesRepositoryOptions {
   source: PagesSource;
@@ -158,12 +168,14 @@ export class PagesRepository {
       };
     }
 
+    const cachedSite = this.cache.getSite(site);
     if (!options.refresh) {
       const cached = this.cache.getPage(site, path);
-      if (cached) return this.cachedSuccess(cached, this.cache.siteDetail(site));
+      if (cached) {
+        return this.cachedSuccess(cached, this.cache.siteDetail(site), this.cache.updateInfo(site));
+      }
     }
 
-    const cachedSite = this.cache.getSite(site);
     let detail: PageSiteDetail;
     if (options.preloadedSite) {
       detail = options.preloadedSite;
@@ -188,11 +200,63 @@ export class PagesRepository {
         siteTitle: options.siteTitleHint ?? null,
       });
     }
-    if (detail.pages.length > 0 && !detail.pages.some((page) => page.path === path)) {
-      return this.failureResult(
-        new PagesApiError('This site has no page at that path.', 404, 'page_not_found'),
+
+    const cachedPageBefore = this.cache.sitePages(site).find((entry) => entry.path === path) ?? null;
+    const offeredPage = detail.pages.find((entry) => entry.path === path) ?? null;
+    const relation = compareSiteVersions(cachedSnapshot(cachedSite), detail);
+    const verifiedResponse = detail.verified || detail.demo === true;
+
+    // A saved copy is only replaced from a response the bridge marks as verified. An
+    // unverified mirror can still be rendered on first contact (existing behaviour),
+    // but it must never overwrite a saved, verified entry.
+    if (cachedSite && !verifiedResponse) {
+      return this.failureFromFailure(
+        tamperFailure('The bridge did not mark this site version as verified, so the saved copy was kept.'),
+        { site, path, endpoint: 'site', siteTitle: detail.title },
+      );
+    }
+
+    const relationFailure = versionRelationFailure(relation, cachedSite?.version ?? null, detail.version);
+    if (relationFailure) {
+      return this.failureFromFailure(relationFailure, {
+        site,
+        path,
+        endpoint: 'site',
+        siteTitle: detail.title,
+      });
+    }
+    if (cachedSite && relation === 'newer' && detail.pages.length === 0) {
+      return this.failureFromFailure(
+        invalidPageFailure('The bridge did not include the signed page list, so the saved copy was kept.'),
+        { site, path, endpoint: 'site', siteTitle: detail.title },
+      );
+    }
+
+    if (detail.pages.length > 0 && !offeredPage) {
+      // The verified newer manifest removed this page: drop its saved body, never replay it.
+      if (relation === 'newer') this.cache.acceptSiteManifest(detail);
+      return this.failureFromFailure(
+        cachedPageBefore
+          ? removedPageFailure()
+          : failureFromApiError(new PagesApiError('This site has no page at that path.', 404, 'page_not_found'), {
+              endpoint: 'page',
+            }),
         { site, path, endpoint: 'page', siteTitle: detail.title },
       );
+    }
+
+    if (relation === 'newer' && detail.pages.length > 0) {
+      // The bridge applied any delta and verified the target manifest. Reuse the saved
+      // bodies whose manifest block ids did not change (no refetch); mark the rest stale.
+      this.cache.acceptSiteManifest(detail);
+      const cachedAfter = this.cache.getPage(site, path);
+      if (cachedAfter && !cachedAfter.stale && offeredPage && pageMatchesManifest(cachedAfter, offeredPage)) {
+        return this.cachedSuccess(
+          cachedAfter,
+          this.cache.siteDetail(site),
+          this.cache.updateInfo(site),
+        );
+      }
     }
 
     let page: PageSourcePage;
@@ -210,6 +274,34 @@ export class PagesRepository {
         siteTitle: detail.title,
       });
     }
+    if (cachedPageBefore && !(page.verified || detail.demo === true)) {
+      return this.failureFromFailure(
+        tamperFailure('The bridge did not mark the page as verified, so the saved copy was kept.'),
+        { site, path, endpoint: 'page', siteTitle: detail.title },
+      );
+    }
+    if (offeredPage?.block && page.block && page.block !== offeredPage.block) {
+      return this.failureFromFailure(tamperFailure('The page bytes did not match the block in the signed page list.'), {
+        site,
+        path,
+        endpoint: 'page',
+        siteTitle: detail.title,
+      });
+    }
+    if (cachedPageBefore && offeredPage?.block && !page.block) {
+      return this.failureFromFailure(
+        tamperFailure('The bridge did not identify the page block, so the saved copy was kept.'),
+        { site, path, endpoint: 'page', siteTitle: detail.title },
+      );
+    }
+    if (page.version > 0 && detail.version > 0 && page.version < detail.version) {
+      return this.failureFromFailure(rollbackFailure(page.version, detail.version), {
+        site,
+        path,
+        endpoint: 'page',
+        siteTitle: detail.title,
+      });
+    }
 
     const effectiveVerified = detail.verified || page.verified;
     const effectivePrivate = detail.private || page.private;
@@ -217,27 +309,34 @@ export class PagesRepository {
     const pageSummary: PageSummary = {
       path,
       title: detail.pages.find((entry) => entry.path === path)?.title || page.title || path,
-      block: page.block ?? detail.pages.find((entry) => entry.path === path)?.block ?? null,
-      size: page.sizeBytes ?? detail.pages.find((entry) => entry.path === path)?.size ?? null,
-    };
-    const mergedDetail: PageSiteDetail = {
-      ...detail,
-      pageCount: detail.pages.length || 1,
-      pages: detail.pages.length
-        ? detail.pages.map((entry) => (entry.path === path ? { ...entry, ...pageSummary } : entry))
-        : [pageSummary],
-      verified: effectiveVerified,
-      private: effectivePrivate,
+      block: page.block ?? offeredPage?.block ?? cachedPageBefore?.block ?? null,
+      size: page.sizeBytes ?? offeredPage?.size ?? cachedPageBefore?.sizeBytes ?? null,
     };
 
     let cacheStatus: 'saved' | 'session-only' | 'not-saved' = 'not-saved';
     if (cacheable) {
-      this.cache.putSite(mergedDetail);
+      if (!cachedSite) {
+        const mergedDetail: PageSiteDetail = {
+          ...detail,
+          pageCount: detail.pages.length || 1,
+          pages: detail.pages.length
+            ? detail.pages.map((entry) => (entry.path === path ? { ...entry, ...pageSummary } : entry))
+            : [pageSummary],
+          verified: effectiveVerified,
+          private: effectivePrivate,
+        };
+        this.cache.putSite(mergedDetail);
+      } else if (!cachedSite.pending && !cachedSite.manifestComplete && detail.pages.length > 0) {
+        // The saved site record was inferred from a single page; the bridge detail is complete.
+        this.cache.putSite(detail);
+      }
       const stored = this.cache.putPage({
         ...page,
         site,
         path,
         title: pageSummary.title,
+        version: detail.version || page.version,
+        updatedMs: page.updatedMs ?? detail.updatedMs,
         index: detail.index || page.index,
         verified: effectiveVerified,
         private: effectivePrivate,
@@ -247,10 +346,30 @@ export class PagesRepository {
       cacheStatus = stored === 'quota' ? 'not-saved' : stored;
     }
 
+    const siteAfter = this.cache.siteDetail(site);
+    const siteResult: PageSiteDetail = siteAfter?.pages.length
+      ? {
+          ...siteAfter,
+          pageCount: siteAfter.pages.length,
+          verified: siteAfter.verified || effectiveVerified,
+          private: siteAfter.private || effectivePrivate,
+        }
+      : {
+          ...detail,
+          pageCount: detail.pages.length || 1,
+          pages: detail.pages.length
+            ? detail.pages.map((entry) => (entry.path === path ? { ...entry, ...pageSummary } : entry))
+            : [pageSummary],
+          verified: effectiveVerified,
+          private: effectivePrivate,
+        };
+    const update = this.cache.updateInfo(site);
+    const version = detail.version || page.version;
+
     const provenance: PageProvenance = {
       site,
       shortSite: shortSiteKey(site),
-      version: page.version || detail.version,
+      version,
       updatedMs: page.updatedMs ?? detail.updatedMs,
       verified: effectiveVerified,
       demo: detail.demo === true,
@@ -259,16 +378,305 @@ export class PagesRepository {
       source: detail.demo ? 'demo' : 'bridge',
       blockHashChecked: page.blockHashChecked === true,
       storage: cacheStatus === 'saved' ? 'device' : cacheStatus === 'session-only' ? 'session' : 'none',
+      stale: false,
+      availableVersion: update?.status === 'update-available' ? update.availableVersion : null,
     };
 
     return {
       ok: true,
-      site: mergedDetail,
+      site: siteResult,
       page: pageSummary,
       document: page.document,
       provenance,
       fromCache: false,
       cacheStatus,
+      update,
+    };
+  }
+
+  /**
+   * Ask the bridge for the current site version and compare it with the saved copy.
+   *
+   * The bridge is the verifier (docs/design/pages-deltas.md §8.4): its answer is the
+   * result of verifying/applying a signed manifest or delta. This method never fetches
+   * page bodies and never applies a delta in JS. A verified newer manifest updates the
+   * site record, reuses unchanged bodies, drops removed pages and marks changed saved
+   * pages stale for an explicit update.
+   */
+  async checkForUpdates(site: string): Promise<PageSiteUpdate> {
+    const cachedSite = this.cache.getSite(site);
+    if (!cachedSite) {
+      return siteUpdateState(site, 'not-cached', {
+        cachedVersion: null,
+        availableVersion: null,
+        checkedAtMs: this.now(),
+      });
+    }
+    let detail: PageSiteDetail;
+    try {
+      detail = await this.source.getSite(site);
+    } catch (error) {
+      const failure = this.classify(error, {
+        endpoint: 'site',
+        cachedVersion: cachedSite.version,
+        siteTitle: cachedSite.title,
+      });
+      const status =
+        failure.kind === 'offline'
+          ? 'offline'
+          : failure.kind === 'tamper'
+            ? 'tamper'
+            : failure.kind === 'rollback'
+              ? 'rollback'
+              : failure.kind === 'equivocation'
+                ? 'equivocation'
+                : 'unknown';
+      return siteUpdateState(site, status, {
+        cachedVersion: cachedSite.version,
+        availableVersion: null,
+        failure,
+        checkedAtMs: this.now(),
+      });
+    }
+    if (detail.site !== site) {
+      const failure = tamperFailure('The site in the bridge answer did not match the address.');
+      return siteUpdateState(site, 'tamper', {
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        failure,
+        checkedAtMs: this.now(),
+      });
+    }
+    if (!(detail.verified || detail.demo === true)) {
+      const failure = tamperFailure('The bridge did not mark this site version as verified.');
+      return siteUpdateState(site, 'tamper', {
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        failure,
+        checkedAtMs: this.now(),
+      });
+    }
+
+    const relation = compareSiteVersions(cachedSnapshot(cachedSite), detail);
+    const relationFailure = versionRelationFailure(relation, cachedSite.version, detail.version);
+    if (relationFailure) {
+      // Rollback/equivocation: the cached copy is untouched (pages.md §5.4).
+      return siteUpdateState(site, relation, {
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        failure: relationFailure,
+        checkedAtMs: this.now(),
+      });
+    }
+    if (relation === 'newer' && detail.pages.length === 0) {
+      return siteUpdateState(site, 'unknown', {
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        failure: invalidPageFailure('The bridge did not include the signed page list.'),
+        checkedAtMs: this.now(),
+      });
+    }
+    if (relation === 'newer' && detail.pages.length > 0) {
+      const accepted = this.cache.acceptSiteManifest(detail);
+      const update = this.cache.updateInfo(site);
+      return {
+        ...(update ?? siteUpdateState(site, 'current', {
+          cachedVersion: cachedSite.version,
+          availableVersion: detail.version,
+          checkedAtMs: this.now(),
+        })),
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        changedPaths: accepted.diff.changed,
+        addedPaths: accepted.diff.added,
+        removedPaths: accepted.diff.removed,
+        unchangedPaths: accepted.diff.unchanged,
+        canUpdate: accepted.diff.changed.length > 0 && Boolean(update?.canUpdate),
+        status: update?.canUpdate ? 'update-available' : 'current',
+        failure: null,
+        checkedAtMs: this.now(),
+      };
+    }
+    return (
+      this.cache.updateInfo(site) ?? {
+        site,
+        status: 'current',
+        cachedVersion: cachedSite.version,
+        availableVersion: detail.version,
+        canUpdate: false,
+        changedPaths: [],
+        addedPaths: [],
+        removedPaths: [],
+        unchangedPaths: detail.pages.map((page) => page.path),
+        checkedAtMs: this.now(),
+      }
+    );
+  }
+
+  /**
+   * Apply the explicit "Update" action: fetch only the saved page bodies the verified
+   * newer manifest changed, verify the response's block id against that manifest, and
+   * replace the cached entry only then. Removed pages were already dropped by
+   * `checkForUpdates`/`acceptSiteManifest`; unchanged pages are not refetched.
+   */
+  async updateSite(site: string): Promise<PageSiteUpdate> {
+    const check = await this.checkForUpdates(site);
+    if (check.status !== 'update-available') return check;
+    const detail = this.cache.siteDetail(site);
+    const updatedPaths: string[] = [];
+    let failure: PageFailure | null = null;
+
+    for (const path of check.changedPaths) {
+      const expected = detail?.pages.find((entry) => entry.path === path) ?? null;
+      let page: PageSourcePage;
+      try {
+        page = await this.source.getPage(site, path);
+      } catch (error) {
+        failure = this.classify(error, {
+          endpoint: 'page',
+          cachedVersion: check.cachedVersion,
+          siteTitle: detail?.title ?? null,
+        });
+        break;
+      }
+      if (page.site !== site || !(page.verified || detail?.demo === true)) {
+        failure = tamperFailure(
+          page.site !== site
+            ? 'The updated page did not match the site in the address.'
+            : 'The updated page was not marked as verified, so the saved copy was kept.',
+        );
+        break;
+      }
+      if (page.path !== path) {
+        failure = tamperFailure('The updated page did not match the page path in the signed page list.');
+        break;
+      }
+      if (page.version > 0 && detail?.version && page.version < detail.version) {
+        failure = rollbackFailure(page.version, detail.version);
+        break;
+      }
+      if (expected?.block && page.block !== expected.block) {
+        failure = tamperFailure('The updated page bytes did not match the block in the signed page list.');
+        break;
+      }
+      if (!expected?.block || !page.block) {
+        failure = tamperFailure('The bridge did not identify the updated page block, so the saved copy was kept.');
+        break;
+      }
+      const stored = this.cache.putPage({
+        ...page,
+        version: detail?.version ?? page.version,
+        updatedMs: page.updatedMs ?? detail?.updatedMs ?? null,
+        index: detail?.index ?? page.index,
+        verified: true,
+        private: detail?.private === true || page.private,
+        block: page.block,
+        sizeBytes: page.sizeBytes ?? expected.size ?? null,
+      });
+      if (stored === 'quota') {
+        failure = {
+          kind: 'invalid-page',
+          title: 'The update is too large to save',
+          message:
+            'This updated page does not fit in the space saved pages may use. Clear some saved pages, then try again; the older saved copy is unchanged.',
+          helpTopic: 'faq',
+          retryable: true,
+        };
+        break;
+      }
+      updatedPaths.push(path);
+    }
+
+    const after = this.cache.updateInfo(site);
+    return {
+      ...(after ?? check),
+      ...(failure ? { failure } : { failure: check.failure ?? null }),
+      updatedPaths,
+      checkedAtMs: this.now(),
+    };
+  }
+
+  /**
+   * Apply a `page_site` event (WEBSOCKET-API §3.15). The event is manifest metadata for
+   * a version the bridge has already verified; this method compares it with the saved
+   * copy and marks stale pages/removed pages. It never fetches page bodies: opening or
+   * updating stays an explicit user action (pages.md §6.5 "no background fetching").
+   */
+  applySiteEvent(detail: PageSiteDetail): { update: PageSiteUpdate; detail: PageSiteDetail } {
+    const cachedSite = this.cache.getSite(detail.site);
+    if (!cachedSite) {
+      return {
+        update: siteUpdateState(detail.site, 'not-cached', {
+          cachedVersion: null,
+          availableVersion: detail.version,
+          checkedAtMs: this.now(),
+        }),
+        detail,
+      };
+    }
+    if (!(detail.verified || detail.demo === true)) {
+      return {
+        update: siteUpdateState(detail.site, 'tamper', {
+          cachedVersion: cachedSite.version,
+          availableVersion: detail.version,
+          failure: tamperFailure('The bridge event was not marked as verified.'),
+          checkedAtMs: this.now(),
+        }),
+        detail,
+      };
+    }
+    const relation = compareSiteVersions(cachedSnapshot(cachedSite), detail);
+    const relationFailure = versionRelationFailure(relation, cachedSite.version, detail.version);
+    if (relationFailure) {
+      return {
+        update: siteUpdateState(detail.site, relation, {
+          cachedVersion: cachedSite.version,
+          availableVersion: detail.version,
+          failure: relationFailure,
+          checkedAtMs: this.now(),
+        }),
+        detail,
+      };
+    }
+    let accepted: { changed: string[]; added: string[]; removed: string[]; unchanged: string[] } | null = null;
+    if (relation === 'newer' && detail.pages.length === 0) {
+      return {
+        update: siteUpdateState(detail.site, 'unknown', {
+          cachedVersion: cachedSite.version,
+          availableVersion: detail.version,
+          failure: invalidPageFailure('The bridge event did not include the signed page list.'),
+          checkedAtMs: this.now(),
+        }),
+        detail,
+      };
+    }
+    if (relation === 'newer' && detail.pages.length > 0) {
+      const result = this.cache.acceptSiteManifest(detail);
+      accepted = result.diff;
+    }
+    const update = this.cache.updateInfo(detail.site);
+    return {
+      update: update
+        ? {
+            ...update,
+            ...(accepted
+              ? {
+                  changedPaths: accepted.changed,
+                  addedPaths: accepted.added,
+                  removedPaths: accepted.removed,
+                  unchangedPaths: accepted.unchanged,
+                }
+              : {}),
+            ...(accepted ? { cachedVersion: cachedSite.version, availableVersion: detail.version } : {}),
+            canUpdate: Boolean(update.canUpdate),
+            checkedAtMs: this.now(),
+          }
+        : siteUpdateState(detail.site, 'current', {
+            cachedVersion: cachedSite.version,
+            availableVersion: detail.version,
+            checkedAtMs: this.now(),
+          }),
+      detail: this.cache.siteDetail(detail.site) ?? detail,
     };
   }
 
@@ -295,7 +703,11 @@ export class PagesRepository {
 
   /* ---------------- helpers ---------------- */
 
-  private cachedSuccess(record: NonNullable<ReturnType<PagesCache['getPage']>>, detail: PageSiteDetail | null): PageOpenResult {
+  private cachedSuccess(
+    record: NonNullable<ReturnType<PagesCache['getPage']>>,
+    detail: PageSiteDetail | null,
+    update: PageSiteUpdate | null = null,
+  ): PageOpenResult {
     const site = detail ?? this.siteFromCachedPage(record);
     const page: PageSummary = {
       path: record.path,
@@ -315,6 +727,8 @@ export class PagesRepository {
       source: 'device',
       blockHashChecked: record.blockHashChecked === true,
       storage: record.private ? 'session' : 'device',
+      stale: record.stale === true,
+      availableVersion: update?.status === 'update-available' ? update.availableVersion : null,
     };
     return {
       ok: true,
@@ -329,7 +743,8 @@ export class PagesRepository {
       document: record.document,
       provenance,
       fromCache: true,
-      cacheStatus: 'saved',
+      cacheStatus: record.private ? 'session-only' : 'saved',
+      update,
     };
   }
 
@@ -356,6 +771,7 @@ export class PagesRepository {
     const record = this.cache.getPage(site, path);
     if (!record) return undefined;
     const detail = this.cache.siteDetail(site) ?? this.siteFromCachedPage(record);
+    const update = this.cache.updateInfo(site);
     return {
       site: detail,
       page: {
@@ -377,6 +793,8 @@ export class PagesRepository {
         source: 'device',
         blockHashChecked: record.blockHashChecked === true,
         storage: record.private ? 'session' : 'device',
+        stale: record.stale === true,
+        availableVersion: update?.status === 'update-available' ? update.availableVersion : null,
       },
     };
   }
@@ -391,6 +809,14 @@ export class PagesRepository {
       cachedVersion: cachedSite?.version ?? null,
       siteTitle: context.siteTitle ?? cachedSite?.title ?? null,
     });
+    return this.failureFromFailure(failure, context);
+  }
+
+  /** Attach the saved copy (if any) to a failure so the user is never left with a dead end. */
+  private failureFromFailure(
+    failure: PageFailure,
+    context: { site: string; path: string; endpoint: 'catalog' | 'site' | 'page'; siteTitle?: string | null },
+  ): PageOpenResult {
     const cached = this.cachedCopy(context.site, context.path);
     return cached ? { ok: false, failure, cached } : { ok: false, failure };
   }
@@ -407,6 +833,19 @@ export class PagesRepository {
     if (error instanceof Error) return offlineFailure(error.message);
     return offlineFailure();
   }
+}
+
+/** True when a saved body is exactly the block the newer verified manifest lists. */
+function pageMatchesManifest(
+  record: { block?: string | null; sizeBytes?: number | null },
+  page: PageSummary,
+): boolean {
+  if (!record.block || !page.block) return false;
+  if (record.block !== page.block) return false;
+  if (record.sizeBytes !== null && record.sizeBytes !== undefined && page.size !== null && page.size !== undefined) {
+    return record.sizeBytes === page.size;
+  }
+  return true;
 }
 
 function sortCatalog(entries: Map<string, PagesCatalogEntry>): PagesCatalogEntry[] {

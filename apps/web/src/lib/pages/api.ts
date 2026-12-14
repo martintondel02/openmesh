@@ -90,6 +90,14 @@ function bool(record: Record<string, unknown>, ...keys: string[]): boolean {
   return false;
 }
 
+function hashHex(record: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)) return value;
+  }
+  return null;
+}
+
 function normalizeAsset(raw: unknown): PageAssetSummary | null {
   if (!isRecord(raw)) return null;
   const block = str(raw, 'block', 'sha256', 'block_id');
@@ -111,6 +119,7 @@ function normalizePageSummary(raw: unknown): PageSummary | null {
     title: str(raw, 'title', 'name') ?? path,
     block: block && /^[0-9a-f]{64}$/.test(block) ? block : null,
     size: num(raw, 'size', 'bytes'),
+    ...(typeof raw.available === 'boolean' ? { available: raw.available } : {}),
   };
 }
 
@@ -165,14 +174,16 @@ function normalizeSiteDetail(raw: unknown, requestedSite: string): PageSiteDetai
   const pages = pagesRaw.map(normalizePageSummary).filter((page): page is PageSummary => page !== null);
   const assetsRaw = Array.isArray(candidate.assets) ? candidate.assets : [];
   const assets = assetsRaw.map(normalizeAsset).filter((asset): asset is PageAssetSummary => asset !== null);
-  const manifestSha256 = str(candidate, 'manifest_sha256', 'manifest_hash');
+  const manifestSha256 = hashHex(candidate, 'manifest_sha256', 'manifest_hash');
+  const bodyHash = hashHex(candidate, 'body_hash', 'bodyHash', 'manifest_body_sha256', 'manifestBodySha256');
 
   return {
     ...summary,
     pageCount: pages.length || summary.pageCount,
     pages,
     assets,
-    manifestSha256: manifestSha256 && /^[0-9a-f]{64}$/.test(manifestSha256) ? manifestSha256 : null,
+    manifestSha256,
+    bodyHash,
     fromCache: bool(candidate, 'cached') || num(candidate, 'cached_at_ms') !== null,
   };
 }
@@ -268,11 +279,40 @@ function normalizeBridgeCacheReport(raw: unknown): BridgePagesCacheReport {
     bytes: Math.max(0, num(raw, 'bytes', 'used_bytes') ?? 0),
     sites: Math.max(0, num(raw, 'sites', 'site_count') ?? 0),
     blocks: Math.max(0, num(raw, 'blocks', 'block_count') ?? 0),
-    quotaBytes: Math.max(0, num(raw, 'quota_bytes', 'max_bytes') ?? 0),
+    quotaBytes: Math.max(0, num(raw, 'max_bytes', 'quota_bytes') ?? 0),
     evictions: Math.max(0, num(raw, 'evictions', 'evicted') ?? 0),
     privateBytes: Math.max(0, num(raw, 'private_bytes') ?? num(session, 'bytes') ?? 0),
     privatePages: Math.max(0, num(raw, 'private_pages', 'private_entries') ?? num(session, 'blocks') ?? 0),
   };
+}
+
+/**
+ * Parse a `page_site` event (WEBSOCKET-API §3.15 / pages.md §10.1).
+ *
+ * The event carries manifest metadata only, never page text. The bridge emits it only
+ * after it stored a *verified* manifest (or an already-cached site was touched), so an
+ * absent `verified` flag means verified; an explicit `false` is still treated as
+ * unverified by the repository. `body_hash` is present on this event even though
+ * `GET /api/pages/sites/:key` does not expose it yet.
+ */
+export function normalizePageSiteEvent(raw: unknown): PageSiteDetail | null {
+  if (!isRecord(raw)) return null;
+  const site = str(raw, 'site', 'site_key', 'key')?.trim().toLowerCase() ?? '';
+  if (!isValidSiteKey(site)) return null;
+  try {
+    return normalizeSiteDetail({ ...raw, verified: raw.verified !== false }, site);
+  } catch {
+    return null;
+  }
+}
+
+/** Parse a `page_cache` event (WEBSOCKET-API §3.17); same shape as `GET /api/pages/cache`. */
+export function parsePageCacheEvent(raw: unknown): BridgePagesCacheReport | null {
+  try {
+    return normalizeBridgeCacheReport(raw);
+  } catch {
+    return null;
+  }
 }
 
 export class PagesRestClient implements PagesSource {

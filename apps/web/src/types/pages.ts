@@ -49,6 +49,8 @@ export interface PageSummary {
   /** SHA-256 of the transported page bytes (lowercase hex), when the bridge knows it. */
   block?: string | null;
   size?: number | null;
+  /** True when the bridge still has the block cached (`PageSummary.available`). */
+  available?: boolean;
 }
 
 export interface PageAssetSummary {
@@ -79,9 +81,66 @@ export interface PageSiteSummary {
 export interface PageSiteDetail extends PageSiteSummary {
   pages: PageSummary[];
   assets: PageAssetSummary[];
+  /** Envelope id (`SHA-256` of the signed manifest envelope), when the bridge exposes it. */
   manifestSha256?: string | null;
+  /**
+   * `SHA-256` of the canonical manifest body. `page_site` events expose `body_hash`;
+   * `GET /api/pages/sites/:key` does not (yet) — see the v0.9 bridge gap in the report.
+   */
+  bodyHash?: string | null;
   /** True when the site metadata itself came from this device's cache. */
   fromCache?: boolean;
+}
+
+/** Result of comparing a saved manifest snapshot with the one the bridge offers. */
+export type SiteVersionRelation = 'first-contact' | 'newer' | 'same' | 'rollback' | 'equivocation';
+
+/** Page-level classification of a newer manifest against the saved copy. */
+export interface PageVersionDiff {
+  /** Paths whose manifest block id (and size, when known) matches the saved copy. */
+  unchanged: string[];
+  /** Paths present in both manifests but with a different block id/size. */
+  changed: string[];
+  /** Paths only in the newer manifest. */
+  added: string[];
+  /** Paths only in the older saved manifest. */
+  removed: string[];
+}
+
+/**
+ * User-visible version state for one site.
+ *
+ * `update-available` means the bridge exposed a verified newer manifest and at least one
+ * saved page body still belongs to the old version. The old body stays readable offline
+ * with an explicit update affordance; it is never presented as the current version.
+ */
+export type PageUpdateStatus =
+  | 'current'
+  | 'update-available'
+  | 'rollback'
+  | 'equivocation'
+  | 'tamper'
+  | 'offline'
+  | 'not-cached'
+  | 'unknown';
+
+export interface PageSiteUpdate {
+  site: string;
+  status: PageUpdateStatus;
+  /** Version of the saved copy that was compared (null when nothing is saved). */
+  cachedVersion: number | null;
+  /** Version the bridge currently offers. */
+  availableVersion: number | null;
+  /** True only for a verified newer manifest whose changed saved pages can be applied. */
+  canUpdate: boolean;
+  changedPaths: string[];
+  addedPaths: string[];
+  removedPaths: string[];
+  unchangedPaths: string[];
+  /** Changed saved pages successfully replaced by a verified body in this action. */
+  updatedPaths?: string[];
+  failure?: PageFailure | null;
+  checkedAtMs?: number;
 }
 
 /** One page document as returned by a pages source (`bridge` or demo fixture). */
@@ -120,6 +179,14 @@ export interface PageProvenance {
   blockHashChecked: boolean;
   /** Where this copy lives: device storage, this session only, or not saved. */
   storage: 'device' | 'session' | 'none';
+  /**
+   * True when this saved body belongs to an older manifest version and a verified
+   * newer manifest is available. The body is still readable offline, but the UI must
+   * offer an explicit update and must not label it as the current version.
+   */
+  stale?: boolean;
+  /** Newer manifest version the user can switch to, when `stale` is true. */
+  availableVersion?: number | null;
 }
 
 export type PageFailureKind =
@@ -168,6 +235,8 @@ export interface PageOpenSuccess {
   provenance: PageProvenance;
   fromCache: boolean;
   cacheStatus: 'saved' | 'session-only' | 'not-saved';
+  /** Version/update state for this site, when a saved copy was compared. */
+  update?: PageSiteUpdate | null;
 }
 
 export type PageOpenResult = PageOpenSuccess | { ok: false; failure: PageFailure; cached?: PageCachedCopy };
@@ -186,6 +255,18 @@ export interface PagesCatalogResult {
   failure: PageFailure | null;
 }
 
+/** One cached site's version line in the local cache report (pages.md §8.2). */
+export interface PagesCacheSiteVersion {
+  site: string;
+  version: number;
+  pages: number;
+  private: boolean;
+  /** Saved page bodies that still belong to an older accepted manifest version. */
+  stalePages: number;
+  /** True when a verified newer manifest is known but not every saved page was replaced. */
+  updateAvailable: boolean;
+}
+
 /** Local (browser) cache report; mirrors the bridge report shape where it makes sense. */
 export interface PagesCacheReport {
   entries: number;
@@ -196,6 +277,8 @@ export interface PagesCacheReport {
   maxSites: number;
   /** False when browser storage is unavailable (pages then live for this session only). */
   persistent: boolean;
+  /** Per-site version/staleness summary, newest used first. */
+  siteVersions: PagesCacheSiteVersion[];
 }
 
 /** `GET /api/pages/cache` (advanced diagnostics; bridge-side numbers). */

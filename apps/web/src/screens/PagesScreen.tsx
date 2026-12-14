@@ -59,11 +59,13 @@ export function PagesScreen() {
   const bridgeCache = useAppStore((state) => state.pagesBridgeCache);
   const bridgeCacheFailure = useAppStore((state) => state.pagesBridgeCacheFailure);
   const cacheLoading = useAppStore((state) => state.pagesCacheLoading);
+  const pagesUpdates = useAppStore((state) => state.pagesUpdates);
 
   const openPageAddress = useAppStore((state) => state.openPageAddress);
   const openPageAt = useAppStore((state) => state.openPageAt);
   const loadPagesSites = useAppStore((state) => state.loadPagesSites);
-  const refreshPagesPage = useAppStore((state) => state.refreshPagesPage);
+  const checkPagesUpdate = useAppStore((state) => state.checkPagesUpdate);
+  const updatePagesSite = useAppStore((state) => state.updatePagesSite);
   const loadPagesCache = useAppStore((state) => state.loadPagesCache);
   const clearPagesCache = useAppStore((state) => state.clearPagesCache);
   const consumePagesAddressFocus = useAppStore((state) => state.consumePagesAddressFocus);
@@ -121,6 +123,17 @@ export function PagesScreen() {
   const addressFailure =
     pageFailure?.kind === 'invalid-address' || pageFailure?.kind === 'invalid-path' ? pageFailure : null;
   const contentFailure = pageFailure && !addressFailure ? pageFailure : null;
+  const activeUpdate = activeSite ? pagesUpdates[activeSite.site] ?? null : null;
+  const activeUpdateAvailable = activeUpdate?.status === 'update-available';
+
+  const updateAvailableFor = (site: string): { update: boolean; stalePages: number } => {
+    const fromState = pagesUpdates[site]?.status === 'update-available';
+    const fromCache = cache.siteVersions.find((entry) => entry.site === site);
+    return {
+      update: fromState || fromCache?.updateAvailable === true,
+      stalePages: fromCache?.stalePages ?? 0,
+    };
+  };
 
   const submitAddress = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -204,6 +217,7 @@ export function PagesScreen() {
             <ul className="space-y-1">
               {sites.map((entry) => {
                 const selected = activeSite?.site === entry.site;
+                const siteUpdate = updateAvailableFor(entry.site);
                 return (
                   <li key={entry.site}>
                     <button
@@ -238,6 +252,11 @@ export function PagesScreen() {
                         <span className="mt-0.5 flex items-center gap-1.5 font-mono text-3xs text-slate-500">
                           {shortSiteKey(entry.site)}
                           <span className="font-sans text-slate-600">v{entry.version}</span>
+                          {siteUpdate.update ? (
+                            <span className="font-sans text-amber-300/90">
+                              {siteUpdate.stalePages > 0 ? `${siteUpdate.stalePages} saved from an older version` : 'update available'}
+                            </span>
+                          ) : null}
                         </span>
                         <span className="mt-1 flex flex-wrap items-center gap-1">
                           {entry.demo ? (
@@ -256,6 +275,11 @@ export function PagesScreen() {
                           {entry.cached ? (
                             <Badge tone="neutral" size="sm">
                               saved
+                            </Badge>
+                          ) : null}
+                          {siteUpdate.update ? (
+                            <Badge tone="amber" size="sm">
+                              update
                             </Badge>
                           ) : null}
                           <span className="text-3xs text-slate-600">
@@ -415,9 +439,32 @@ export function PagesScreen() {
                 provenance={provenance}
                 advanced={advanced}
                 refreshing={pageLoading}
+                update={activeUpdate}
                 onOpenSiteInfo={() => setSiteInfoOpen(true)}
-                onRefresh={() => void refreshPagesPage()}
+                onCheckForNewer={() => void checkPagesUpdate()}
+                onUpdate={() => void updatePagesSite()}
               />
+
+              {activeUpdateAvailable ? (
+                <div className="border-b border-amber-400/20 bg-amber-400/[0.06] px-4 py-2 text-2xs text-amber-100/85 sm:px-6">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                    <p className="min-w-0 flex-1 leading-relaxed">
+                      This site has a newer version (v{activeUpdate?.cachedVersion} → v{activeUpdate?.availableVersion}).
+                      {activeUpdate && activeUpdate.changedPaths.length > 0
+                        ? ` ${activeUpdate.changedPaths.length} saved page${activeUpdate.changedPaths.length === 1 ? ' is' : 's are'} from the older version`
+                        : ' Your saved pages are unchanged'}
+                      {activeUpdate && activeUpdate.removedPaths.length > 0
+                        ? `; ${activeUpdate.removedPaths.length} page${activeUpdate.removedPaths.length === 1 ? ' was' : 's were'} removed by the site`
+                        : ''}
+                      . Saved pages still open offline until you update, and nothing is replaced until the bridge verifies the new copy.
+                    </p>
+                    <Button size="sm" variant="primary" icon={RefreshCw} onClick={() => void updatePagesSite()}>
+                      Update now
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
 
               <div className="border-b border-white/[0.06] px-4 py-2 sm:px-6">
                 <div className="flex flex-wrap items-baseline gap-2">
@@ -636,6 +683,12 @@ export function PagesScreen() {
                 </Badge>
               ) : null}
               <span className="text-3xs text-slate-500">version {activeSite.version}</span>
+              {activeSite.private ? <span className="text-3xs text-slate-500">private · session only</span> : null}
+              {activeUpdateAvailable ? (
+                <span className="text-3xs text-amber-200/85">
+                  update available (v{activeUpdate?.cachedVersion} saved → v{activeUpdate?.availableVersion})
+                </span>
+              ) : null}
               {activeSite.updatedMs !== null ? (
                 <span className="text-3xs text-slate-500">site says updated {formatDate(activeSite.updatedMs)}</span>
               ) : null}
@@ -673,6 +726,7 @@ export function PagesScreen() {
             {advanced ? (
               <div className="space-y-0.5 border-t border-white/[0.06] pt-2 font-mono text-3xs text-slate-600">
                 {activeSite.manifestSha256 ? <p className="break-all">manifest {activeSite.manifestSha256}</p> : null}
+                {activeSite.bodyHash ? <p className="break-all">manifest body {activeSite.bodyHash}</p> : null}
                 <p>
                   cache {cache.entries} pages · {formatBytes(cache.bytes)} · quota {formatBytes(cache.quotaBytes)}
                 </p>
@@ -748,6 +802,32 @@ export function PagesScreen() {
           Private pages are never written to disk. Clearing removes the local copies only; your bridge keeps its own
           copy.
         </p>
+        {cache.siteVersions.length > 0 ? (
+          <div className="mt-3">
+            <p className="text-3xs font-medium uppercase tracking-[0.12em] text-slate-500">Saved site versions</p>
+            <ul className="mt-1 space-y-1">
+              {cache.siteVersions.map((entry) => (
+                <li
+                  key={entry.site}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.02] px-2.5 py-1.5 text-2xs"
+                >
+                  <span className="min-w-0 truncate font-mono text-slate-300">{shortSiteKey(entry.site)}</span>
+                  <span className="flex shrink-0 items-center gap-2 text-3xs text-slate-500">
+                    <span>v{entry.version}</span>
+                    <span>
+                      {entry.pages} page{entry.pages === 1 ? '' : 's'}
+                    </span>
+                    {entry.private ? <span className="text-violet-300/80">private · session</span> : null}
+                    {entry.stalePages > 0 ? (
+                      <span className="text-amber-200/85">{entry.stalePages} older</span>
+                    ) : null}
+                    {entry.updateAvailable ? <span className="text-amber-300/90">update</span> : null}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {advanced ? (
           <div className="mt-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-2xs text-slate-400">
             <p className="flex items-center gap-1.5 font-medium text-slate-300">

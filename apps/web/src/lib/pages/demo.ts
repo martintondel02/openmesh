@@ -51,6 +51,7 @@ export function demoFixtureSiteDetail(): PageSiteDetail {
     pages: DEMO_FIXTURE_PAGES.map((page) => ({ ...page })),
     assets: [],
     manifestSha256: expectedFixture.manifest_envelope_sha256,
+    bodyHash: expectedFixture.manifest_body_sha256,
   };
 }
 

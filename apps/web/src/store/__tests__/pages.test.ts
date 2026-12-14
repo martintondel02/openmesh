@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { useAppStore } from '../app';
-import { DEMO_SITE_INDEX, DEMO_SITE_KEY } from '../../lib/pages/demo';
+import { DEMO_SITE_INDEX, DEMO_SITE_KEY, demoFixtureSiteDetail } from '../../lib/pages/demo';
 
 function resetPagesState(): void {
   useAppStore.setState({
@@ -18,6 +18,9 @@ function resetPagesState(): void {
     pagesActiveAddress: null,
     pagesPageLoading: false,
     pagesPageFailure: null,
+    pagesUpdates: {},
+    pagesBridgeCache: null,
+    pagesBridgeCacheFailure: null,
     pagesFocusAddress: false,
     toasts: [],
   });
@@ -80,5 +83,74 @@ describe('demo-mode pages flow through the store', () => {
     expect(state.pagesActiveDocument).toBeNull();
     expect(state.pagesActiveAddress).toBeNull();
     expect(state.toasts.some((toast) => toast.title === 'Saved pages cleared')).toBe(true);
+  });
+
+  it('marks saved pages stale from a page_site event without replacing the open document', async () => {
+    await useAppStore.getState().loadPagesSites();
+    await useAppStore.getState().openPageAt(DEMO_SITE_KEY, DEMO_SITE_INDEX);
+    const detail = demoFixtureSiteDetail();
+    const changedBlock = 'f'.repeat(64);
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_site',
+      data: {
+        site: DEMO_SITE_KEY,
+        version: 8,
+        index: detail.index,
+        updated_ms: detail.updatedMs,
+        body_hash: 'e'.repeat(64),
+        pages: detail.pages.map((page) =>
+          page.path === DEMO_SITE_INDEX ? { ...page, block: changedBlock, size: 291 } : page,
+        ),
+        assets: [],
+        private: false,
+        demo: true,
+      },
+    });
+    const state = useAppStore.getState();
+    expect(state.pagesUpdates[DEMO_SITE_KEY]).toMatchObject({
+      status: 'update-available',
+      cachedVersion: 7,
+      availableVersion: 8,
+      changedPaths: [DEMO_SITE_INDEX],
+    });
+    expect(state.pagesActiveDocument?.blocks[0]).toMatchObject({ type: 'heading', text: 'Trail notes' });
+    expect(state.pagesActiveProvenance).toMatchObject({
+      version: 7,
+      stale: true,
+      availableVersion: 8,
+    });
+    expect(state.pagesSites?.[0]?.version).toBe(8);
+    expect(state.pagesCache.siteVersions[0]).toMatchObject({
+      site: DEMO_SITE_KEY,
+      version: 8,
+      stalePages: 1,
+      updateAvailable: true,
+    });
+  });
+
+  it('updates bridge cache stats from a page_cache event', () => {
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_cache',
+      data: {
+        bytes: 1_794,
+        manifest_bytes: 567,
+        sites: 1,
+        blocks: 5,
+        max_bytes: 67_108_864,
+        cache_private: false,
+        evictions: 2,
+        session_private: { sites: 1, blocks: 2, bytes: 700 },
+      },
+    });
+    expect(useAppStore.getState().pagesBridgeCache).toMatchObject({
+      bytes: 1_794,
+      sites: 1,
+      blocks: 5,
+      quotaBytes: 67_108_864,
+      evictions: 2,
+      privatePages: 2,
+    });
   });
 });

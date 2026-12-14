@@ -340,4 +340,229 @@ describe('pages repository', () => {
     expect(other.ok).toBe(false);
     if (!other.ok) expect(other.failure.kind).toBe('site-not-found');
   });
+
+  it('detects a newer verified version from site detail and marks only changed saved pages stale', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 20_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    cache.putPage(sourcePage('about', { block: 'd'.repeat(64), sizeBytes: 387, title: 'About' }));
+    const source = new FakeSource();
+    source.siteResult = newerDetail();
+    const repository = new PagesRepository({ source, cache, now: () => 20_000 });
+
+    const update = await repository.checkForUpdates(SITE);
+    expect(update).toMatchObject({
+      status: 'update-available',
+      cachedVersion: 7,
+      availableVersion: 8,
+      changedPaths: ['index'],
+      unchangedPaths: ['about'],
+      canUpdate: true,
+    });
+    // Checking a version never fetches page bodies.
+    expect(source.pageCalls).toBe(0);
+    // Unchanged page is retagged as the v8 body; changed page keeps v7 bytes, marked stale.
+    expect(cache.getPage(SITE, 'about')).toMatchObject({ version: 8, stale: false });
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 7, stale: true });
+    expect(cache.updateInfo(SITE)?.status).toBe('update-available');
+  });
+
+  it('reuses an unchanged saved page without refetching when the manifest is newer', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 21_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    cache.putPage(sourcePage('about', { block: 'd'.repeat(64), sizeBytes: 387, title: 'About' }));
+    const source = new FakeSource();
+    source.siteResult = newerDetail({
+      pages: [
+        { path: 'index', title: 'Trail notes', block: 'c'.repeat(64), size: 314 },
+        { path: 'about', title: 'About', block: 'd'.repeat(64), size: 387 },
+      ],
+    });
+    const repository = new PagesRepository({ source, cache, now: () => 21_000 });
+
+    const result = await repository.openPageAt(SITE, 'index', { refresh: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.fromCache).toBe(true);
+    expect(result.provenance.version).toBe(8);
+    expect(result.page.block).toBe('c'.repeat(64));
+    expect(source.pageCalls).toBe(0);
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 8, stale: false });
+  });
+
+  it('refetches only a changed saved page and replaces it after the block matches the manifest', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 22_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    cache.putPage(sourcePage('about', { block: 'd'.repeat(64), sizeBytes: 387, title: 'About' }));
+    const source = new FakeSource();
+    source.siteResult = newerDetail();
+    source.pageResult = sourcePage('index', {
+      version: 8,
+      block: 'e'.repeat(64),
+      sizeBytes: 291,
+      document: documentFor('new index text'),
+    });
+    const repository = new PagesRepository({ source, cache, now: () => 22_000 });
+
+    const result = await repository.openPageAt(SITE, 'index', { refresh: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.fromCache).toBe(false);
+    expect(result.document.blocks).toEqual([{ type: 'paragraph', text: 'new index text' }]);
+    expect(source.pageCalls).toBe(1);
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 8, stale: false, block: 'e'.repeat(64) });
+    expect(cache.getPage(SITE, 'about')).toMatchObject({ version: 8, stale: false });
+  });
+
+  it('updates only changed saved pages through the explicit update action', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 23_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    cache.putPage(sourcePage('about', { block: 'd'.repeat(64), sizeBytes: 387, title: 'About' }));
+    const source = new FakeSource();
+    source.siteResult = newerDetail();
+    source.pageResult = sourcePage('index', {
+      version: 8,
+      block: 'e'.repeat(64),
+      sizeBytes: 291,
+      document: documentFor('new index text'),
+    });
+    const repository = new PagesRepository({ source, cache, now: () => 23_000 });
+
+    // First mark the update (the user pressed "Check for newer"), then apply it.
+    const checked = await repository.checkForUpdates(SITE);
+    expect(checked.status).toBe('update-available');
+    const updated = await repository.updateSite(SITE);
+    expect(updated.status).toBe('current');
+    expect(updated.updatedPaths).toEqual(['index']);
+    expect(source.pageCalls).toBe(1);
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 8, stale: false });
+    expect(cache.getPage(SITE, 'about')).toMatchObject({ version: 8, stale: false });
+  });
+
+  it('drops pages removed by the new manifest and never reopens the removed saved body', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 24_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    cache.putPage(sourcePage('about', { block: 'd'.repeat(64), sizeBytes: 387, title: 'About' }));
+    const source = new FakeSource();
+    source.siteResult = newerDetail({
+      pages: [{ path: 'index', title: 'Trail notes', block: 'c'.repeat(64), size: 314 }],
+    });
+    const repository = new PagesRepository({ source, cache, now: () => 24_000 });
+
+    const update = await repository.checkForUpdates(SITE);
+    expect(update.removedPaths).toEqual(['about']);
+    expect(cache.getPage(SITE, 'about')).toBeNull();
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 8, stale: false });
+
+    const reopened = await repository.openPageAt(SITE, 'about');
+    expect(reopened.ok).toBe(false);
+    if (!reopened.ok) expect(reopened.failure.kind).toBe('not-cached');
+    expect(source.pageCalls).toBe(0);
+  });
+
+  it('rejects rollback and same-version equivocation without touching the saved copy', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 25_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    const source = new FakeSource();
+    const repository = new PagesRepository({ source, cache, now: () => 25_000 });
+
+    source.siteResult = siteDetail({ version: 6 });
+    const rollback = await repository.checkForUpdates(SITE);
+    expect(rollback.status).toBe('rollback');
+    expect(rollback.failure?.kind).toBe('rollback');
+    expect(rollback.failure?.cachedVersion).toBe(7);
+    expect(cache.getSite(SITE)?.version).toBe(7);
+
+    source.siteResult = siteDetail({
+      version: 7,
+      bodyHash: 'f'.repeat(64),
+      pages: [{ path: 'index', title: 'Trail notes', block: 'e'.repeat(64), size: 314 }],
+    });
+    const equivocation = await repository.checkForUpdates(SITE);
+    expect(equivocation.status).toBe('equivocation');
+    expect(equivocation.failure?.kind).toBe('equivocation');
+    expect(cache.getSite(SITE)?.version).toBe(7);
+    expect(cache.getPage(SITE, 'index')?.document.blocks).toEqual([{ type: 'paragraph', text: 'index text' }]);
+  });
+
+  it('reports a tamper/unverified newer version instead of accepting it', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 26_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    const source = new FakeSource();
+    source.siteResult = newerDetail({ verified: false });
+    const repository = new PagesRepository({ source, cache, now: () => 26_000 });
+
+    const update = await repository.checkForUpdates(SITE);
+    expect(update.status).toBe('tamper');
+    expect(update.failure?.kind).toBe('tamper');
+    expect(update.canUpdate).toBe(false);
+    expect(cache.getSite(SITE)?.version).toBe(7);
+    expect(cache.getPage(SITE, 'index')?.stale).not.toBe(true);
+  });
+
+  it('keeps a stale page readable offline with an explicit v7→v8 update affordance', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 27_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    const source = new FakeSource();
+    source.siteResult = newerDetail();
+    const repository = new PagesRepository({ source, cache, now: () => 27_000 });
+    await repository.checkForUpdates(SITE);
+
+    source.siteError = new Error('bridge offline');
+    const offline = await repository.openPageAt(SITE, 'index');
+    expect(offline.ok).toBe(true);
+    if (!offline.ok) return;
+    expect(offline.fromCache).toBe(true);
+    expect(offline.provenance).toMatchObject({
+      fromCache: true,
+      stale: true,
+      version: 7,
+      availableVersion: 8,
+    });
+    expect(offline.document.blocks).toEqual([{ type: 'paragraph', text: 'index text' }]);
+    expect(offline.update).toMatchObject({ status: 'update-available', cachedVersion: 7, availableVersion: 8 });
+    expect(source.pageCalls).toBe(0);
+  });
+
+  it('applies a page_site event to the cache without fetching page bodies', async () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 28_000 });
+    cache.putSite(siteDetail());
+    cache.putPage(sourcePage('index'));
+    const source = new FakeSource();
+    const repository = new PagesRepository({ source, cache, now: () => 28_000 });
+
+    const { update } = repository.applySiteEvent(newerDetail());
+    expect(update.status).toBe('update-available');
+    expect(update.changedPaths).toEqual(['index']);
+    expect(cache.getPage(SITE, 'index')).toMatchObject({ version: 7, stale: true });
+    expect(source.pageCalls).toBe(0);
+  });
 });
+
+function newerDetail(overrides: Partial<PageSiteDetail> = {}): PageSiteDetail {
+  return siteDetail({
+    version: 8,
+    bodyHash: 'e'.repeat(64),
+    pages: [
+      { path: 'index', title: 'Trail notes', block: 'e'.repeat(64), size: 291 },
+      { path: 'about', title: 'About', block: 'd'.repeat(64), size: 387 },
+    ],
+    ...overrides,
+  });
+}

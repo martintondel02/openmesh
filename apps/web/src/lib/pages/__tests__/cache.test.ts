@@ -194,4 +194,108 @@ describe('bounded page cache', () => {
     expect(cache.report().persistent).toBe(false);
     expect(cache.getPage(SITE_A, 'index')).not.toBeNull();
   });
+
+  it('accepts a verified newer manifest: reuses unchanged bodies, marks changed stale, drops removed pages', () => {
+    const storage = new MemoryPageCacheStorage();
+    let now = 5_000;
+    const cache = new PagesCache({ storage, now: () => now });
+    const v7Pages = [
+      { path: 'index', title: 'Home', block: '1'.repeat(64), size: 314 },
+      { path: 'about', title: 'About', block: '2'.repeat(64), size: 387 },
+      { path: 'notes', title: 'Notes', block: '3'.repeat(64), size: 400 },
+    ];
+    cache.putSite(siteDetail(SITE_A, { version: 7, pages: v7Pages }));
+    for (const page of v7Pages) {
+      now += 1;
+      cache.putPage(
+        sourcePage(SITE_A, {
+          path: page.path,
+          title: page.title,
+          block: page.block,
+          sizeBytes: page.size,
+          version: 7,
+        }),
+      );
+    }
+
+    const offered = siteDetail(SITE_A, {
+      version: 8,
+      bodyHash: 'b'.repeat(64),
+      pages: [
+        { path: 'index', title: 'Home', block: '4'.repeat(64), size: 291 },
+        { path: 'about', title: 'About', block: '2'.repeat(64), size: 387 },
+        { path: 'contact', title: 'Contact', block: '5'.repeat(64), size: 345 },
+      ],
+    });
+    const result = cache.acceptSiteManifest(offered);
+    expect(result.diff).toEqual({
+      changed: ['index'],
+      unchanged: ['about'],
+      added: ['contact'],
+      removed: ['notes'],
+    });
+
+    // Unchanged body is the v8 body: retagged, not refetched, still readable offline.
+    expect(cache.getPage(SITE_A, 'about')).toMatchObject({ version: 8, stale: false });
+    // Changed body stays readable but is explicitly stale, not presented as v8.
+    expect(cache.getPage(SITE_A, 'index')).toMatchObject({ version: 7, stale: true });
+    expect(cache.getPage(SITE_A, 'notes')).toBeNull();
+    expect(cache.getSite(SITE_A)).toMatchObject({ version: 8, bodyHash: 'b'.repeat(64) });
+    expect(cache.updateInfo(SITE_A)).toMatchObject({
+      status: 'update-available',
+      cachedVersion: 7,
+      availableVersion: 8,
+      changedPaths: ['index'],
+      removedPaths: ['notes'],
+    });
+    expect(cache.report().siteVersions[0]).toMatchObject({
+      site: SITE_A,
+      version: 8,
+      stalePages: 1,
+      updateAvailable: true,
+    });
+
+    // Replacing the changed body with the verified v8 block settles the update.
+    now += 1;
+    cache.putPage(
+      sourcePage(SITE_A, {
+        path: 'index',
+        block: '4'.repeat(64),
+        sizeBytes: 291,
+        version: 8,
+        document: documentFor('v8 home'),
+      }),
+    );
+    expect(cache.getPage(SITE_A, 'index')).toMatchObject({ version: 8, stale: false });
+    expect(cache.updateInfo(SITE_A)?.status).toBe('current');
+    expect(cache.report().siteVersions[0]).toMatchObject({ stalePages: 0, updateAvailable: false });
+  });
+
+  it('persists pending update metadata and never downgrades an accepted version', () => {
+    const storage = new MemoryPageCacheStorage();
+    const cache = new PagesCache({ storage, now: () => 6_000 });
+    const v7Pages = [{ path: 'index', title: 'Home', block: '1'.repeat(64), size: 314 }];
+    cache.putSite(siteDetail(SITE_A, { version: 7, pages: v7Pages }));
+    cache.putPage(sourcePage(SITE_A, { block: '1'.repeat(64) }));
+    cache.acceptSiteManifest(
+      siteDetail(SITE_A, {
+        version: 8,
+        bodyHash: 'b'.repeat(64),
+        pages: [{ path: 'index', title: 'Home', block: '2'.repeat(64), size: 291 }],
+      }),
+    );
+
+    const reopened = new PagesCache({ storage, now: () => 7_000 });
+    expect(reopened.getSite(SITE_A)?.version).toBe(8);
+    expect(reopened.getPage(SITE_A, 'index')?.stale).toBe(true);
+    expect(reopened.updateInfo(SITE_A)).toMatchObject({
+      status: 'update-available',
+      cachedVersion: 7,
+      availableVersion: 8,
+    });
+
+    // A late v7 response must not overwrite the accepted v8 record.
+    reopened.putSite(siteDetail(SITE_A, { version: 7, pages: v7Pages }));
+    expect(reopened.getSite(SITE_A)?.version).toBe(8);
+  });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { PagesApiError, PagesRestClient } from '../api';
+import {
+  PagesApiError,
+  PagesRestClient,
+  normalizePageSiteEvent,
+  parsePageCacheEvent,
+} from '../api';
 import { failureFromApiError, unsupportedVersionFailure } from '../failures';
 import { FIXTURE_PAGE_BLOCKS } from '../fixture-blocks';
 
@@ -90,6 +95,71 @@ describe('pages REST client', () => {
     expect((error as PagesApiError).status).toBe(409);
     expect((error as PagesApiError).code).toBe('wrong_site');
     expect(failureFromApiError(error as PagesApiError).kind).toBe('tamper');
+  });
+
+  it('reads body_hash and per-page availability from site detail when the bridge exposes them', async () => {
+    const { impl } = fakeFetch(() =>
+      json({
+        site: {
+          ...SITE_SUMMARY,
+          body_hash: 'd'.repeat(64),
+          manifest_sha256: 'b'.repeat(64),
+          pages: [
+            { path: 'index', title: 'Trail notes', block: 'a'.repeat(64), size: 314, available: true },
+            { path: 'about', title: 'About', block: 'c'.repeat(64), size: 387, available: false },
+          ],
+        },
+      }),
+    );
+    const site = await new PagesRestClient({ baseUrl: BASE, fetchImpl: impl }).getSite(SITE);
+    expect(site.bodyHash).toBe('d'.repeat(64));
+    expect(site.manifestSha256).toBe('b'.repeat(64));
+    expect(site.pages[0]?.available).toBe(true);
+    expect(site.pages[1]?.available).toBe(false);
+  });
+
+  it('normalises a page_site event, including body_hash and manifest page blocks', () => {
+    const detail = normalizePageSiteEvent({
+      site: SITE,
+      version: 8,
+      index: 'index',
+      updated_ms: 1_767_225_900_000,
+      body_hash: 'd'.repeat(64),
+      pages: [
+        { path: 'index', title: 'Trail notes', block: 'a'.repeat(64), size: 314, available: true },
+        { path: 'about', title: 'About', block: 'c'.repeat(64), size: 387, available: true },
+      ],
+      assets: [],
+      private: false,
+      last_used_ms: 1_767_225_900_000,
+    });
+    expect(detail).toMatchObject({
+      site: SITE,
+      title: 'Trail notes',
+      version: 8,
+      index: 'index',
+      bodyHash: 'd'.repeat(64),
+      private: false,
+      verified: true,
+    });
+    expect(detail?.pages.map((page) => page.block)).toEqual(['a'.repeat(64), 'c'.repeat(64)]);
+    expect(normalizePageSiteEvent({ site: 'not-a-key', version: 1 })).toBeNull();
+    expect(normalizePageSiteEvent('nope')).toBeNull();
+  });
+
+  it('normalises a page_cache event with the same shape as GET /api/pages/cache', () => {
+    const report = parsePageCacheEvent({
+      bytes: 1_794,
+      manifest_bytes: 567,
+      sites: 1,
+      blocks: 5,
+      max_bytes: 67_108_864,
+      cache_private: false,
+      evictions: 0,
+      session_private: { sites: 0, blocks: 0, bytes: 0 },
+    });
+    expect(report).toMatchObject({ bytes: 1_794, sites: 1, blocks: 5, quotaBytes: 67_108_864, evictions: 0 });
+    expect(parsePageCacheEvent(null)).toBeNull();
   });
 
   it('GETs a page by path and decodes an inline JSON document', async () => {

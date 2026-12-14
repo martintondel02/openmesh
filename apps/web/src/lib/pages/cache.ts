@@ -16,11 +16,15 @@ import type {
   PageDocument,
   PageSiteDetail,
   PageSiteSummary,
+  PageSiteUpdate,
   PageSourcePage,
   PageSummary,
+  PageVersionDiff,
   PagesCacheReport,
+  PagesCacheSiteVersion,
 } from '../../types/pages';
 import { isValidPagePath, isValidSiteKey } from './address';
+import { diffSitePages } from './versions';
 
 export interface PageCacheStorage {
   getItem(key: string): string | null;
@@ -32,6 +36,20 @@ export const PAGES_CACHE_STORAGE_KEY = 'openmesh.pages.cache.v1';
 export const PAGES_CACHE_MAX_SITES = 32;
 export const PAGES_CACHE_MAX_SITE_BYTES = 128 * 1024;
 export const PAGES_CACHE_MAX_TOTAL_BYTES = 512 * 1024;
+
+/**
+ * Saved update work after a verified newer manifest was accepted (pages-deltas.md §6.2,
+ * §8.4). The bridge applied the delta; the browser only records which already-saved
+ * page bodies it still has to replace.
+ */
+export interface CachedSitePendingUpdate {
+  fromVersion: number;
+  fromBodyHash: string | null;
+  changedPaths: string[];
+  addedPaths: string[];
+  removedPaths: string[];
+  detectedAtMs: number;
+}
 
 export interface CachedSiteEntry {
   site: string;
@@ -45,6 +63,12 @@ export interface CachedSiteEntry {
   demo?: boolean;
   cachedAtMs: number;
   lastUsedMs: number;
+  /** `SHA-256` of the accepted manifest body, when the bridge exposes it. */
+  bodyHash?: string | null;
+  /** False for a metadata record inferred from one opened page (partial page list). */
+  manifestComplete?: boolean;
+  /** A verified newer manifest whose changed saved bodies are not replaced yet. */
+  pending?: CachedSitePendingUpdate | null;
 }
 
 export interface CachedPageEntry {
@@ -64,6 +88,8 @@ export interface CachedPageEntry {
   blockHashChecked?: boolean;
   cachedAtMs: number;
   lastUsedMs: number;
+  /** The body predates the accepted site manifest; readable offline with an update affordance. */
+  stale?: boolean;
 }
 
 export interface PagesCacheOptions {
@@ -108,7 +134,30 @@ function sanitizeSummary(raw: unknown): PageSummary | null {
   const title = typeof raw.title === 'string' ? raw.title.slice(0, 200) : raw.path;
   const block = typeof raw.block === 'string' && /^[0-9a-f]{64}$/.test(raw.block) ? raw.block : null;
   const size = typeof raw.size === 'number' && Number.isFinite(raw.size) && raw.size >= 0 ? raw.size : null;
-  return { path: raw.path, title, block, size };
+  const available = typeof raw.available === 'boolean' ? raw.available : undefined;
+  return { path: raw.path, title, block, size, ...(available === undefined ? {} : { available }) };
+}
+
+function stringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((value): value is string => typeof value === 'string' && isValidPagePath(value)))];
+}
+
+function sanitizePending(raw: unknown): CachedSitePendingUpdate | null {
+  if (!isRecord(raw)) return null;
+  const fromVersion = typeof raw.fromVersion === 'number' && Number.isFinite(raw.fromVersion) ? raw.fromVersion : null;
+  if (fromVersion === null) return null;
+  const changedPaths = stringList(raw.changedPaths);
+  if (changedPaths.length === 0) return null;
+  return {
+    fromVersion,
+    fromBodyHash: typeof raw.fromBodyHash === 'string' && /^[0-9a-f]{64}$/.test(raw.fromBodyHash) ? raw.fromBodyHash : null,
+    changedPaths,
+    addedPaths: stringList(raw.addedPaths),
+    removedPaths: stringList(raw.removedPaths),
+    detectedAtMs:
+      typeof raw.detectedAtMs === 'number' && Number.isFinite(raw.detectedAtMs) ? raw.detectedAtMs : 0,
+  };
 }
 
 function sanitizeSite(raw: unknown): CachedSiteEntry | null {
@@ -132,6 +181,9 @@ function sanitizeSite(raw: unknown): CachedSiteEntry | null {
     demo: raw.demo === true,
     cachedAtMs: typeof raw.cachedAtMs === 'number' && Number.isFinite(raw.cachedAtMs) ? raw.cachedAtMs : 0,
     lastUsedMs: typeof raw.lastUsedMs === 'number' && Number.isFinite(raw.lastUsedMs) ? raw.lastUsedMs : 0,
+    bodyHash: typeof raw.bodyHash === 'string' && /^[0-9a-f]{64}$/.test(raw.bodyHash) ? raw.bodyHash : null,
+    manifestComplete: raw.manifestComplete === true,
+    pending: sanitizePending(raw.pending),
   };
 }
 
@@ -162,6 +214,7 @@ function sanitizePage(raw: unknown): CachedPageEntry | null {
     blockHashChecked: raw.blockHashChecked === true,
     cachedAtMs: typeof raw.cachedAtMs === 'number' && Number.isFinite(raw.cachedAtMs) ? raw.cachedAtMs : 0,
     lastUsedMs: typeof raw.lastUsedMs === 'number' && Number.isFinite(raw.lastUsedMs) ? raw.lastUsedMs : 0,
+    stale: raw.stale === true,
   };
 }
 
@@ -302,6 +355,7 @@ export class PagesCache {
       demo: entry.demo,
       pages: entry.pages.map((page) => ({ ...page })),
       assets: [],
+      bodyHash: entry.bodyHash ?? null,
       fromCache: true,
     };
   }
@@ -313,12 +367,60 @@ export class PagesCache {
       .sort((left, right) => left.lastUsedMs - right.lastUsedMs);
   }
 
+  /**
+   * Update state for a cached site. `update-available` means the accepted manifest is
+   * newer than one or more saved page bodies; those bodies stay readable offline but
+   * the UI must offer an explicit update and must not claim they are current.
+   */
+  updateInfo(site: string): PageSiteUpdate | null {
+    const entry = this.getSite(site);
+    if (!entry) return null;
+    if (entry.pending) {
+      return {
+        site: entry.site,
+        status: 'update-available',
+        cachedVersion: entry.pending.fromVersion,
+        availableVersion: entry.version,
+        canUpdate: true,
+        changedPaths: [...entry.pending.changedPaths],
+        addedPaths: [...entry.pending.addedPaths],
+        removedPaths: [...entry.pending.removedPaths],
+        unchangedPaths: entry.pages
+          .map((page) => page.path)
+          .filter((path) => !entry.pending?.changedPaths.includes(path) && !entry.pending?.addedPaths.includes(path)),
+        checkedAtMs: entry.pending.detectedAtMs,
+      };
+    }
+    return {
+      site: entry.site,
+      status: 'current',
+      cachedVersion: entry.version,
+      availableVersion: entry.version,
+      canUpdate: false,
+      changedPaths: [],
+      addedPaths: [],
+      removedPaths: [],
+      unchangedPaths: entry.pages.map((page) => page.path),
+      checkedAtMs: entry.lastUsedMs,
+    };
+  }
+
   report(): PagesCacheReport {
     const allPages = [...this.pages.values(), ...this.privatePages.values()];
     const allSites = [...this.sites.values(), ...this.privateSites.values()];
     const bytes =
       allPages.reduce((total, page) => total + byteLength(page), 0) +
       allSites.reduce((total, site) => total + byteLength(site), 0);
+    const siteVersions: PagesCacheSiteVersion[] = allSites
+      .map((site) => ({
+        site: site.site,
+        version: site.version,
+        pages: allPages.filter((page) => page.site === site.site).length,
+        private: site.private,
+        stalePages: allPages.filter((page) => page.site === site.site && page.stale === true).length,
+        updateAvailable: Boolean(site.pending),
+      }))
+      .sort((left, right) => (left.site < right.site ? -1 : left.site > right.site ? 1 : 0));
     return {
       entries: allPages.length,
       sites: new Set(allSites.map((site) => site.site)).size,
@@ -327,12 +429,17 @@ export class PagesCache {
       quotaBytes: this.maxTotalBytes,
       maxSites: this.maxSites,
       persistent: this.isPersistent,
+      siteVersions,
     };
   }
 
   /* ---------------- writes ---------------- */
 
   putSite(detail: PageSiteDetail, persist = true): void {
+    const existing = this.getSite(detail.site);
+    // Never let a stale response downgrade metadata that is already saved. The
+    // repository rejects rollback explicitly; this is the cache's own guard.
+    if (existing && detail.version < existing.version) return;
     const now = this.now();
     const entry: CachedSiteEntry = {
       site: detail.site,
@@ -346,6 +453,9 @@ export class PagesCache {
       demo: detail.demo,
       cachedAtMs: detail.cachedAtMs ?? now,
       lastUsedMs: now,
+      bodyHash: detail.bodyHash ?? null,
+      manifestComplete: true,
+      pending: null,
     };
     if (detail.private) {
       this.privateSites.set(entry.site, entry);
@@ -368,6 +478,126 @@ export class PagesCache {
     if (persist) this.flush();
   }
 
+  /**
+   * Accept a **verified** newer site manifest (pages.md §5.4,
+   * [pages-deltas.md §8.4](../../../../docs/design/pages-deltas.md#84-integration-obligations)).
+   *
+   * The bridge already applied the delta and verified the manifest signature/hashes;
+   * this method only applies the resulting metadata to the browser cache:
+   *  - unchanged page bodies (same manifest block id/size) are reused and retagged with
+   *    the new version — no refetch, and they stay readable offline;
+   *  - changed page bodies stay cached for offline reading but are marked `stale` and
+   *    recorded in `pending`, so the UI offers an explicit update;
+   *  - pages the new manifest removed are dropped immediately.
+   *
+   * The caller must not call this for a rollback/equivocating manifest; use
+   * `compareSiteVersions` first.
+   */
+  acceptSiteManifest(offered: PageSiteDetail): { diff: PageVersionDiff; stalePaths: string[] } {
+    const now = this.now();
+    const existing = this.getSite(offered.site);
+    if (!offered.verified && offered.demo !== true) {
+      return { diff: { unchanged: [], changed: [], added: [], removed: [] }, stalePaths: [] };
+    }
+    const cachedPages = this.sitePages(offered.site);
+    const authoritativePages = offered.pages.length > 0;
+    const diff = authoritativePages
+      ? diffSitePages(
+          cachedPages.map((page) => ({
+            path: page.path,
+            title: page.title,
+            block: page.block ?? null,
+            size: page.sizeBytes ?? null,
+          })),
+          offered.pages,
+        )
+      : {
+          unchanged: cachedPages.map((page) => page.path),
+          changed: [] as string[],
+          added: [] as string[],
+          removed: [] as string[],
+        };
+    if (!existing) {
+      this.putSite(offered);
+      return { diff: { unchanged: [], changed: [], added: offered.pages.map((page) => page.path), removed: [] }, stalePaths: [] };
+    }
+    if (offered.version <= existing.version) {
+      return { diff: { unchanged: [], changed: [], added: [], removed: [] }, stalePaths: [] };
+    }
+
+    const removed = new Set(diff.removed);
+    const changed = new Set(diff.changed);
+    const offeredByPath = new Map(offered.pages.map((page) => [page.path, page]));
+    const kept: CachedPageEntry[] = [];
+
+    for (const page of cachedPages) {
+      if (removed.has(page.path)) continue; // removed page: drop it, never replay it
+      const manifestPage = offeredByPath.get(page.path);
+      if (!manifestPage) continue;
+      if (changed.has(page.path)) {
+        page.stale = true;
+        kept.push(page);
+        continue;
+      }
+      // Same block id/size in the verified newer manifest: this *is* the v(n) body.
+      page.version = offered.version;
+      page.updatedMs = offered.updatedMs;
+      page.index = offered.index;
+      page.title = manifestPage.title || page.title;
+      page.block = manifestPage.block ?? page.block ?? null;
+      page.sizeBytes = manifestPage.size ?? page.sizeBytes ?? null;
+      page.stale = false;
+      kept.push(page);
+    }
+
+    // Privacy can change between versions; keep every kept page in the right area.
+    for (const key of [...this.pages.keys()]) if (key.startsWith(`${offered.site}/`)) this.pages.delete(key);
+    for (const key of [...this.privatePages.keys()]) if (key.startsWith(`${offered.site}/`)) this.privatePages.delete(key);
+    this.sites.delete(offered.site);
+    this.privateSites.delete(offered.site);
+
+    const pending: CachedSitePendingUpdate | null =
+      diff.changed.length > 0
+        ? {
+            fromVersion: existing.version,
+            fromBodyHash: existing.bodyHash ?? null,
+            changedPaths: [...diff.changed],
+            addedPaths: [...diff.added],
+            removedPaths: [...diff.removed],
+            detectedAtMs: now,
+          }
+        : null;
+
+    const entry: CachedSiteEntry = {
+      site: offered.site,
+      title: offered.title,
+      version: offered.version,
+      updatedMs: offered.updatedMs,
+      index: offered.index,
+      pages: offered.pages.map((page) => ({ ...page })),
+      verified: offered.verified,
+      private: offered.private,
+      demo: offered.demo,
+      cachedAtMs: existing.cachedAtMs || now,
+      lastUsedMs: now,
+      bodyHash: offered.bodyHash ?? null,
+      manifestComplete: true,
+      pending,
+    };
+    if (offered.private) this.privateSites.set(offered.site, entry);
+    else this.sites.set(offered.site, entry);
+
+    for (const page of kept) {
+      const pageEntry: CachedPageEntry = { ...page, private: offered.private };
+      if (offered.private) this.privatePages.set(pageKey(pageEntry.site, pageEntry.path), pageEntry);
+      else this.pages.set(pageKey(pageEntry.site, pageEntry.path), pageEntry);
+    }
+
+    this.evict();
+    this.flush();
+    return { diff, stalePaths: [...diff.changed] };
+  }
+
   /** Store one opened page. Private pages are kept in memory only. */
   putPage(page: PageSourcePage): 'saved' | 'session-only' | 'quota' {
     const now = this.now();
@@ -388,11 +618,13 @@ export class PagesCache {
       blockHashChecked: page.blockHashChecked === true,
       cachedAtMs: page.cachedAtMs ?? now,
       lastUsedMs: now,
+      stale: false,
     };
     if (entry.private) {
       this.privatePages.set(pageKey(entry.site, entry.path), entry);
       const publicCopyRemoved = this.pages.delete(pageKey(entry.site, entry.path));
       if (!this.privateSites.has(entry.site)) this.putSiteFromPage(entry, true);
+      this.clearPendingPath(entry.site, entry.path, entry.version);
       this.evict();
       if (publicCopyRemoved) this.flush();
       return 'session-only';
@@ -401,9 +633,23 @@ export class PagesCache {
     if (singleBytes > this.maxSiteBytes) return 'quota';
     this.pages.set(pageKey(entry.site, entry.path), entry);
     if (!this.sites.has(entry.site)) this.putSiteFromPage(entry, true);
+    this.clearPendingPath(entry.site, entry.path, entry.version);
     this.evict();
     this.flush();
     return this.isPersistent ? 'saved' : 'session-only';
+  }
+
+  /** Mark one pending changed/added page as replaced once its verified body is stored. */
+  private clearPendingPath(site: string, path: string, pageVersion: number): void {
+    const entry = this.getSite(site);
+    if (!entry?.pending) return;
+    if (pageVersion < entry.version) return; // still an old body: keep the update affordance
+    entry.pending.changedPaths = entry.pending.changedPaths.filter((candidate) => candidate !== path);
+    entry.pending.addedPaths = entry.pending.addedPaths.filter((candidate) => candidate !== path);
+    if (entry.pending.changedPaths.length === 0) entry.pending = null;
+    for (const page of this.sitePages(site)) {
+      if (page.path === path && pageVersion >= entry.version) page.stale = false;
+    }
   }
 
   private putSiteFromPage(page: CachedPageEntry, persist: boolean): void {
@@ -420,6 +666,9 @@ export class PagesCache {
       demo: page.demo,
       cachedAtMs: page.cachedAtMs,
       lastUsedMs: now,
+      bodyHash: null,
+      manifestComplete: false,
+      pending: null,
     };
     if (page.private) this.privateSites.set(entry.site, entry);
     else {
