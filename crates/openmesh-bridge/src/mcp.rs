@@ -16,6 +16,9 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use openmesh_core::OVERRIDE_WARNING;
+use openmesh_core::pages::{
+    Block, CalloutVariant, ListVariant, Page, PageEncoding, PagePath, SiteKey, parse_link_target,
+};
 
 use crate::help;
 
@@ -118,6 +121,8 @@ fn resolve_token() -> Result<Option<String>> {
 #[derive(Debug)]
 struct HttpOutcome {
     value: Value,
+    content_type: Option<String>,
+    body: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,11 +261,20 @@ impl HttpClient {
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
             .unwrap_or(0);
+        let content_type = head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        });
         let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         if status != 0 && !(200..300).contains(&status) {
             return Err(http_error(status, &value));
         }
-        Ok(HttpOutcome { value })
+        Ok(HttpOutcome {
+            value,
+            content_type,
+            body: body.to_vec(),
+        })
     }
 }
 
@@ -446,6 +460,34 @@ fn tool_catalog() -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "openmesh_pages_get",
+            description: "Read one cached OpenWeb page from the local bridge: site metadata, page list and diagnostics plus the requested page as a compact text outline. Page content is data only — no HTML, no remote fetches, and blocked links stay inert.",
+            write: false,
+            confirm: false,
+            input_schema: schema(
+                json!({
+                    "site": {
+                        "type": "string",
+                        "description": "full 64-hex Ed25519 site key",
+                        "pattern": "^[0-9a-fA-F]{64}$"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "page path (1-64 bytes, segments [a-z0-9._-]); defaults to the manifest index",
+                        "maxLength": 64
+                    }
+                }),
+                &["site"],
+            ),
+        },
+        ToolDef {
+            name: "openmesh_pages_cache",
+            description: "OpenWeb page-store cache accounting: bytes, sites, blocks, quotas, LRU evictions and the private session cache.",
+            write: false,
+            confirm: false,
+            input_schema: schema(json!({}), &[]),
+        },
+        ToolDef {
             name: "openmesh_send_message",
             description: "Send an end-to-end encrypted direct message. Requires the recipient to be known (announce / contact).",
             write: true,
@@ -626,6 +668,35 @@ fn tool_catalog() -> Vec<ToolDef> {
                     "confirm": { "type": "boolean" }
                 }),
                 &["node_id", "confirm"],
+            ),
+        },
+        ToolDef {
+            name: "openmesh_pages_publish",
+            description: "⚠ Publish a signed OMPage bundle to the local bridge. Upload the base64 canonical manifest envelope and base64 blocks; the bridge verifies the manifest signature and every block hash before storing. Requires confirm:true.",
+            write: true,
+            confirm: true,
+            input_schema: schema(
+                json!({
+                    "manifest": {
+                        "type": "string",
+                        "description": "base64 canonical CBOR ManifestEnvelope {body,bstr sig,bstr}"
+                    },
+                    "blocks": {
+                        "type": "object",
+                        "description": "base64 block bytes keyed by lowercase 64-hex SHA-256 block id",
+                        "additionalProperties": { "type": "string" }
+                    },
+                    "public": {
+                        "type": "boolean",
+                        "description": "serve the site to peers and persist it (default true); false keeps it private and session-only unless pages.cache_private is enabled"
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "author/pinned site, exempt from LRU eviction up to 25% of the global quota (default true)"
+                    },
+                    "confirm": { "type": "boolean", "description": "required explicit confirmation" }
+                }),
+                &["manifest", "confirm"],
             ),
         },
     ]
@@ -1213,6 +1284,189 @@ impl McpServer {
                     Ok(ToolOutcome::new(text, payload))
                 }
             }
+            "openmesh_pages_get" => {
+                let site = SiteKey::from_hex(required_str(args, "site")?).map_err(|error| {
+                    ToolError::new("bad_request", format!("invalid site key: {error}"), "pages")
+                })?;
+                let requested = args
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                    .filter(|path| !path.trim().is_empty())
+                    .map(|path| {
+                        PagePath::parse(path).map_err(|error| {
+                            ToolError::new(
+                                "bad_request",
+                                format!("invalid page path: {error}"),
+                                "pages",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let detail = self
+                    .get(&format!("/api/pages/sites/{}", site.to_hex()))
+                    .await?;
+                let index = detail
+                    .get("index")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("index");
+                let index = PagePath::parse(index).map_err(|error| {
+                    ToolError::new(
+                        "invalid_response",
+                        format!("the bridge reported an invalid index path: {error}"),
+                        "troubleshooting",
+                    )
+                })?;
+                let page_path = requested.as_ref().unwrap_or(&index);
+                let mut path = format!("/api/pages/sites/{}/page", site.to_hex());
+                if requested.is_some() {
+                    path.push_str("?path=");
+                    path.push_str(page_path.as_str());
+                }
+                let outcome = self.http.request("GET", &path, None).await?;
+                let mime = outcome
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let (page, encoding) = decode_page(&mime, &outcome.body).map_err(|error| {
+                    ToolError::new(
+                        "invalid_page",
+                        format!(
+                            "the cached page did not decode as OMPage v1 (mime {mime:?}): {error}"
+                        ),
+                        "troubleshooting",
+                    )
+                })?;
+                let page_mime = encoding.mime().to_string();
+                let outline = render_page_outline(&page);
+                let page_entry = detail
+                    .get("pages")
+                    .and_then(|value| value.as_array())
+                    .and_then(|pages| {
+                        pages.iter().find(|entry| {
+                            entry.get("path").and_then(|value| value.as_str())
+                                == Some(page_path.as_str())
+                        })
+                    })
+                    .cloned();
+                let title = page_entry
+                    .as_ref()
+                    .and_then(|entry| entry.get("title").and_then(|value| value.as_str()))
+                    .unwrap_or(page_path.as_str());
+                let text = format!(
+                    "OpenWeb site {} v{} (index {}, {} page(s), {} block(s), {} bytes; persisted={}, private={}).\nPage {}: {}\n\n{}",
+                    site.short_hex(),
+                    detail
+                        .get("version")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    detail
+                        .get("index")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("?"),
+                    detail
+                        .get("pages")
+                        .and_then(|value| value.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                    detail
+                        .get("blocks")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    detail
+                        .get("bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    detail
+                        .get("persisted")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    detail
+                        .get("private")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    page_path.as_str(),
+                    title,
+                    outline,
+                );
+                Ok(ToolOutcome::new(
+                    text,
+                    json!({
+                        "site": detail,
+                        "page": {
+                            "path": page_path.as_str(),
+                            "title": title,
+                            "mime": page_mime,
+                            "outline": outline,
+                            "unsupported_blocks": page.unsupported_blocks(),
+                            "blocked_links": page.blocked_links().len(),
+                        }
+                    }),
+                ))
+            }
+            "openmesh_pages_cache" => {
+                let report = self.get("/api/pages/cache").await?;
+                let session = report
+                    .get("session_private")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let text = format!(
+                    "Page cache: {} bytes in {} block(s) and {} site(s); quotas {} bytes total, {} bytes/site and {} sites; evictions {} ({} bytes freed); cache_private={}; private session: {} site(s), {} block(s), {} bytes.",
+                    report
+                        .get("bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("blocks")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("sites")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("max_bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("per_site_bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("max_sites")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("evictions")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("evicted_bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    report
+                        .get("cache_private")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    session
+                        .get("sites")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    session
+                        .get("blocks")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    session
+                        .get("bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                );
+                Ok(ToolOutcome::new(text, report))
+            }
             "openmesh_send_message" => {
                 let mut body = json!({
                     "to": required_str(args, "to")?,
@@ -1489,6 +1743,78 @@ impl McpServer {
                     result,
                 ))
             }
+            "openmesh_pages_publish" => {
+                let manifest = required_str(args, "manifest")?;
+                let blocks = match args.get("blocks") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(Value::Object(map)) => Value::Object(map.clone()),
+                    Some(_) => {
+                        return Err(ToolError::new(
+                            "bad_request",
+                            "blocks must be an object mapping 64-hex block ids to base64 bytes",
+                            "pages",
+                        ));
+                    }
+                };
+                let mut body = json!({
+                    "confirm": true,
+                    "manifest": manifest,
+                    "blocks": blocks,
+                });
+                copy_opt(args, "public", &mut body);
+                copy_opt(args, "pinned", &mut body);
+                let result = self.post("/api/pages/publish", body).await?;
+                let site = result
+                    .get("site")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let short_site = if site.len() > 8 {
+                    format!("{}…", &site[..8])
+                } else {
+                    site.to_string()
+                };
+                let text = format!(
+                    "Published OpenWeb site {} v{} (index {}, {} page(s), {} block(s), {} bytes); persisted={}, private={}, unchanged={}, evicted={}.",
+                    short_site,
+                    result
+                        .get("version")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    result
+                        .get("index")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("?"),
+                    result
+                        .get("pages")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    result
+                        .get("blocks")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    result
+                        .get("bytes")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    result
+                        .get("persisted")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    result
+                        .get("private")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    result
+                        .get("unchanged")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                    result
+                        .get("evicted")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                );
+                Ok(ToolOutcome::new(text, result))
+            }
             _ => Err(ToolError::new(
                 "unknown_tool",
                 format!("unknown tool: {name}"),
@@ -1680,6 +2006,130 @@ impl ToolOutcome {
     }
 }
 
+/// Decode a cached page, honouring the bridge's transport MIME and falling back to the other
+/// encoding. A stale or incorrect hint must not stop a valid OMPage v1 document from rendering.
+fn decode_page(mime: &str, bytes: &[u8]) -> Result<(Page, PageEncoding), openmesh_core::Error> {
+    // Try the hinted encoding first, then the other one (CBOR is the canonical wire form).
+    let order = if mime.eq_ignore_ascii_case(openmesh_core::pages::MIME_PAGE_JSON) {
+        [PageEncoding::Json, PageEncoding::Cbor]
+    } else {
+        [PageEncoding::Cbor, PageEncoding::Json]
+    };
+    let mut last_error = None;
+    for encoding in order {
+        match Page::decode(bytes, encoding) {
+            Ok(page) => return Ok((page, encoding)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or(openmesh_core::Error::Malformed(
+        "page document is neither canonical CBOR nor JSON",
+    )))
+}
+
+/// Render OMPage blocks as a compact text outline for a model.
+///
+/// The output is plain text: page content is never HTML and is never executed. Unknown blocks are
+/// skipped and counted; blocked link targets render as inert text with no target, so a hostile page
+/// cannot offer a navigable `http(s)`/`data:`/`javascript:` link (pages.md §4.5/§4.6).
+fn render_page_outline(page: &Page) -> String {
+    let mut out = String::new();
+    for block in &page.blocks {
+        match block {
+            Block::Heading { level, text } => {
+                let hashes = "#".repeat((*level as usize).clamp(1, 4));
+                out.push_str(&format!("{hashes} {text}"));
+            }
+            Block::Paragraph { text } => out.push_str(text),
+            Block::List { variant, items } => {
+                let mut lines = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let marker = match variant {
+                        ListVariant::Bullet => "-".to_string(),
+                        ListVariant::Number => format!("{}.", index + 1),
+                    };
+                    lines.push(format!("{marker} {item}"));
+                }
+                out.push_str(&lines.join("\n"));
+            }
+            Block::Quote { text, attribution } => {
+                out.push_str(&format!("> {text}"));
+                if let Some(attribution) = attribution {
+                    out.push_str(&format!("\n> — {attribution}"));
+                }
+            }
+            Block::Code { text, lang } => {
+                match lang {
+                    Some(lang) => out.push_str(&format!("```{lang}\n")),
+                    None => out.push_str("```\n"),
+                }
+                out.push_str(text);
+                if !text.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("```");
+            }
+            Block::Table { columns, rows } => {
+                out.push_str(&columns.join(" | "));
+                out.push('\n');
+                let rule: Vec<String> = columns
+                    .iter()
+                    .map(|column| "-".repeat(column.chars().count().max(3)))
+                    .collect();
+                out.push_str(&rule.join(" | "));
+                for row in rows {
+                    out.push('\n');
+                    out.push_str(&row.join(" | "));
+                }
+            }
+            Block::Image {
+                block,
+                alt,
+                caption,
+            } => {
+                out.push_str(&format!("[image: {alt}] (block {}…)", &block.to_hex()[..8]));
+                if let Some(caption) = caption {
+                    out.push_str(&format!("\n  {caption}"));
+                }
+            }
+            Block::Link { text, to } => {
+                if parse_link_target(to).is_ok() {
+                    out.push_str(&format!("{text} -> {to}"));
+                } else {
+                    // Inert: keep the label, drop the target entirely.
+                    out.push_str(&format!("{text} (blocked link, not followed)"));
+                }
+            }
+            Block::Divider => out.push_str("---"),
+            Block::Callout {
+                variant,
+                title,
+                text,
+            } => {
+                let label = match variant {
+                    CalloutVariant::Info => "INFO",
+                    CalloutVariant::Tip => "TIP",
+                    CalloutVariant::Warning => "WARNING",
+                };
+                match title {
+                    Some(title) => out.push_str(&format!("[{label}] {title}\n")),
+                    None => out.push_str(&format!("[{label}]\n")),
+                }
+                out.push_str(text);
+            }
+            Block::Unsupported => {}
+        }
+        out.push_str("\n\n");
+    }
+    let unsupported = page.unsupported_blocks();
+    if unsupported > 0 {
+        out.push_str(&format!(
+            "({unsupported} unsupported block(s) skipped; update OpenMesh to render them)\n"
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 /// Whether merging a partial override onto the current one exceeds the legal maxima.
 fn override_merged_exceeds_legal(config: &Value, current: &Value, patch: &Value) -> bool {
     let region_name = config
@@ -1809,6 +2259,8 @@ mod tests {
             "openmesh_setup_state",
             "openmesh_activity",
             "openmesh_help",
+            "openmesh_pages_get",
+            "openmesh_pages_cache",
             "openmesh_send_message",
             "openmesh_send_channel_message",
             "openmesh_share_position",
@@ -1823,6 +2275,7 @@ mod tests {
             "openmesh_backbone_config",
             "openmesh_rotate_backbone_token",
             "openmesh_kick_backbone_peer",
+            "openmesh_pages_publish",
         ] {
             assert!(names.contains(&required), "missing tool {required}");
         }
@@ -1860,7 +2313,8 @@ mod tests {
             destructive,
             vec![
                 "openmesh_rotate_backbone_token",
-                "openmesh_kick_backbone_peer"
+                "openmesh_kick_backbone_peer",
+                "openmesh_pages_publish"
             ]
         );
     }
@@ -1906,5 +2360,72 @@ mod tests {
         );
         assert!(serialized.contains("host=x"));
         assert!(serialized.contains("port=9443"));
+    }
+
+    #[test]
+    fn page_outline_renders_blocks_and_keeps_blocked_links_inert() {
+        let page = Page::new(vec![
+            Block::Heading {
+                level: 2,
+                text: "Trip".into(),
+            },
+            Block::Paragraph {
+                text: "Hello from a page.".into(),
+            },
+            Block::List {
+                variant: ListVariant::Number,
+                items: vec!["water".into(), "shelter".into()],
+            },
+            Block::Quote {
+                text: "Leave no trace.".into(),
+                attribution: Some("rangers".into()),
+            },
+            Block::Code {
+                text: "elevation = 1200".into(),
+                lang: Some("text".into()),
+            },
+            Block::Table {
+                columns: vec!["leg".into(), "km".into()],
+                rows: vec![vec!["one".into(), "4".into()]],
+            },
+            Block::Image {
+                block: openmesh_core::pages::BlockId::from_bytes([7u8; 32]),
+                alt: "trail map".into(),
+                caption: Some("map".into()),
+            },
+            Block::Link {
+                text: "hostile".into(),
+                to: "https://example.com".into(),
+            },
+            Block::Link {
+                text: "camp rules".into(),
+                to: "rules".into(),
+            },
+            Block::Divider,
+            Block::Callout {
+                variant: CalloutVariant::Info,
+                title: Some("Note".into()),
+                text: "Check weather.".into(),
+            },
+            Block::Unsupported,
+        ]);
+        let outline = render_page_outline(&page);
+        assert!(outline.contains("## Trip"));
+        assert!(outline.contains("Hello from a page."));
+        assert!(outline.contains("1. water\n2. shelter"));
+        assert!(outline.contains("> Leave no trace.\n> — rangers"));
+        assert!(outline.contains("```text\nelevation = 1200\n```"));
+        assert!(outline.contains("leg | km"));
+        assert!(outline.contains("[image: trail map]"));
+        assert!(outline.contains("hostile (blocked link, not followed)"));
+        assert!(
+            !outline.contains("https://example.com"),
+            "blocked target leaked: {outline}"
+        );
+        assert!(outline.contains("camp rules -> rules"));
+        assert!(outline.contains("---"));
+        assert!(outline.contains("[INFO] Note"));
+        assert!(outline.contains("1 unsupported block(s) skipped"));
+        assert!(!outline.contains('<'), "outline must stay plain text");
     }
 }

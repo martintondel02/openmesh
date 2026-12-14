@@ -13,6 +13,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command as ProcessCommand};
 
 use openmesh_bridge::transport::backbone::ConfigOverrides;
 use openmesh_bridge::{Bridge, BridgeOptions};
+use openmesh_core::Identity;
+use openmesh_core::pages::{
+    Block, CalloutVariant, ListVariant, ManifestBody, Page, PageEntry, PagePath, SiteKey, block_id,
+};
 
 const API_TOKEN: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
 
@@ -136,6 +140,122 @@ async fn patch_with_agent(addr: SocketAddr, path: &str, body: Value, agent: &str
         &[("X-OpenMesh-Agent", agent)],
     )
     .await
+}
+
+// --- OpenWeb page fixtures for the MCP page tools -------------------------------------------
+
+/// Signed site key, canonical manifest envelope and `(block id, bytes)` entries.
+type PageBundle = (String, Vec<u8>, Vec<(String, Vec<u8>)>);
+
+/// Build a signed two-page site: a CBOR text page plus a JSON page carrying an image reference.
+fn pages_bundle(seed: u8) -> PageBundle {
+    let identity = Identity::from_seed(&[seed; 32]);
+    let index_page = Page::new(vec![
+        Block::Heading {
+            level: 1,
+            text: "Trail notes".into(),
+        },
+        Block::Paragraph {
+            text: "Hello from the pages tool.".into(),
+        },
+        Block::List {
+            variant: ListVariant::Bullet,
+            items: vec!["water".into(), "shelter".into()],
+        },
+        Block::Quote {
+            text: "Leave no trace.".into(),
+            attribution: Some("rangers".into()),
+        },
+        Block::Code {
+            text: "elevation = 1200".into(),
+            lang: Some("text".into()),
+        },
+        Block::Table {
+            columns: vec!["leg".into(), "km".into()],
+            rows: vec![vec!["one".into(), "4".into()]],
+        },
+        Block::Link {
+            text: "Camp rules".into(),
+            to: "rules".into(),
+        },
+        Block::Divider,
+        Block::Callout {
+            variant: CalloutVariant::Info,
+            title: Some("Note".into()),
+            text: "Check the weather.".into(),
+        },
+    ]);
+    let index_bytes = index_page.to_cbor().expect("encode test page");
+    let gallery_page = Page::new(vec![
+        Block::Heading {
+            level: 2,
+            text: "Gallery".into(),
+        },
+        Block::Image {
+            block: block_id(b"trail-map"),
+            alt: "trail map".into(),
+            caption: Some("map".into()),
+        },
+    ]);
+    let gallery_bytes = gallery_page.to_json().expect("encode JSON page");
+    let index = PagePath::parse("index").expect("index path");
+    let gallery = PagePath::parse("gallery").expect("gallery path");
+    let site = SiteKey::from_identity(&identity);
+    let manifest = ManifestBody::new(
+        site,
+        2,
+        1_767_225_600_000,
+        index.clone(),
+        vec![
+            PageEntry {
+                path: index,
+                title: "Trail notes".into(),
+                block: block_id(&index_bytes),
+                size: index_bytes.len() as u32,
+            },
+            PageEntry {
+                path: gallery,
+                title: "Gallery".into(),
+                block: block_id(&gallery_bytes),
+                size: gallery_bytes.len() as u32,
+            },
+        ],
+    );
+    let envelope = manifest.sign(&identity).expect("sign manifest").to_bytes();
+    let blocks = vec![
+        (block_id(&index_bytes).to_hex(), index_bytes),
+        (block_id(&gallery_bytes).to_hex(), gallery_bytes),
+    ];
+    (site.to_hex(), envelope, blocks)
+}
+
+fn base64_blocks(blocks: &[(String, Vec<u8>)]) -> Value {
+    let map: serde_json::Map<String, Value> = blocks
+        .iter()
+        .map(|(block, bytes)| (block.clone(), json!(openmesh_bridge::json::b64(bytes))))
+        .collect();
+    Value::Object(map)
+}
+
+async fn publish_site_via_rest(
+    addr: SocketAddr,
+    manifest: &[u8],
+    blocks: &[(String, Vec<u8>)],
+) -> Value {
+    let response = post(
+        addr,
+        "/api/pages/publish",
+        json!({
+            "confirm": true,
+            "manifest": openmesh_bridge::json::b64(manifest),
+            "blocks": base64_blocks(blocks),
+            "public": true,
+            "pinned": true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status, 200, "publish: {:?}", response.json());
+    response.json()
 }
 
 // --- MCP child process driver ---------------------------------------------------------------
@@ -668,7 +788,7 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         .request(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }))
         .await;
     let tools = tools["result"]["tools"].as_array().expect("tools").clone();
-    assert_eq!(tools.len(), 27, "full MCP tool catalog");
+    assert_eq!(tools.len(), 30, "full MCP tool catalog");
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -680,6 +800,9 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         "openmesh_setup_state",
         "openmesh_activity",
         "openmesh_help",
+        "openmesh_pages_get",
+        "openmesh_pages_cache",
+        "openmesh_pages_publish",
         "openmesh_send_message",
         "openmesh_rotate_backbone_token",
         "openmesh_kick_backbone_peer",
@@ -917,12 +1040,15 @@ async fn mcp_read_only_hides_and_refuses_writes() {
             .iter()
             .all(|tool| tool["annotations"]["readOnlyHint"] == true)
     );
-    assert!(
-        !tools
-            .iter()
-            .any(|tool| tool["name"] == "openmesh_announce"
-                || tool["name"] == "openmesh_send_message")
-    );
+    assert!(!tools.iter().any(|tool| tool["name"] == "openmesh_announce"
+        || tool["name"] == "openmesh_send_message"
+        || tool["name"] == "openmesh_pages_publish"));
+    for expected in ["openmesh_pages_get", "openmesh_pages_cache"] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == expected),
+            "read-only mode must keep {expected}"
+        );
+    }
 
     // Defense in depth: calling a hidden write anyway is refused.
     let refused = mcp
@@ -952,6 +1078,328 @@ async fn mcp_read_only_hides_and_refuses_writes() {
         }))
         .await;
     assert_ne!(nodes["result"]["isError"], true);
+
+    // The OpenWeb read tools are available and usable with writes disabled.
+    let (site, manifest, blocks) = pages_bundle(0x5c);
+    publish_site_via_rest(addr, &manifest, &blocks).await;
+    let pages_get = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "openmesh_pages_get", "arguments": { "site": site } }
+        }))
+        .await;
+    assert_ne!(
+        pages_get["result"]["isError"], true,
+        "pages_get: {}",
+        pages_get["result"]
+    );
+    assert!(
+        pages_get["result"]["structuredContent"]["page"]["outline"]
+            .as_str()
+            .unwrap()
+            .contains("# Trail notes")
+    );
+    let pages_cache = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "openmesh_pages_cache", "arguments": {} }
+        }))
+        .await;
+    assert_ne!(pages_cache["result"]["isError"], true);
+    assert_eq!(pages_cache["result"]["structuredContent"]["sites"], 1);
+
+    // The hidden publish tool is refused before it reaches the bridge and is not audited.
+    let audit_before = get(addr, "/api/activity?limit=10").await["entries"]
+        .as_array()
+        .unwrap()
+        .len();
+    let refused_publish = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_publish",
+                "arguments": {
+                    "confirm": true,
+                    "manifest": openmesh_bridge::json::b64(&manifest),
+                    "blocks": base64_blocks(&blocks),
+                }
+            }
+        }))
+        .await;
+    assert_eq!(refused_publish["result"]["isError"], true);
+    assert_eq!(
+        refused_publish["result"]["structuredContent"]["error"]["code"],
+        "read_only"
+    );
+    assert_eq!(
+        get(addr, "/api/activity?limit=10").await["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        audit_before,
+        "a read-only refusal must not be logged as a bridge write"
+    );
+
+    mcp.shutdown().await;
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_pages_get_reads_site_metadata_and_renders_the_page_outline() {
+    let dir = TempDir::new().unwrap();
+    let bridge = start_bridge(dir.path()).await;
+    let addr = bridge.addr;
+    let (site, manifest, blocks) = pages_bundle(0x5a);
+    publish_site_via_rest(addr, &manifest, &blocks).await;
+
+    let mut mcp = spawn_mcp(addr, false, "pages-reader", None).await;
+    let _ = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+
+    let tools = mcp
+        .request(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .await;
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    let get_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openmesh_pages_get")
+        .expect("pages_get in the catalog");
+    assert_eq!(get_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(get_tool["inputSchema"]["required"], json!(["site"]));
+    assert!(get_tool["inputSchema"]["properties"]["path"].is_object());
+    let publish_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openmesh_pages_publish")
+        .expect("pages_publish in the catalog");
+    assert_eq!(publish_tool["annotations"]["destructiveHint"], true);
+    assert_eq!(
+        publish_tool["inputSchema"]["required"],
+        json!(["manifest", "confirm"])
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "openmesh_pages_cache")
+    );
+
+    let get = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "openmesh_pages_get", "arguments": { "site": site } }
+        }))
+        .await;
+    assert_ne!(
+        get["result"]["isError"], true,
+        "pages_get: {}",
+        get["result"]
+    );
+    let result = &get["result"]["structuredContent"];
+    assert_eq!(result["site"]["site"], site);
+    assert_eq!(result["site"]["version"], 2);
+    assert_eq!(result["site"]["index"], "index");
+    assert_eq!(result["site"]["pages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["site"]["pages"][0]["title"], "Trail notes");
+    assert!(result["site"]["pages"][0]["diagnostics"].is_object());
+    assert_eq!(result["page"]["path"], "index");
+    assert_eq!(result["page"]["title"], "Trail notes");
+    assert_eq!(result["page"]["mime"], "application/openmesh-page+cbor");
+    assert_eq!(result["page"]["unsupported_blocks"], 0);
+    assert_eq!(result["page"]["blocked_links"], 0);
+
+    let outline = result["page"]["outline"].as_str().unwrap();
+    for expected in [
+        "# Trail notes",
+        "Hello from the pages tool.",
+        "- water",
+        "> Leave no trace.",
+        "> — rangers",
+        "```text\nelevation = 1200\n```",
+    ] {
+        assert!(
+            outline.contains(expected),
+            "missing {expected:?}: {outline}"
+        );
+    }
+    assert!(outline.contains("leg | km"));
+    assert!(outline.contains("Camp rules -> rules"));
+    assert!(outline.contains("---"));
+    assert!(outline.contains("[INFO] Note"));
+    assert!(!outline.contains('<'), "outline must stay plain text");
+    let text = get["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("OpenWeb site"));
+    assert!(text.contains("# Trail notes"));
+
+    // An explicit path is validated and forwarded; the JSON page renders its image reference.
+    let explicit = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_get",
+                "arguments": { "site": site, "path": "gallery" }
+            }
+        }))
+        .await;
+    assert_ne!(
+        explicit["result"]["isError"], true,
+        "gallery page: {}",
+        explicit["result"]
+    );
+    let gallery = &explicit["result"]["structuredContent"];
+    assert_eq!(gallery["page"]["path"], "gallery");
+    assert_eq!(gallery["page"]["title"], "Gallery");
+    assert_eq!(gallery["page"]["mime"], "application/openmesh-page+json");
+    let gallery_outline = gallery["page"]["outline"].as_str().unwrap();
+    assert!(gallery_outline.contains("## Gallery"));
+    assert!(gallery_outline.contains("[image: trail map]"));
+    assert!(gallery_outline.contains("map"));
+
+    // Unknown site is a tool error, not a transport error.
+    let unknown = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_get",
+                "arguments": { "site": "00".repeat(32) }
+            }
+        }))
+        .await;
+    assert_eq!(unknown["result"]["isError"], true);
+    assert_eq!(
+        unknown["result"]["structuredContent"]["error"]["code"],
+        "not_found"
+    );
+
+    // Cache report shape (metadata only).
+    let cache = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "openmesh_pages_cache", "arguments": {} }
+        }))
+        .await;
+    assert_ne!(cache["result"]["isError"], true);
+    let report = &cache["result"]["structuredContent"];
+    for key in [
+        "bytes",
+        "manifest_bytes",
+        "sites",
+        "blocks",
+        "max_bytes",
+        "per_site_bytes",
+        "max_sites",
+        "cache_private",
+        "evictions",
+        "evicted_bytes",
+        "recent_evictions",
+        "session_private",
+    ] {
+        assert!(report.get(key).is_some(), "cache report missing {key}");
+    }
+    assert_eq!(report["sites"], 1);
+    assert_eq!(report["session_private"]["sites"], 0);
+    assert!(
+        cache["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Page cache")
+    );
+
+    mcp.shutdown().await;
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_pages_publish_requires_confirm_and_forwards_to_the_bridge() {
+    let dir = TempDir::new().unwrap();
+    let bridge = start_bridge(dir.path()).await;
+    let addr = bridge.addr;
+    let mut mcp = spawn_mcp(addr, false, "pages-publisher", None).await;
+    let _ = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+
+    let (site, manifest, blocks) = pages_bundle(0x5b);
+    let request = |id: u64, confirm: bool| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_publish",
+                "arguments": {
+                    "confirm": confirm,
+                    "manifest": openmesh_bridge::json::b64(&manifest),
+                    "blocks": base64_blocks(&blocks),
+                    "public": true,
+                    "pinned": true,
+                }
+            }
+        })
+    };
+
+    // Without confirm: refused, nothing stored.
+    let refused = mcp.request(request(2, false)).await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"],
+        "confirm_required"
+    );
+    let cache = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "openmesh_pages_cache", "arguments": {} }
+        }))
+        .await;
+    assert_eq!(cache["result"]["structuredContent"]["sites"], 0);
+
+    // With confirm: forwarded to POST /api/pages/publish.
+    let published = mcp.request(request(4, true)).await;
+    assert_ne!(
+        published["result"]["isError"], true,
+        "publish: {}",
+        published["result"]
+    );
+    let outcome = &published["result"]["structuredContent"];
+    assert_eq!(outcome["ok"], true);
+    assert_eq!(outcome["site"], site);
+    assert_eq!(outcome["version"], 2);
+    assert_eq!(outcome["index"], "index");
+    assert_eq!(outcome["pages"], 2);
+    assert_eq!(outcome["blocks"], 2);
+    assert_eq!(outcome["private"], false);
+    assert_eq!(outcome["persisted"], true);
+    assert_eq!(outcome["unchanged"], false);
+    assert!(
+        published["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Published OpenWeb site")
+    );
+
+    // The write is attributed to the agent.
+    let activity = get(addr, "/api/activity?limit=10").await;
+    assert_eq!(activity["entries"][0]["source"], "agent:pages-publisher");
+    assert_eq!(activity["entries"][0]["path"], "/api/pages/publish");
+    assert_eq!(activity["entries"][0]["ok"], true);
+
+    // The published site is readable through the same MCP process.
+    let get = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "openmesh_pages_get", "arguments": { "site": site } }
+        }))
+        .await;
+    assert_ne!(get["result"]["isError"], true);
+    assert!(
+        get["result"]["structuredContent"]["page"]["outline"]
+            .as_str()
+            .unwrap()
+            .contains("Hello from the pages tool.")
+    );
 
     mcp.shutdown().await;
     bridge.shutdown().await;

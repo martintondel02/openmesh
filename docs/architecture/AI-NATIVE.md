@@ -66,6 +66,8 @@ Read-only tools (always available):
 | `openmesh_setup_state` | — | first-run/checklist state + recommendations |
 | `openmesh_activity` | `limit?` | recent write actions with source (`user` / `cli` / `web` / `agent:<name>` / `gateway:<id>`) |
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
+| `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
+| `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
 
 Write tools (hidden when `OPENMESH_MCP_READ_ONLY=1`; ⚠ = requires `"confirm": true`):
 
@@ -85,6 +87,7 @@ Write tools (hidden when `OPENMESH_MCP_READ_ONLY=1`; ⚠ = requires `"confirm": 
 | `openmesh_backbone_config` | `patch` | live backbone config |
 | `openmesh_rotate_backbone_token` ⚠ | `confirm`, `kick_peers?` | rotate token, returns it **once** |
 | `openmesh_kick_backbone_peer` ⚠ | `node_id`, `confirm` | disconnect a peer |
+| `openmesh_pages_publish` ⚠ | `manifest`, `blocks?`, `public?`, `pinned?`, `confirm` | publish a signed OMPage bundle (base64 envelope + blocks); returns site/version/page summary |
 
 Tool contract rules:
 

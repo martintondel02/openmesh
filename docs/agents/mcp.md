@@ -273,9 +273,10 @@ token in `args` (visible in process lists); use `OPENMESH_TOKEN_FILE` or the cli
 
 ## 4. Tool catalog
 
-The table is the contract (AI-NATIVE.md §1.1) and matches `tools/list` in v0.3.0. All read tools are
-always available; write tools are hidden and rejected when `OPENMESH_MCP_READ_ONLY=1`. ⚠ marks
-destructive tools that require `"confirm": true` in their arguments.
+The table is the contract (AI-NATIVE.md §1.1) and matches `tools/list` (v0.8 adds the OpenWeb page
+tools). All read tools are always available; write tools are hidden and rejected when
+`OPENMESH_MCP_READ_ONLY=1`. ⚠ marks destructive tools that require `"confirm": true` in their
+arguments.
 
 ### 4.1 Read-only tools
 
@@ -294,6 +295,8 @@ destructive tools that require `"confirm": true` in their arguments.
 | `openmesh_setup_state` | — | first-run/checklist state + recommendations |
 | `openmesh_activity` | `limit?` | recent write actions with source (`user` / `agent:<name>`) |
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
+| `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
+| `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
 
 ### 4.2 Write tools
 
@@ -313,6 +316,7 @@ destructive tools that require `"confirm": true` in their arguments.
 | `openmesh_backbone_config` | `patch` | live backbone config |
 | `openmesh_rotate_backbone_token` ⚠ | `confirm`, `kick_peers?` | rotate token, returns it **once** |
 | `openmesh_kick_backbone_peer` ⚠ | `node_id`, `confirm` | disconnect a peer |
+| `openmesh_pages_publish` ⚠ | `manifest`, `blocks?`, `public?`, `pinned?`, `confirm` | publish a signed OMPage bundle (base64 envelope + blocks); returns site/version/page summary |
 
 ### 4.3 Tool contract rules
 
@@ -361,7 +365,7 @@ For "look, don't touch" assistants (dashboards, triage, remote hands), launch wi
 "env": { "OPENMESH_MCP_READ_ONLY": "1", "OPENMESH_AGENT_NAME": "triage" }
 ```
 
-* `tools/list` contains only the 13 read tools.
+* `tools/list` contains only the 15 read tools.
 * Any write `tools/call` is refused before it reaches the bridge.
 * The web panel's Agents page shows the read-only state and the activity log; a "connected agent"
   badge appears after the first agent write (read-only agents do not appear as writers).
