@@ -1205,11 +1205,16 @@ impl PageStore {
         }
         match decoded {
             Ok(page) => {
-                let mime = encoding
-                    .or_else(|| PageEncoding::from_mime(openmesh_core::pages::MIME_PAGE_CBOR).ok())
-                    .unwrap_or(PageEncoding::Cbor)
-                    .mime()
-                    .to_string();
+                // With no transport hint, classify the bytes that actually decoded so a JSON page is
+                // not mislabelled as CBOR (the store serves diagnostics from here).
+                let resolved = encoding.unwrap_or_else(|| {
+                    if Page::from_cbor(bytes).is_ok() {
+                        PageEncoding::Cbor
+                    } else {
+                        PageEncoding::Json
+                    }
+                });
+                let mime = resolved.mime().to_string();
                 (
                     Some(mime),
                     PageDiagnostics {
