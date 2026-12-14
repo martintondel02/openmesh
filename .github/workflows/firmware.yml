@@ -10,11 +10,10 @@ on:
 
 jobs:
   build:
-    # Hardware-target builds need first-article bring-up of the custom board variants and the
-    # nRF52 SoftDevice linker script (see firmware/README.md §9). They are best-effort until a
-    # physical board validates them; the required firmware gate is the host conformance suite.
-    name: build-${{ matrix.env }} (best-effort)
-    continue-on-error: true
+    # Compile every board variant in CI. This is a required gate now that all four envs are green
+    # (see the v0.7.2 post-release fixes: nRF52 toolchain pin, adafruit-nrfutil, ESP32 in-tree
+    # variant). Physical boards are still required for radio/BLE QA — firmware/README.md §9.
+    name: build-${{ matrix.env }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,7 +32,9 @@ jobs:
             firmware/.pio
           key: pio-${{ matrix.env }}-${{ hashFiles('firmware/platformio.ini', 'firmware/src/**', 'firmware/lib/**') }}
       - name: Install PlatformIO
-        run: pip install platformio
+        # PlatformIO's tool-adafruit-nrfutil package has no Linux executable; the nRF52 builder
+        # calls the `adafruit-nrfutil` console script from PATH to create firmware.zip.
+        run: pip install platformio adafruit-nrfutil==0.5.3.post16
       - name: Build firmware
         run: pio run -d firmware -e ${{ matrix.env }}
       - name: Upload artifacts

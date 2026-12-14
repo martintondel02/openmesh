@@ -54,7 +54,9 @@ jobs:
           path: ~/.platformio
           key: pio-${{ matrix.env }}-${{ hashFiles('firmware/platformio.ini') }}
       - name: Install PlatformIO
-        run: python -m pip install -U platformio
+        # PlatformIO's tool-adafruit-nrfutil package has no Linux executable; the nRF52 builder
+        # calls the `adafruit-nrfutil` console script from PATH to create firmware.zip.
+        run: python -m pip install -U platformio adafruit-nrfutil==0.5.3.post16
       - name: Build ${{ matrix.env }}
         run: pio run -d firmware -e ${{ matrix.env }}
       - name: Collect artefacts

@@ -245,6 +245,40 @@ anchors; required by the UX spec for controls that cost airtime, battery or priv
 
 ---
 
+## OpenWeb pages (v0.8 proposal)
+
+**OpenWeb** — the mesh-native sites arc ([ROADMAP §4](ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11)):
+small declarative pages published once as a signed, content-addressed bundle and rendered by the
+client, instead of streaming HTML/JS over LoRa. Contract:
+[ADR-0013](adr/0013-openweb-pages.md) (proposed) and [pages.md](design/pages.md).
+
+**OMPage** — one page document in OpenWeb v1: a format version plus a flat list of blocks
+(heading, paragraph, list, quote, code, table, image reference, link, divider, callout). JSON is
+the authoring form, canonical CBOR the wire form; there is no HTML, CSS, script, form or remote
+fetch in a page. Renderers map blocks to native components.
+
+**Site key** — the site's 32-byte Ed25519 public key, shown as 64 lowercase hex characters and
+carried in an `om://` address. It is not the 8-byte node id: a site can outlive the node that
+published it. The full key is in the address so cached or offline pages verify against the address
+with no extra fetch.
+
+**Page manifest** — the signed document that defines a site version: site key, monotonic
+`version`, index page path, page paths → SHA-256 block hashes and sizes, optional home-channel
+hint. Signed with domain `openmesh/v1/page-manifest` over the SHA-256 of the canonical manifest
+body. Clients keep the highest verified version per site key and refuse rollbacks and
+same-version equivocation.
+
+**Page block** — one content-addressed piece of a site (a page document or, from v0.9, an image
+asset), named by `SHA-256(bytes)`. Blocks travel as ordinary OMP/1 attachment resources with a
+page MIME (`application/openmesh-page+cbor`), so no frame, `ResourceKind` or protocol vector
+changes.
+
+**Page bundle** — a site's manifest, signature and all referenced blocks as one distributable
+unit. On disk it is the `.ompb` authoring/export container; on the wire the blocks travel
+individually as attachment resources (the bundle itself is not a frame).
+
+---
+
 ## See also
 
 [Help glossary (one line each)](../content/help/glossary.md) · [FAQ](guides/faq.md) ·

@@ -5,6 +5,22 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+### Fixed
+- Firmware: the four hardware board builds (`t1000e`, `rak4631_solar`, `seeed_solar`,
+  `heltec_tracker`) now compile in CI. nRF52 DFU packaging installs the `adafruit-nrfutil`
+  console script, `seeed_solar` pins the same GCC 10.3 toolchain as the other nRF52 environments,
+  and `heltec_tracker` gets an in-tree Arduino-ESP32 2.x variant plus platform guards in the HAL
+  and a NimBLE 1.4.3 connection-parameter fix.
+- CI: the firmware build matrix in `.github/workflows/firmware.yml` is a required gate again
+  (no longer `continue-on-error`); the Release workflow keeps board images best-effort so a
+  vendor/toolchain flake cannot block a release.
+
+### Added
+- Docs: proposed the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
+  and [`docs/design/pages.md`](docs/design/pages.md).
+
 ## [0.7.2] - 2026-12-13
 
 Post-v0.7.1 audit and security hardening, shipped from `main`. Per the versioning rules (§8 of the

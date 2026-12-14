@@ -102,7 +102,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 | Repeaters / room servers | Opt-in page cache (LRU + flash quota), store-forward reads, nearest-cache answers |
 | Backbone | Fetch/prime bundles over internet, mirror mode, TTL/version tracking (TLS with OBB/2, v1.0) |
 | MCP / AI | `pages_publish`, `pages_get`, `pages_cache`, `pages_mirror`; AI-assisted authoring |
-| Docs | `docs/design/pages.md` spec + ADR-0013 (planned), help topic "Pages and sites", operator guide |
+| Docs | `docs/design/pages.md` spec + [ADR-0013](adr/0013-openweb-pages.md) (proposed), help topic "Pages and sites", operator guide |
 
 ### 4.3 Targets (measured, not promised)
 
@@ -220,7 +220,7 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | --- | --- | --- |
 | **No radios on the build host** | Field validation (#4) cannot finish | Hardware-dependent v1.0 gate; simulator + device BLE/USB QA until boards arrive |
 | **Signed APK needs keystore secrets** | Store-ready Android blocked | Owner supplies keystore secrets; CI signing path is already wired |
-| **Pages schema ownership** | Renderer drift across web/Android/TUI | One normative schema + golden page fixtures; ADR-0013 before v0.8 code |
+| **Pages schema ownership** | Renderer drift across web/Android/TUI | One normative schema + golden page fixtures; [ADR-0013](adr/0013-openweb-pages.md) (proposed) before v0.8 code |
 | **Cache quotas on repeaters** | Flash wear / storage exhaustion | Opt-in per-site cache, LRU, hard quotas, size telemetry; never cache private pages silently |
 | **Mirrored internet content** | Copyright, privacy, stale content | Opt-in mirroring, provenance labels, sanitization, no silent rehosting |
 | **Remote code in pages** | XSS/escape risk | Declarative-only default; WASM apps signed, sandboxed, capability-scoped, clearly labelled |
