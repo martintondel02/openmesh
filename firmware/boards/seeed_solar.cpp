@@ -40,12 +40,13 @@ const Board kBoard = [] {
     b.power.adc_multiplier = 3.3f;
     b.power.ocv_table = kOcvSeeedSolar;
     b.power.ocv_count = (uint8_t)kOcvSeeedSolarCount;
-    b.power.charge_status = -1;
     b.power.usb_detect = -1;
-    b.ux.led = 12;
-    b.ux.led_active_high = true;
-    b.ux.button = 13;
-    b.ux.has_screen = false;
+    // LED/buzzer/button pins and charger sensing come from the shared capability table in
+    // boards/board.h (host-tested; see docs/hardware/boards.md for the sources).
+    if (const BoardUx* ux = boardUxForBoard(b.id)) {
+        b.ux = ux->pins;
+        b.power.charge_status = ux->charge_status;
+    }
     b.flash_bytes = 2u * 1024u * 1024u;  // onboard QSPI P25Q16H (2 MiB)
     b.has_wifi = false;
     b.has_ethernet = false;

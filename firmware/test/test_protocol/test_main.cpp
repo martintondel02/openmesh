@@ -76,6 +76,19 @@ int main(int argc, char** argv) {
     RUN_TEST(test_regulatory_override_persistence);
     RUN_TEST(test_relay_config_persistence);
 
+    // Hardware status indicators
+    RUN_TEST(test_indicator_pattern_lifecycle);
+    RUN_TEST(test_indicator_event_patterns);
+    RUN_TEST(test_indicator_quiet_and_sound_policy);
+    RUN_TEST(test_indicator_no_hardware);
+    RUN_TEST(test_indicator_heartbeat_and_priority);
+    RUN_TEST(test_indicator_event_mapping);
+    RUN_TEST(test_indicator_config_roundtrip);
+    RUN_TEST(test_indicator_config_v3_migration);
+    RUN_TEST(test_indicator_cooldown_and_queue_bounds);
+    RUN_TEST(test_indicator_config_v2_migration);
+    RUN_TEST(test_board_indicator_capabilities);
+
     // Golden vectors
     RUN_TEST(test_vectors_frame);
     RUN_TEST(test_vectors_identity);

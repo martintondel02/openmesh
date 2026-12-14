@@ -1147,6 +1147,10 @@ void Engine::fillConfig(CompanionMsg& msg) const {
     add("mesh.ttl", tmp);
     add("mesh.store", config_.store_role ? "1" : "0");
     add("mesh.relay", config_.relay_role ? "1" : "0");
+    add("ui.led", config_.ui_led ? "1" : "0");
+    add("ui.sound", config_.ui_sound ? "1" : "0");
+    add("ui.quiet", config_.ui_quiet ? "1" : "0");
+    add("ui.heartbeat", config_.ui_heartbeat ? "1" : "0");
     u64ToText(config_.announce_interval_ms / 1000u, tmp, sizeof(tmp));
     add("mesh.announce_interval", tmp);
     char signed_tmp[16];
@@ -1274,6 +1278,18 @@ bool Engine::applyConfig(const char* key, const char* value) {
         if (on) config_.caps |= kCapGps;
         else config_.caps &= (uint16_t)~kCapGps;
         accepted = true;
+    } else if (eq(key, "ui.led")) {
+        config_.ui_led = std::strcmp(value, "1") == 0;
+        accepted = true;
+    } else if (eq(key, "ui.sound")) {
+        config_.ui_sound = std::strcmp(value, "1") == 0;
+        accepted = true;
+    } else if (eq(key, "ui.quiet")) {
+        config_.ui_quiet = std::strcmp(value, "1") == 0;
+        accepted = true;
+    } else if (eq(key, "ui.heartbeat")) {
+        config_.ui_heartbeat = std::strcmp(value, "1") == 0;
+        accepted = true;
     }
     if (!accepted) return false;
     if (policy_changed) recomputeRegulatoryPolicy();
@@ -1310,7 +1326,9 @@ bool Engine::persistConfig() {
     buf[off++] = 'O';
     buf[off++] = 'M';
     buf[off++] = 'C';
-    buf[off++] = 3;  // v3 adds mesh.relay; v2 blobs still load (relay defaults on)
+    // v4 adds the ui.* indicator flags; v2 and v3 blobs still load and keep the board defaults
+    // for the ui.* keys.
+    buf[off++] = 4;
     auto putName = [&](const char* name, size_t max_len) {
         const size_t n = name != nullptr ? std::strlen(name) : 0;
         const size_t take = n < max_len ? n : max_len - 1;
@@ -1334,6 +1352,12 @@ bool Engine::persistConfig() {
     writeU32Be(buf + off, config_.frequency_override_khz);
     off += 4;
     buf[off++] = config_.relay_role ? 1 : 0;
+    uint8_t ui_flags = 0;
+    if (config_.ui_led) ui_flags |= 1u << 0;
+    if (config_.ui_sound) ui_flags |= 1u << 1;
+    if (config_.ui_quiet) ui_flags |= 1u << 2;
+    if (config_.ui_heartbeat) ui_flags |= 1u << 3;
+    buf[off++] = ui_flags;
     writeU32Be(buf + off, crc32(buf, off));
     off += 4;
     return storage_->save(configFileName(), buf, off);
@@ -1346,8 +1370,9 @@ void Engine::loadPersistedConfig() {
     if (!storage_->load(configFileName(), buf, sizeof(buf), len) || len < 80) return;
     if (buf[0] != 'O' || buf[1] != 'M' || buf[2] != 'C') return;
     const uint8_t version = buf[3];
-    if (version != 2 && version != 3) return;
-    if (len < (size_t)(version == 3 ? 91 : 90)) return;
+    if (version != 2 && version != 3 && version != 4) return;
+    const size_t min_len = version >= 4 ? 92 : (version == 3 ? 91 : 90);
+    if (len < min_len) return;
     const uint32_t expected_crc = readU32Be(buf + len - 4);
     if (crc32(buf, len - 4) != expected_crc) return;
     size_t off = 4;
@@ -1376,6 +1401,13 @@ void Engine::loadPersistedConfig() {
         config_.relay_role = buf[off++] != 0;
         if (config_.relay_role) config_.caps |= kCapRelay;
         else config_.caps &= (uint16_t)~kCapRelay;
+    }
+    if (version >= 4 && off < len - 4) {
+        const uint8_t ui_flags = buf[off++];
+        config_.ui_led = (ui_flags & (1u << 0)) != 0;
+        config_.ui_sound = (ui_flags & (1u << 1)) != 0;
+        config_.ui_quiet = (ui_flags & (1u << 2)) != 0;
+        config_.ui_heartbeat = (ui_flags & (1u << 3)) != 0;
     }
     if (region != nullptr) config_.region = region;
     if (profile != nullptr && profileFitsRegion(*profile, *config_.region)) {

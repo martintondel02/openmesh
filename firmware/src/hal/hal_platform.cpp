@@ -88,7 +88,7 @@ void fillFromHashChain(uint8_t* out, size_t len) {
         len -= n;
     }
 }
-#endif  // nRF52 SoftDevice helpers
+#endif  // NRF52 SoftDevice helpers
 }  // namespace
 
 #if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES)
@@ -116,7 +116,7 @@ void systemReset() {
 #endif
 }
 
-#endif  // nRF52 SoftDevice helpers
+#endif  // NRF52 SoftDevice helpers
 
 #if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES)
 
@@ -155,17 +155,43 @@ void sleepMs(uint32_t ms) {
 
 void initUx(const board::Board& board) {
     g_board = &board;
-    if (board.ux.led >= 0) {
-        pinMode((uint32_t)board.ux.led, OUTPUT);
-        setLed(false);
+    const board::UxPins& ux = board.ux;
+    if (ux.led >= 0) {
+        pinMode((uint32_t)ux.led, OUTPUT);
+        digitalWrite((uint32_t)ux.led, ux.led_active_high ? LOW : HIGH);
     }
-    if (board.ux.button >= 0) pinMode((uint32_t)board.ux.button, INPUT_PULLDOWN);
+    if (ux.led2 >= 0) {
+        pinMode((uint32_t)ux.led2, OUTPUT);
+        digitalWrite((uint32_t)ux.led2, ux.led2_active_high ? LOW : HIGH);
+    }
+    if (ux.buzzer >= 0) {
+        pinMode((uint32_t)ux.buzzer, OUTPUT);
+        digitalWrite((uint32_t)ux.buzzer, ux.buzzer_active_high ? LOW : HIGH);
+    }
+    if (ux.buzzer_enable >= 0) {
+        // Buzzer driver enable rail (T1000-E P1.05): held enabled; the tone line carries the chirp.
+        pinMode((uint32_t)ux.buzzer_enable, OUTPUT);
+        digitalWrite((uint32_t)ux.buzzer_enable, HIGH);  // enable rail is active-high (T1000-E P1.05)
+    }
+    if (ux.button >= 0) pinMode((uint32_t)ux.button, INPUT_PULLDOWN);
 }
 
-void setLed(bool on) {
-    if (g_board == nullptr || g_board->ux.led < 0) return;
-    const bool level = g_board->ux.led_active_high ? on : !on;
-    digitalWrite((uint32_t)g_board->ux.led, level ? HIGH : LOW);
+void setIndicator(const om::IndicatorOutput& output) {
+    if (g_board == nullptr) return;
+    const board::UxPins& ux = g_board->ux;
+    auto level = [](bool active_high, bool on) {
+        return (active_high ? on : !on) ? HIGH : LOW;
+    };
+    if (ux.notice_led == 2) {
+        if (ux.led2 >= 0) digitalWrite((uint32_t)ux.led2, level(ux.led2_active_high, output.light));
+        if (ux.led >= 0) digitalWrite((uint32_t)ux.led, level(ux.led_active_high, false));
+    } else {
+        if (ux.led >= 0) digitalWrite((uint32_t)ux.led, level(ux.led_active_high, output.light));
+        if (ux.led2 >= 0) digitalWrite((uint32_t)ux.led2, level(ux.led2_active_high, false));
+    }
+    if (ux.buzzer >= 0) {
+        digitalWrite((uint32_t)ux.buzzer, level(ux.buzzer_active_high, output.sound));
+    }
 }
 
 bool buttonPressed() {
@@ -259,17 +285,40 @@ void sleepMs(uint32_t ms) {
 
 void initUx(const board::Board& board) {
     g_board = &board;
-    if (board.ux.led >= 0) {
-        pinMode(board.ux.led, OUTPUT);
-        setLed(false);
+    const board::UxPins& ux = board.ux;
+    if (ux.led >= 0) {
+        pinMode(ux.led, OUTPUT);
+        digitalWrite(ux.led, ux.led_active_high ? LOW : HIGH);
     }
-    if (board.ux.button >= 0) pinMode(board.ux.button, INPUT_PULLUP);
+    if (ux.led2 >= 0) {
+        pinMode(ux.led2, OUTPUT);
+        digitalWrite(ux.led2, ux.led2_active_high ? LOW : HIGH);
+    }
+    if (ux.buzzer >= 0) {
+        pinMode(ux.buzzer, OUTPUT);
+        digitalWrite(ux.buzzer, ux.buzzer_active_high ? LOW : HIGH);
+    }
+    if (ux.buzzer_enable >= 0) {
+        pinMode(ux.buzzer_enable, OUTPUT);
+        digitalWrite(ux.buzzer_enable, HIGH);  // enable rail is active-high (T1000-E P1.05)
+    }
+    if (ux.button >= 0) pinMode(ux.button, INPUT_PULLUP);
 }
 
-void setLed(bool on) {
-    if (g_board == nullptr || g_board->ux.led < 0) return;
-    const bool level = g_board->ux.led_active_high ? on : !on;
-    digitalWrite(g_board->ux.led, level ? HIGH : LOW);
+void setIndicator(const om::IndicatorOutput& output) {
+    if (g_board == nullptr) return;
+    const board::UxPins& ux = g_board->ux;
+    auto level = [](bool active_high, bool on) {
+        return (active_high ? on : !on) ? HIGH : LOW;
+    };
+    if (ux.notice_led == 2) {
+        if (ux.led2 >= 0) digitalWrite(ux.led2, level(ux.led2_active_high, output.light));
+        if (ux.led >= 0) digitalWrite(ux.led, level(ux.led_active_high, false));
+    } else {
+        if (ux.led >= 0) digitalWrite(ux.led, level(ux.led_active_high, output.light));
+        if (ux.led2 >= 0) digitalWrite(ux.led2, level(ux.led2_active_high, false));
+    }
+    if (ux.buzzer >= 0) digitalWrite(ux.buzzer, level(ux.buzzer_active_high, output.sound));
 }
 
 bool buttonPressed() {
@@ -351,7 +400,7 @@ void initUx(const board::Board& board) {
     g_wall_valid = false;
     g_wall_ms = 0;
 }
-void setLed(bool) {}
+void setIndicator(const om::IndicatorOutput&) {}
 bool buttonPressed() { return false; }
 bool gpsBegin(const board::Board& board) {
     g_board = &board;

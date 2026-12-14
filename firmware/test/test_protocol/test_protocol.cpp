@@ -20,6 +20,7 @@
 #include "openmesh/om_engine.h"
 #include "openmesh/om_gps.h"
 #include "openmesh/om_identity.h"
+#include "openmesh/om_indicators.h"
 #include "openmesh/om_messages.h"
 #include "openmesh/om_power.h"
 #include "openmesh/om_region.h"
@@ -1996,4 +1997,555 @@ void test_relay_config_persistence() {
     TEST_ASSERT_TRUE(restored->engine->applyConfig("mesh.relay", "1"));
     TEST_ASSERT_TRUE(restored->engine->config().relay_role);
     TEST_ASSERT_TRUE((restored->engine->config().caps & kCapRelay) != 0);
+}
+
+
+// --- Hardware status indicators (unreleased working-tree change on top of v0.7.2) -------------
+namespace {
+
+struct IndicatorTrace {
+    int light_pulses = 0;
+    int sound_pulses = 0;
+    uint32_t light_ms = 0;
+};
+
+IndicatorCaps fullIndicatorCaps() {
+    IndicatorCaps caps;
+    caps.light = true;
+    caps.sound = true;
+    caps.charging_sense = true;
+    return caps;
+}
+
+IndicatorPolicy audiblePolicy() {
+    IndicatorPolicy policy;
+    policy.led = true;
+    policy.sound = true;
+    policy.quiet = false;
+    policy.heartbeat = false;
+    return policy;
+}
+
+// Plays `event` at t=100 ms and samples the outputs once per millisecond for `duration_ms`.
+// No sleeps: time is injected, which is how the firmware drives it too.
+IndicatorTrace traceIndicator(IndicatorEvent event, const IndicatorCaps& caps,
+                              const IndicatorPolicy& policy, uint32_t duration_ms = 3000) {
+    Indicators indicators;
+    indicators.begin(caps, 0);
+    indicators.setPolicy(policy);
+    indicators.play(event, 100);
+    IndicatorTrace trace;
+    bool prev_light = false;
+    bool prev_sound = false;
+    for (uint32_t t = 100; t < 100 + duration_ms; ++t) {
+        const IndicatorOutput out = indicators.update(t);
+        if (out.light && !prev_light) ++trace.light_pulses;
+        if (out.sound && !prev_sound) ++trace.sound_pulses;
+        if (out.light) ++trace.light_ms;
+        prev_light = out.light;
+        prev_sound = out.sound;
+    }
+    return trace;
+}
+
+}  // namespace
+
+void test_indicator_pattern_lifecycle() {
+    Indicators indicators;
+    IndicatorPolicy policy = audiblePolicy();
+    policy.sound = true;
+    indicators.begin(fullIndicatorCaps(), 0);
+    indicators.setPolicy(policy);
+
+    // Boot holds the light on (device-on indication) until another event arrives.
+    indicators.play(IndicatorEvent::Boot, 0);
+    TEST_ASSERT_TRUE(indicators.busy());
+    TEST_ASSERT_TRUE(indicators.update(0).light);
+    TEST_ASSERT_TRUE(indicators.update(5000).light);
+    TEST_ASSERT_FALSE(indicators.update(5000).sound);
+
+    // Ready preempts Boot: two 80 ms pulses with a 150 ms gap; the first pulse chirps.
+    indicators.play(IndicatorEvent::Ready, 5000);
+    TEST_ASSERT_TRUE(indicators.update(5000).light);
+    TEST_ASSERT_TRUE(indicators.update(5000).sound);
+    TEST_ASSERT_TRUE(indicators.update(5079).light);
+    TEST_ASSERT_FALSE(indicators.update(5080).light);   // gap
+    TEST_ASSERT_FALSE(indicators.update(5199).light);
+    TEST_ASSERT_TRUE(indicators.update(5200).light);    // second pulse
+    TEST_ASSERT_FALSE(indicators.update(5280).light);   // pattern finished, idle
+    TEST_ASSERT_FALSE(indicators.busy());
+}
+
+void test_indicator_event_patterns() {
+    const IndicatorCaps caps = fullIndicatorCaps();
+    const IndicatorPolicy policy = audiblePolicy();
+    struct Expect {
+        IndicatorEvent event;
+        int light_pulses;
+        int sound_pulses;
+    };
+    // Documented pattern table (docs/design/indicators.md §3): pulse counts are the contract.
+    const Expect cases[] = {
+        {IndicatorEvent::Ready, 2, 1},
+        {IndicatorEvent::LinkUp, 1, 0},
+        {IndicatorEvent::CompanionConnected, 2, 0},
+        {IndicatorEvent::DirectMessage, 3, 2},
+        {IndicatorEvent::ChannelMessage, 2, 1},
+        {IndicatorEvent::Delivery, 1, 1},
+        {IndicatorEvent::TxDenied, 4, 3},
+        {IndicatorEvent::LowBattery, 3, 1},
+        {IndicatorEvent::CriticalBattery, 5, 2},
+        {IndicatorEvent::ChargeComplete, 3, 1},
+        {IndicatorEvent::ButtonPress, 1, 0},
+        {IndicatorEvent::ButtonLongPress, 2, 1},
+        {IndicatorEvent::Error, 4, 1},
+    };
+    for (const Expect& c : cases) {
+        const IndicatorTrace trace = traceIndicator(c.event, caps, policy, 2500);
+        TEST_ASSERT_EQUAL_INT(c.light_pulses, trace.light_pulses);
+        TEST_ASSERT_EQUAL_INT(c.sound_pulses, trace.sound_pulses);
+    }
+    // Distinct events must be distinguishable by their light pattern (count or on-time), not just
+    // by colour. Direct (3 short) and channel (2 short) differ; delivery is one long pulse.
+    const IndicatorTrace direct = traceIndicator(IndicatorEvent::DirectMessage, caps, policy);
+    const IndicatorTrace channel = traceIndicator(IndicatorEvent::ChannelMessage, caps, policy);
+    const IndicatorTrace delivery = traceIndicator(IndicatorEvent::Delivery, caps, policy);
+    TEST_ASSERT_TRUE(direct.light_pulses != channel.light_pulses);
+    TEST_ASSERT_TRUE(delivery.light_ms > direct.light_ms / 2);
+}
+
+void test_indicator_quiet_and_sound_policy() {
+    const IndicatorCaps caps = fullIndicatorCaps();
+    IndicatorPolicy quiet = audiblePolicy();
+    quiet.quiet = true;
+    // Silent mode: no light, no sound, no queueing.
+    const IndicatorTrace silent = traceIndicator(IndicatorEvent::DirectMessage, caps, quiet, 1000);
+    TEST_ASSERT_EQUAL_INT(0, silent.light_pulses);
+    TEST_ASSERT_EQUAL_INT(0, silent.sound_pulses);
+    const IndicatorTrace silent_button =
+        traceIndicator(IndicatorEvent::ButtonPress, caps, quiet, 200);
+    TEST_ASSERT_EQUAL_INT(0, silent_button.light_pulses);
+
+    // Sound muted, light still works.
+    IndicatorPolicy muted = audiblePolicy();
+    muted.sound = false;
+    const IndicatorTrace no_sound =
+        traceIndicator(IndicatorEvent::DirectMessage, caps, muted, 2000);
+    TEST_ASSERT_EQUAL_INT(3, no_sound.light_pulses);
+    TEST_ASSERT_EQUAL_INT(0, no_sound.sound_pulses);
+
+    // Light disabled, sound still works (a sound-only board).
+    IndicatorPolicy dark = audiblePolicy();
+    dark.led = false;
+    const IndicatorTrace no_light =
+        traceIndicator(IndicatorEvent::DirectMessage, caps, dark, 2000);
+    TEST_ASSERT_EQUAL_INT(0, no_light.light_pulses);
+    TEST_ASSERT_EQUAL_INT(2, no_light.sound_pulses);
+
+    // Turning quiet on mid-pattern silences immediately and clears the queue.
+    Indicators indicators;
+    indicators.begin(caps, 0);
+    indicators.setPolicy(audiblePolicy());
+    indicators.play(IndicatorEvent::DirectMessage, 0);
+    TEST_ASSERT_TRUE(indicators.update(0).light);
+    IndicatorPolicy now_quiet = audiblePolicy();
+    now_quiet.quiet = true;
+    indicators.setPolicy(now_quiet);
+    const IndicatorOutput after = indicators.update(10);
+    TEST_ASSERT_FALSE(after.light);
+    TEST_ASSERT_FALSE(after.sound);
+    TEST_ASSERT_FALSE(indicators.busy());
+}
+
+void test_indicator_no_hardware() {
+    // A board without LED and buzzer compiles and behaves as "no indicator": nothing is queued,
+    // nothing is driven, and no call blocks or crashes.
+    Indicators indicators;
+    IndicatorCaps none;
+    indicators.begin(none, 0);
+    indicators.setPolicy(audiblePolicy());
+    const IndicatorEvent events[] = {
+        IndicatorEvent::Boot,        IndicatorEvent::Ready,
+        IndicatorEvent::DirectMessage, IndicatorEvent::TxDenied,
+        IndicatorEvent::CriticalBattery, IndicatorEvent::ChargeComplete,
+        IndicatorEvent::ButtonPress, IndicatorEvent::Error,
+    };
+    for (IndicatorEvent event : events) {
+        indicators.play(event, 0);
+    }
+    for (uint32_t t = 0; t < 5000; t += 100) {
+        const IndicatorOutput out = indicators.update(t);
+        TEST_ASSERT_FALSE(out.light);
+        TEST_ASSERT_FALSE(out.sound);
+    }
+    TEST_ASSERT_FALSE(indicators.busy());
+
+    // Charge-complete is ignored on a board with no charge-status pin, even with a light.
+    Indicators no_charge_sense;
+    IndicatorCaps caps;
+    caps.light = true;
+    no_charge_sense.begin(caps, 0);
+    no_charge_sense.setPolicy(audiblePolicy());
+    no_charge_sense.play(IndicatorEvent::ChargeComplete, 0);
+    TEST_ASSERT_FALSE(no_charge_sense.busy());
+}
+
+void test_indicator_heartbeat_and_priority() {
+    IndicatorCaps caps;
+    caps.light = true;
+    IndicatorPolicy heartbeat;
+    heartbeat.led = true;
+    heartbeat.sound = false;
+    heartbeat.heartbeat = true;
+
+    // Idle heartbeat: one 10 ms flash every 10 s, disabled by policy.
+    Indicators indicators;
+    indicators.begin(caps, 0);
+    indicators.setPolicy(heartbeat);
+    TEST_ASSERT_FALSE(indicators.update(0).light);
+    TEST_ASSERT_FALSE(indicators.update(9999).light);
+    TEST_ASSERT_TRUE(indicators.update(10000).light);
+    TEST_ASSERT_TRUE(indicators.update(10005).light);   // held for the 10 ms pulse
+    TEST_ASSERT_FALSE(indicators.update(10011).light);
+    TEST_ASSERT_TRUE(indicators.update(20000).light);
+
+    heartbeat.heartbeat = false;
+    Indicators no_heartbeat;
+    no_heartbeat.begin(caps, 0);
+    no_heartbeat.setPolicy(heartbeat);
+    for (uint32_t t = 0; t <= 30000; t += 500) {
+        TEST_ASSERT_FALSE(no_heartbeat.update(t).light);
+    }
+
+    // Priority: a high-priority event preempts, a lower one queues and plays afterwards.
+    Indicators prio;
+    prio.begin(fullIndicatorCaps(), 0);
+    prio.setPolicy(audiblePolicy());
+    prio.play(IndicatorEvent::LinkUp, 0);
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::LinkUp, (int)prio.activeEvent());
+    prio.play(IndicatorEvent::DirectMessage, 10);  // higher priority: preempts
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::DirectMessage, (int)prio.activeEvent());
+    prio.play(IndicatorEvent::ChannelMessage, 20);  // lower/equal: queued
+    prio.play(IndicatorEvent::TxDenied, 30);        // higher: preempts again
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::TxDenied, (int)prio.activeEvent());
+    // TxDenied (4 pulses) then the queued channel message (2 pulses) total 6.
+    int pulses = 0;
+    bool prev = false;
+    for (uint32_t t = 30; t < 3000; ++t) {
+        const IndicatorOutput out = prio.update(t);
+        if (out.light && !prev) ++pulses;
+        prev = out.light;
+    }
+    TEST_ASSERT_EQUAL_INT(6, pulses);
+
+    // Stale queued events are dropped: a burst must not replay long after the fact.
+    Indicators stale;
+    stale.begin(caps, 0);
+    stale.setPolicy(audiblePolicy());
+    stale.play(IndicatorEvent::LinkUp, 0);           // active (40 ms)
+    stale.play(IndicatorEvent::ChannelMessage, 10);  // queued
+    (void)stale.update(0);
+    // The caller was stalled past the queue age limit: the queued message is dropped, not replayed.
+    const IndicatorOutput late = stale.update(6000);
+    TEST_ASSERT_FALSE(late.light);
+    TEST_ASSERT_FALSE(stale.busy());
+}
+
+void test_indicator_event_mapping() {
+    EngineEvent event;
+    event.type = EventType::LowBattery;
+    std::snprintf(event.detail, sizeof(event.detail), "%s", "critical");
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::CriticalBattery,
+                          (int)indicatorEventForEngineEvent(event, false));
+    std::snprintf(event.detail, sizeof(event.detail), "%s", "low");
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::LowBattery,
+                          (int)indicatorEventForEngineEvent(event, false));
+
+    event = EngineEvent{};
+    event.type = EventType::AppMessage;
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::DirectMessage,
+                          (int)indicatorEventForEngineEvent(event, false));
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::ChannelMessage,
+                          (int)indicatorEventForEngineEvent(event, true));
+
+    event = EngineEvent{};
+    event.type = EventType::StoreDelivered;
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::Delivery,
+                          (int)indicatorEventForEngineEvent(event, false));
+    event.type = EventType::Error;
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::Error,
+                          (int)indicatorEventForEngineEvent(event, false));
+    event.type = EventType::Announce;
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::LinkUp,
+                          (int)indicatorEventForEngineEvent(event, false));
+    event.type = EventType::GpsFix;
+    TEST_ASSERT_EQUAL_INT((int)IndicatorEvent::None,
+                          (int)indicatorEventForEngineEvent(event, false));
+}
+
+void test_indicator_config_roundtrip() {
+    InMemoryStorage storage;
+    {
+        auto node = makeNodeWithConfig(0x84, defaultEngineConfig(0x84, true, false, false),
+                                       &storage);
+        // Engine defaults are conservative; the board bootstrap raises sound/heartbeat.
+        TEST_ASSERT_TRUE(node->engine->config().ui_led);
+        TEST_ASSERT_FALSE(node->engine->config().ui_sound);
+        TEST_ASSERT_FALSE(node->engine->config().ui_quiet);
+        TEST_ASSERT_FALSE(node->engine->config().ui_heartbeat);
+
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "0"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.sound", "1"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.quiet", "1"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.heartbeat", "1"));
+        // ui.* values are 0/1; any other value is treated as "0" like the other boolean keys.
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "yes"));
+        TEST_ASSERT_FALSE(node->engine->config().ui_led);
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "0"));
+        TEST_ASSERT_FALSE(node->engine->config().ui_led);
+
+        CompanionMsg config;
+        node->engine->fillConfig(config);
+        TEST_ASSERT_EQUAL_INT((int)kCompanionMaxEntries, (int)config.entry_count);
+        TEST_ASSERT_EQUAL_STRING("0", configValue(config, "ui.led"));
+        TEST_ASSERT_EQUAL_STRING("1", configValue(config, "ui.sound"));
+        TEST_ASSERT_EQUAL_STRING("1", configValue(config, "ui.quiet"));
+        TEST_ASSERT_EQUAL_STRING("1", configValue(config, "ui.heartbeat"));
+    }
+    // A fresh boot with the same storage restores the ui.* keys.
+    auto restored = makeNodeWithConfig(0x84, defaultEngineConfig(0x84, true, false, false),
+                                       &storage);
+    TEST_ASSERT_FALSE(restored->engine->config().ui_led);
+    TEST_ASSERT_TRUE(restored->engine->config().ui_sound);
+    TEST_ASSERT_TRUE(restored->engine->config().ui_quiet);
+    TEST_ASSERT_TRUE(restored->engine->config().ui_heartbeat);
+    CompanionMsg config;
+    restored->engine->fillConfig(config);
+    TEST_ASSERT_EQUAL_STRING("1", configValue(config, "ui.sound"));
+}
+
+void test_indicator_config_v3_migration() {
+    // A v3 blob (no ui.* byte) must still load: protocol/mesh keys are restored and the ui.* keys
+    // keep the board/bootstrap defaults instead of being reset.
+    InMemoryStorage storage;
+    {
+        auto node = makeNodeWithConfig(0x85, defaultEngineConfig(0x85, true, false, false),
+                                       &storage);
+        TEST_ASSERT_TRUE(node->engine->applyConfig("mesh.relay", "0"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("radio.duty_override", "100"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "0"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.sound", "1"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.quiet", "1"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.heartbeat", "1"));
+    }
+    uint8_t v4[96];
+    size_t v4_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v4, sizeof(v4), v4_len));
+    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)v4_len);
+    TEST_ASSERT_EQUAL_UINT8(4, v4[3]);
+
+    // Downgrade the persisted file to the v3 layout: same bytes through mesh.relay, version 3,
+    // no UI flags byte, CRC32 over the 87-byte body.
+    uint8_t v3[96];
+    std::memset(v3, 0, sizeof(v3));
+    std::memcpy(v3, v4, 87);
+    v3[3] = 3;
+    const uint32_t v3_crc = crc32(v3, 87);
+    writeU32Be(v3 + 87, v3_crc);
+    TEST_ASSERT_TRUE(storage.save("om_cfg.bin", v3, 91));
+
+    // New engine with board-style defaults (sound/heartbeat raised, led on, quiet off): the v3
+    // load must not clobber them.
+    EngineConfig config = defaultEngineConfig(0x86, true, false, false);
+    config.ui_led = true;
+    config.ui_sound = true;
+    config.ui_quiet = false;
+    config.ui_heartbeat = true;
+    auto migrated = makeNodeWithConfig(0x86, config, &storage);
+    TEST_ASSERT_FALSE(migrated->engine->config().relay_role);  // v3 field restored
+    TEST_ASSERT_EQUAL_INT(100, (int)migrated->engine->config().duty_override_pct);
+    TEST_ASSERT_TRUE(migrated->engine->config().ui_led);        // bootstrap defaults kept
+    TEST_ASSERT_TRUE(migrated->engine->config().ui_sound);
+    TEST_ASSERT_FALSE(migrated->engine->config().ui_quiet);
+    TEST_ASSERT_TRUE(migrated->engine->config().ui_heartbeat);
+
+    // Writing again migrates the file to v4 (92 bytes) and a fresh boot reads the new flags.
+    TEST_ASSERT_TRUE(migrated->engine->applyConfig("ui.quiet", "1"));
+    uint8_t rewritten[96];
+    size_t rewritten_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", rewritten, sizeof(rewritten), rewritten_len));
+    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)rewritten_len);
+    TEST_ASSERT_EQUAL_UINT8(4, rewritten[3]);
+    auto reloaded = makeNodeWithConfig(0x86, config, &storage);
+    TEST_ASSERT_TRUE(reloaded->engine->config().ui_quiet);
+}
+
+void test_indicator_cooldown_and_queue_bounds() {
+    // Cooldowns suppress immediate repeats; the queue is bounded (newest request dropped).
+    const IndicatorCaps caps = fullIndicatorCaps();
+    IndicatorPolicy policy = audiblePolicy();
+    policy.sound = false;
+
+    Indicators indicators;
+    indicators.begin(caps, 0);
+    indicators.setPolicy(policy);
+    indicators.play(IndicatorEvent::DirectMessage, 0);
+    uint32_t t = 0;
+    while (indicators.busy() && t < 5000) {
+        indicators.update(t);
+        t += 10;
+    }
+    TEST_ASSERT_FALSE(indicators.busy());
+    const uint32_t finished_at = t;
+
+    // DirectMessage has an 800 ms cooldown; a repeat inside the window is ignored.
+    indicators.play(IndicatorEvent::DirectMessage, finished_at + 100);
+    TEST_ASSERT_FALSE(indicators.busy());
+    // Once the window has passed the same event plays again.
+    indicators.play(IndicatorEvent::DirectMessage, finished_at + 2000);
+    TEST_ASSERT_TRUE(indicators.busy());
+
+    // A long high-priority pattern plus more distinct low-priority requests than the queue holds:
+    // at most kQueueCapacity are kept, so the drain stays bounded.
+    Indicators bounded;
+    bounded.begin(caps, 0);
+    bounded.setPolicy(policy);
+    bounded.play(IndicatorEvent::CriticalBattery, 0);  // priority 9, ~1.4 s
+    TEST_ASSERT_TRUE(bounded.busy());
+    bounded.play(IndicatorEvent::DirectMessage, 10);   // 3 light pulses
+    bounded.play(IndicatorEvent::ChannelMessage, 20);  // 2
+    bounded.play(IndicatorEvent::Delivery, 30);        // 1
+    bounded.play(IndicatorEvent::TxDenied, 40);        // 4
+    bounded.play(IndicatorEvent::Error, 50);           // 4 -> dropped (queue full)
+
+    int light_pulses = 0;
+    bool prev_light = false;
+    for (uint32_t now = 0; now < 20000; ++now) {
+        const IndicatorOutput out = bounded.update(now);
+        if (out.light && !prev_light) ++light_pulses;
+        prev_light = out.light;
+        if (!bounded.busy() && now > 2000) break;
+    }
+    // CriticalBattery(5) + Direct(3) + Channel(2) + Delivery(1) + TxDenied(4) = 15.
+    TEST_ASSERT_EQUAL_INT(15, light_pulses);
+}
+
+void test_indicator_config_v2_migration() {
+    // A v2 blob (no mesh.relay byte, no ui.* byte) must load without clobbering the bootstrap
+    // defaults, like the v3 path.
+    InMemoryStorage storage;
+    {
+        auto node = makeNodeWithConfig(0x87, defaultEngineConfig(0x87, true, false, false),
+                                       &storage);
+        TEST_ASSERT_TRUE(node->engine->applyConfig("radio.duty_override", "55"));
+        TEST_ASSERT_TRUE(node->engine->applyConfig("ui.led", "0"));
+    }
+    uint8_t v4[96];
+    size_t v4_len = 0;
+    TEST_ASSERT_TRUE(storage.load("om_cfg.bin", v4, sizeof(v4), v4_len));
+    TEST_ASSERT_EQUAL_UINT32(92, (unsigned long)v4_len);
+    TEST_ASSERT_EQUAL_UINT8(4, v4[3]);
+
+    // Downgrade to the v2 layout: identical bytes through the frequency override (86-byte body),
+    // version 2, CRC32 over that body; the relay and UI bytes do not exist yet.
+    uint8_t v2[96];
+    std::memset(v2, 0, sizeof(v2));
+    std::memcpy(v2, v4, 86);
+    v2[3] = 2;
+    const uint32_t v2_crc = crc32(v2, 86);
+    writeU32Be(v2 + 86, v2_crc);
+    TEST_ASSERT_TRUE(storage.save("om_cfg.bin", v2, 90));
+
+    EngineConfig config = defaultEngineConfig(0x88, true, false, false);
+    config.ui_led = true;
+    config.ui_sound = false;
+    config.ui_quiet = false;
+    config.ui_heartbeat = true;
+    config.relay_role = true;
+    auto migrated = makeNodeWithConfig(0x88, config, &storage);
+    TEST_ASSERT_EQUAL_INT(55, (int)migrated->engine->config().duty_override_pct);
+    TEST_ASSERT_TRUE(migrated->engine->config().relay_role);   // no v2 field: bootstrap default
+    TEST_ASSERT_TRUE(migrated->engine->config().ui_led);       // no v2 field: bootstrap default
+    TEST_ASSERT_FALSE(migrated->engine->config().ui_sound);
+    TEST_ASSERT_FALSE(migrated->engine->config().ui_quiet);
+    TEST_ASSERT_TRUE(migrated->engine->config().ui_heartbeat);
+}
+
+void test_board_indicator_capabilities() {
+    // Shared per-board UX table (firmware/boards/board.h) is what the HAL, docs matrix and tests
+    // all read. A board without the hardware reports no notification LED/buzzer and is a no-op.
+    const board::BoardUx* t1000e = board::boardUxForBoard("t1000e");
+    TEST_ASSERT_NOT_NULL(t1000e);
+    TEST_ASSERT_EQUAL_INT(24, t1000e->pins.led);                    // P0.24 green, left off
+    TEST_ASSERT_EQUAL_INT((int)board::LedColour::Green, (int)t1000e->pins.led_colour);
+    TEST_ASSERT_EQUAL_INT(3, t1000e->pins.led2);                    // P0.03 red notification channel
+    TEST_ASSERT_EQUAL_INT((int)board::LedColour::Red, (int)t1000e->pins.led2_colour);
+    TEST_ASSERT_EQUAL_INT(2, (int)t1000e->pins.notice_led);        // notifications use red, not green
+    TEST_ASSERT_EQUAL_INT(25, t1000e->pins.buzzer);                // P0.25 tone
+    TEST_ASSERT_EQUAL_INT(37, t1000e->pins.buzzer_enable);         // P1.05 enable
+    TEST_ASSERT_EQUAL_INT(6, t1000e->pins.button);                 // P0.06
+    TEST_ASSERT_EQUAL_INT(36, t1000e->charge_status);              // P1.04 charger status
+
+    board::Board t1000e_board;
+    t1000e_board.ux = t1000e->pins;
+    t1000e_board.power.charge_status = t1000e->charge_status;
+    TEST_ASSERT_TRUE(t1000e_board.hasNotificationLed());
+    TEST_ASSERT_TRUE(t1000e_board.hasBuzzer());
+    TEST_ASSERT_TRUE(t1000e_board.hasButton());
+    TEST_ASSERT_TRUE(t1000e_board.canSenseCharging());
+
+    const board::BoardUx* rak = board::boardUxForBoard("rak4631_solar");
+    TEST_ASSERT_NOT_NULL(rak);
+    TEST_ASSERT_EQUAL_INT(35, rak->pins.led);  // P1.03 green, left off
+    TEST_ASSERT_EQUAL_INT(36, rak->pins.led2);  // P1.04 blue notification LED
+    TEST_ASSERT_EQUAL_INT((int)board::LedColour::Blue, (int)rak->pins.led2_colour);
+    TEST_ASSERT_EQUAL_INT(2, (int)rak->pins.notice_led);  // notifications use the blue LED
+    TEST_ASSERT_EQUAL_INT(21, rak->pins.buzzer);          // optional RAK18001
+    TEST_ASSERT_EQUAL_INT(9, rak->pins.button);
+    TEST_ASSERT_EQUAL_INT(-1, rak->charge_status);
+    board::Board rak_board;
+    rak_board.ux = rak->pins;
+    rak_board.power.charge_status = rak->charge_status;
+    TEST_ASSERT_TRUE(rak_board.hasNotificationLed());
+    TEST_ASSERT_TRUE(rak_board.hasBuzzer());
+    TEST_ASSERT_FALSE(rak_board.canSenseCharging());
+
+    const board::BoardUx* seeed = board::boardUxForBoard("seeed_solar");
+    TEST_ASSERT_NOT_NULL(seeed);
+    TEST_ASSERT_EQUAL_INT(12, seeed->pins.led);  // P0.12, colour not documented
+    TEST_ASSERT_EQUAL_INT(-1, seeed->pins.led2);
+    TEST_ASSERT_EQUAL_INT(-1, seeed->pins.buzzer);
+    TEST_ASSERT_EQUAL_INT(13, seeed->pins.button);
+    TEST_ASSERT_EQUAL_INT((int)board::LedColour::Unknown, (int)seeed->pins.led_colour);
+    board::Board seeed_board;
+    seeed_board.ux = seeed->pins;
+    seeed_board.power.charge_status = seeed->charge_status;
+    TEST_ASSERT_TRUE(seeed_board.hasNotificationLed());
+    TEST_ASSERT_FALSE(seeed_board.hasBuzzer());
+    TEST_ASSERT_FALSE(seeed_board.canSenseCharging());
+
+    const board::BoardUx* heltec = board::boardUxForBoard("heltec_tracker");
+    TEST_ASSERT_NOT_NULL(heltec);
+    TEST_ASSERT_EQUAL_INT(18, heltec->pins.led);
+    TEST_ASSERT_EQUAL_INT(-1, heltec->pins.buzzer);
+    TEST_ASSERT_EQUAL_INT(0, heltec->pins.button);
+    TEST_ASSERT_TRUE(heltec->pins.has_screen);
+    TEST_ASSERT_EQUAL_INT(38, heltec->pins.tft_cs);
+    board::Board heltec_board;
+    heltec_board.ux = heltec->pins;
+    heltec_board.power.charge_status = heltec->charge_status;
+    TEST_ASSERT_TRUE(heltec_board.hasNotificationLed());
+    TEST_ASSERT_FALSE(heltec_board.hasBuzzer());
+    TEST_ASSERT_FALSE(heltec_board.canSenseCharging());
+
+    TEST_ASSERT_NULL(board::boardUxForBoard("nope"));
+    TEST_ASSERT_NULL(board::boardUxForBoard(nullptr));
+    TEST_ASSERT_EQUAL_INT(4, (int)board::kBoardUxCount);
+
+    // No indicator hardware at all: the helpers report false and the state machine is a no-op.
+    board::Board bare;
+    TEST_ASSERT_FALSE(bare.hasNotificationLed());
+    TEST_ASSERT_FALSE(bare.hasBuzzer());
+    TEST_ASSERT_FALSE(bare.hasButton());
+    TEST_ASSERT_FALSE(bare.canSenseCharging());
 }

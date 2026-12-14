@@ -10,6 +10,7 @@
 
 #include "board.h"
 #include "openmesh/om_engine.h"
+#include "openmesh/om_indicators.h"
 #include "openmesh/om_region.h"
 
 namespace om {
@@ -22,9 +23,13 @@ void randomBytes(void* ctx, uint8_t* out, size_t len);
 // Busy/light sleep for `ms`; deep-sleep friendly on both MCUs.
 void sleepMs(uint32_t ms);
 
-// Configures status LED / button.
+// Configures the status LEDs, buzzer and button from the board definition.
 void initUx(const board::Board& board);
-void setLed(bool on);
+// Applies the abstract light/sound output produced by om::Indicators to the board's notification
+// LED and buzzer. This is the only code that writes the LED/buzzer pins: the indicator state
+// machine in lib/openmesh owns the patterns, the HAL only owns the pins. A board without the
+// hardware ignores the output.
+void setIndicator(const om::IndicatorOutput& output);
 bool buttonPressed();
 
 // GNSS UART + power control. Returns bytes read into `buf` (0 when none).

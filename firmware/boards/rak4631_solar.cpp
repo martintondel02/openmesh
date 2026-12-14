@@ -39,10 +39,12 @@ const Board kBoard = [] {
     b.power.ocv_table = kOcvGenericLiIon;
     b.power.ocv_count = (uint8_t)kOcvGenericCount;
     b.power.usb_detect = -1;
-    b.ux.led = 35;  // green
-    b.ux.led_active_high = true;
-    b.ux.button = 9;
-    b.ux.has_screen = false;
+    // LED/buzzer/button pins and charger sensing come from the shared capability table in
+    // boards/board.h (host-tested; see docs/hardware/boards.md for the sources).
+    if (const BoardUx* ux = boardUxForBoard(b.id)) {
+        b.ux = ux->pins;
+        b.power.charge_status = ux->charge_status;
+    }
     b.flash_bytes = 1024u * 1024u;
     b.has_wifi = false;
     b.has_ethernet = false;

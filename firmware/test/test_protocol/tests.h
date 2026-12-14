@@ -63,6 +63,19 @@ void test_frequency_override_and_config();
 void test_regulatory_override_persistence();
 void test_relay_config_persistence();
 
+// Hardware status indicators (unreleased working-tree change on top of v0.7.2).
+void test_indicator_pattern_lifecycle();
+void test_indicator_event_patterns();
+void test_indicator_quiet_and_sound_policy();
+void test_indicator_no_hardware();
+void test_indicator_heartbeat_and_priority();
+void test_indicator_event_mapping();
+void test_indicator_config_roundtrip();
+void test_indicator_config_v3_migration();
+void test_indicator_cooldown_and_queue_bounds();
+void test_indicator_config_v2_migration();
+void test_board_indicator_capabilities();
+
 // Golden-vector replay (protocol/vectors/*.json; skipped when absent).
 void test_vectors_frame();
 void test_vectors_identity();

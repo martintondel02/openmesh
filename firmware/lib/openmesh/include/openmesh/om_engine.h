@@ -77,6 +77,13 @@ struct EngineConfig {
     bool store_role = false;
     bool accept_channels = false;
     bool position_sharing = true;
+    // Local status-indicator policy (companion ui.* keys, persisted in om_cfg.bin v4). The board
+    // bootstrap sets conservative defaults: sound only on boards that document a buzzer and
+    // heartbeat only on non-solar boards. A persisted value overrides the board default.
+    bool ui_led = true;        // ui.led: master light enable
+    bool ui_sound = false;     // ui.sound: buzzer chirps
+    bool ui_quiet = false;     // ui.quiet: silent mode (light and sound off)
+    bool ui_heartbeat = false; // ui.heartbeat: idle indicator heartbeat
     uint32_t announce_interval_ms = (uint32_t)kAnnounceIntervalClientMs;
     uint32_t telemetry_interval_ms = 900000;  // 15 min for infrastructure nodes
 };

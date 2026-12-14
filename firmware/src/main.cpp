@@ -16,6 +16,7 @@
 #include "openmesh/om_engine.h"
 #include "openmesh/om_gps.h"
 #include "openmesh/om_identity.h"
+#include "openmesh/om_indicators.h"
 #include "openmesh/om_power.h"
 #include "openmesh/om_region.h"
 #include "openmesh/om_sha256.h"
@@ -78,12 +79,19 @@ uint64_t g_last_usb_ms = 0;
 uint64_t g_last_ble_ms = 0;
 uint64_t g_last_battery_ms = 0;
 uint64_t g_last_store_save_ms = 0;
-uint64_t g_last_led_ms = 0;
 uint64_t g_last_gps_ms = 0;
 bool g_gps_emitted = false;
-bool g_led_on = false;
 bool g_button_handled = false;
 uint64_t g_button_down_ms = 0;
+// Hardware status indicators. One owner for the LED/buzzer: the pattern state machine lives in
+// lib/openmesh (Arduino-free, host-tested) and the HAL only maps its outputs to board pins.
+Indicators g_indicators;
+bool g_lora_rx_seen = false;
+bool g_rx_is_channel = false;
+bool g_charging_seen = false;
+uint32_t g_budget_drops_seen = 0;
+uint32_t g_tx_fail_seen = 0;
+uint32_t g_acks_rx_seen = 0;
 uint32_t g_ble_rx_events_fwd = 0;  // RxFrame events handed to the companion link (BLE+USB)
 
 // TX-path outcome counters (gated diag only; no companion/StatsGet layout change). These make
@@ -105,6 +113,27 @@ uint32_t g_txfail_logged = 0;
 bool companionTransportActive() {
     if (g_ble.enabled() && g_ble.connected()) return true;
     return g_last_usb_ms != 0 && (millis() - g_last_usb_ms) < kCompanionTimeoutMs;
+}
+
+// Board capability facts for the indicator state machine (no hardware -> no output).
+IndicatorCaps indicatorCapsForBoard(const board::Board& board) {
+    IndicatorCaps caps;
+    caps.light = board.hasNotificationLed();
+    caps.sound = board.hasBuzzer();
+    caps.charging_sense = board.canSenseCharging();
+    return caps;
+}
+
+// Applies the persisted/companion ui.* configuration and advances the pattern state machine.
+void serviceIndicators() {
+    IndicatorPolicy policy;
+    const EngineConfig& config = g_engine.config();
+    policy.led = config.ui_led;
+    policy.sound = config.ui_sound;
+    policy.quiet = config.ui_quiet;
+    policy.heartbeat = config.ui_heartbeat;
+    g_indicators.setPolicy(policy);
+    hal::setIndicator(g_indicators.update((uint32_t)millis()));
 }
 
 uint32_t deviceUniqueWord(uint32_t index) {
@@ -197,6 +226,13 @@ void configureEngine() {
     config.announce_interval_ms =
         config.store_role ? (uint32_t)kAnnounceIntervalRelayMs : (uint32_t)kAnnounceIntervalClientMs;
     config.telemetry_interval_ms = 900000;
+    // Indicator defaults are conservative: sound only where the board documents a buzzer, and no
+    // permanent heartbeat on solar boards. Persisted ui.* values override these in begin().
+    config.ui_led = true;
+    // Sound is opt-in until the buzzer parts are bench-verified; light patterns work everywhere.
+    config.ui_sound = false;
+    config.ui_quiet = false;
+    config.ui_heartbeat = !g_board->has_solar;
     config.caps = 0;
     if (g_board->has_usb) config.caps |= kCapUsb;
     if (g_board->has_ble && OM_ENABLE_BLE) config.caps |= kCapBle;
@@ -259,22 +295,39 @@ void drainEvents() {
                 companionSend(msg);
                 ++g_ble_rx_events_fwd;
                 if (companionTransportActive()) g_engine.noteCompanionActivity(millis());
+                // Remember whether this frame was addressed to a channel, so the following
+                // AppMessage event can choose the channel vs direct notification pattern.
+                {
+                    Frame rx;
+                    if (decodeFrame(event.frame, event.frame_len, rx).ok()) {
+                        g_rx_is_channel = isChannelAddress(rx.dst);
+                    }
+                }
                 break;
             }
             case EventType::LowBattery:
                 sendEvent("low_battery", event.detail);
+                g_indicators.play(indicatorEventForEngineEvent(event, false),
+                                  (uint32_t)millis());
                 break;
             case EventType::StoreDelivered:
                 sendEvent("store_deliver", "envelope replayed");
+                g_indicators.play(IndicatorEvent::Delivery, (uint32_t)millis());
                 break;
             case EventType::Error:
                 sendEvent("error", event.detail);
+                g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
                 break;
             case EventType::Announce:
                 sendEvent("announce_rx", event.announce.name);
+                g_indicators.play(IndicatorEvent::LinkUp, (uint32_t)millis());
                 break;
             case EventType::AppMessage:
-                break;  // the raw Rx frame already carried this message
+                // The raw Rx frame already carried this message; the pattern distinguishes a
+                // direct message from a channel message.
+                g_indicators.play(indicatorEventForEngineEvent(event, g_rx_is_channel),
+                                  (uint32_t)millis());
+                break;
             case EventType::GpsFix:
                 sendEvent("gps_fix", "position acquired");
                 break;
@@ -378,6 +431,7 @@ void handleCompanionMessage(const CompanionMsg& msg) {
             g_engine.fillHelloAck(g_tx_msg);
             companionSend(g_tx_msg);
             sendEvent("boot", OM_FW_VERSION);
+            g_indicators.play(IndicatorEvent::CompanionConnected, (uint32_t)millis());
             break;
         }
         case CompanionType::ConfigGet: {
@@ -398,6 +452,7 @@ void handleCompanionMessage(const CompanionMsg& msg) {
                     detail = "unknown_region";
                 }
                 sendEvent("error", detail);
+                g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
             } else {
                 g_engine.fillConfig(g_tx_msg);
                 companionSend(g_tx_msg);
@@ -407,8 +462,10 @@ void handleCompanionMessage(const CompanionMsg& msg) {
         case CompanionType::Tx:
             if (msg.frame_len > kMtu) {
                 sendEvent("error", "frame_too_large");
+                g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
             } else if (!g_engine.originateFromApp(msg.frame, msg.frame_len, millis())) {
                 sendEvent("error", "tx_rejected");
+                g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
             }
             break;
         case CompanionType::StatsGet: {
@@ -468,13 +525,14 @@ void pollRadio() {
     const int len = g_radio.receive(buffer, sizeof(buffer), rssi, snr);
     if (len > 0) {
         g_engine.onBytes(buffer, (size_t)len, Link::Lora, rssi, snr, millis());
-        if (!g_led_on) {
-            g_led_on = true;
-            hal::setLed(true);
-            g_last_led_ms = millis();
+        if (!g_lora_rx_seen) {
+            // Link/connection feedback: the first valid mesh frame heard after boot.
+            g_lora_rx_seen = true;
+            g_indicators.play(IndicatorEvent::LinkUp, (uint32_t)millis());
         }
     } else if (len < 0) {
         sendEvent("radio_error", "receive");
+        g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
     }
 }
 
@@ -503,9 +561,13 @@ void pollGps() {
 void pollButton() {
     if (g_board->ux.button < 0) return;
     const bool pressed = hal::buttonPressed();
-    if (pressed && g_button_down_ms == 0) g_button_down_ms = millis();
+    if (pressed && g_button_down_ms == 0) {
+        g_button_down_ms = millis();
+        g_indicators.play(IndicatorEvent::ButtonPress, (uint32_t)g_button_down_ms);
+    }
     if (pressed && !g_button_handled && millis() - g_button_down_ms > 3000u) {
         g_button_handled = true;
+        g_indicators.play(IndicatorEvent::ButtonLongPress, (uint32_t)millis());
         Frame announce;
         if (g_engine.buildAnnounce(millis(), announce)) sendEvent("announce_tx", "button");
     }
@@ -539,7 +601,10 @@ void applyRadioConfigIfChanged() {
                          g_applied_radio.frequency_khz != freq;
     if (changed) {
         const bool ok = g_radio.reconfigure(*config.profile, *config.region, power, freq);
-        if (!ok) sendEvent("radio_error", "reconfigure");
+        if (!ok) {
+            sendEvent("radio_error", "reconfigure");
+            g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
+        }
         g_applied_radio.profile = config.profile;
         g_applied_radio.region = config.region;
         g_applied_radio.power_dbm = power;
@@ -626,7 +691,7 @@ void setup() {
 #endif
 #endif
     hal::initUx(*g_board);
-    hal::setLed(true);
+    g_indicators.begin(indicatorCapsForBoard(*g_board), (uint32_t)millis());
     Serial.println("[om] ux"); Serial.flush(); delay(150);
     g_storage.begin();
     Serial.println("[om] storage"); Serial.flush(); delay(150);
@@ -637,6 +702,11 @@ void setup() {
         Serial.println("[om] identity"); Serial.flush(); delay(150);
     }
     configureEngine();
+    // Apply the (possibly persisted) ui.* indicator policy before the boot/ready patterns, so a
+    // persisted ui.quiet suppresses the boot indication too.
+    serviceIndicators();
+    g_indicators.play(IndicatorEvent::Boot, (uint32_t)millis());
+    serviceIndicators();  // light held on for the boot indication
     Serial.println("[om] engine"); Serial.flush(); delay(150);
     if (g_board->gps.module != board::GnssModule::None) {
         hal::gpsBegin(*g_board);
@@ -649,7 +719,8 @@ void setup() {
     Serial.printf("[om] radio=%s\n", radio_ok ? "ok" : "ERROR"); Serial.flush(); delay(150);
     g_usb.begin();
     Serial.println("[om] usb"); Serial.flush(); delay(250);
-    hal::setLed(false);
+    g_indicators.play(IndicatorEvent::Ready, (uint32_t)millis());
+    serviceIndicators();
     g_applied_radio.profile = g_engine.config().profile;
     g_applied_radio.region = g_engine.config().region;
     g_applied_radio.power_dbm = g_engine.config().tx_power_dbm;
@@ -665,6 +736,7 @@ void setup() {
     g_last_battery_ms = 0;
     if (!radio_ok) {
         sendEvent("radio_error", "init");
+        g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
     }
     char node_hex[17];
     g_engine.identity().nodeId().toHex(node_hex);
@@ -695,6 +767,7 @@ void loop() {
          radio_detail = g_radio.takeRadioEvent()) {
         if (std::strcmp(radio_detail, "reinit_failed") == 0) {
             sendEvent("radio_error", radio_detail);
+            g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
         } else {
             sendEvent("radio_recovered", radio_detail);
         }
@@ -761,6 +834,12 @@ void loop() {
         g_last_battery_ms = now;
         const BatteryReading reading = hal::readBattery(*g_board);
         g_engine.setBattery(reading, now);
+        const bool charging = reading.valid && reading.charging;
+        if (charging && !g_charging_seen) {
+            // The board's status pin reports charge complete, not "charging" (board.h).
+            g_indicators.play(IndicatorEvent::ChargeComplete, (uint32_t)now);
+        }
+        g_charging_seen = charging;
         const uint64_t wall = hal::wallTimeMs();
         if (wall != 0) g_engine.setWallTime(wall, now);
     }
@@ -771,12 +850,23 @@ void loop() {
         g_last_store_save_ms = now;
         if (g_engine.store().dirty()) g_engine.saveStore(now);
     }
-    // Heartbeat LED: 20 ms flash after traffic, plus a slow blink while idle.
-    if (g_led_on && now - g_last_led_ms > 20) {
-        g_led_on = false;
-        hal::setLed(false);
+    // Hardware indicators: watch engine/radio counters for TX refusals and deliveries, then let
+    // the pattern state machine drive the LED/buzzer. This is the only LED/buzzer writer.
+    const uint32_t budget_drops = g_engine.stats().budget_drops;
+    if (budget_drops != g_budget_drops_seen) {
+        g_budget_drops_seen = budget_drops;
+        g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)now);
     }
-    if (!g_led_on && (now % 5000) < 2) hal::setLed(true);
+    if (g_radio_tx_fail != g_tx_fail_seen) {
+        g_tx_fail_seen = g_radio_tx_fail;
+        g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)now);
+    }
+    const uint32_t acks_rx = g_engine.stats().acks_rx;
+    if (acks_rx != g_acks_rx_seen) {
+        g_acks_rx_seen = acks_rx;
+        g_indicators.play(IndicatorEvent::Delivery, (uint32_t)now);
+    }
+    serviceIndicators();
 
     // Trackers and battery nodes sleep between scheduler ticks; repeaters stay responsive.
     if (g_board->default_role == board::DefaultRole::Tracker) {
