@@ -64,6 +64,21 @@ offering it when they reappear (default TTL 72 h, capacity 64 envelopes).
 
 **Mesh** — a group of nodes that relay for each other, extending range without infrastructure.
 
+## Hardware and indicators
+
+**Notification LED** — the small light on a radio board that pulses to show boot, ready, mesh
+traffic, messages, delivery and battery state. Each colour channel is fixed by the hardware and
+the software chooses which channel to light: the T1000-E's one indicator has a red and a green
+channel (notifications use red, green stays off; there is no blue channel and it is not RGB), the
+RAK4631 has separate green and blue lights (notifications use blue), and the Seeed Solar P1 and
+Heltec Tracker light colour is not documented.
+
+**Quiet mode** — `ui.quiet=1`: turns off all light and sound feedback on the device, including
+boot, button and error patterns.
+
+**Heartbeat blink** — one very short flash every 10 seconds while the node is idle, showing that it
+is alive; off by default on solar boards and never played while an event pattern runs.
+
 ## Identity and security
 
 **Identity seed** — the 32-byte secret in `identity.key` from which all your keys derive. Losing it

@@ -131,6 +131,18 @@
       ]
     },
     {
+      "slug": "hardware-indicators",
+      "title": "Lights, sounds and button feedback",
+      "summary": "What the light, the beeps and the button mean on each board — and how to turn them down.",
+      "audience": "beginner",
+      "minutes": 7,
+      "related": [
+        "getting-started",
+        "troubleshooting",
+        "nodes-telemetry"
+      ]
+    },
+    {
       "slug": "backbone",
       "title": "Run a backbone",
       "summary": "Turn any box into an always-on relay for distant meshes: setup, security, peers and operations.",

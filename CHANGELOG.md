@@ -18,6 +18,16 @@ explicitly.
   vendor/toolchain flake cannot block a release.
 
 ### Added
+- Firmware: local hardware status indicators on all four boards — light patterns for boot, ready,
+  first received frame, companion connect, direct/channel messages, delivery, refused
+  transmission, low/critical battery, charge complete and errors, plus short/long button feedback
+  and the `ui.led`, `ui.sound`, `ui.quiet` and `ui.heartbeat` settings (persisted as `om_cfg.bin`
+  v4). Sound is opt-in (default off) until the buzzer is bench-verified. **No OMP/1 wire or
+  companion-schema change.** The T1000-E drives the red (P0.03) channel of its one physical
+  indicator and leaves green (P0.24) off — there is no blue channel and it is not RGB; its charge
+  event is charge-complete (`CHARGE_DONE`, battery full), not the start of charging. Contract:
+  [`docs/design/indicators.md`](docs/design/indicators.md) and
+  [ADR-0018](docs/adr/0018-hardware-status-indicators.md).
 - Docs: proposed the OMPage v1 / OpenWeb contract for v0.8 — [ADR-0013](docs/adr/0013-openweb-pages.md)
   and [`docs/design/pages.md`](docs/design/pages.md).
 

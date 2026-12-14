@@ -81,6 +81,18 @@ accepts `Tx` frames. The radio MUST reject `Tx` frames larger than `max_frame` w
 | `mesh.announce_interval` | seconds | default 1800 / 3600 |
 | `mesh.position_sharing` | `0`/`1` | GPS trackers only |
 | `gps.enabled` | `0`/`1` | |
+| `ui.led` | `0`/`1` | default `1`; master notification-light enable |
+| `ui.sound` | `0`/`1` | default `0` on every board — sound is opt-in until the buzzer is bench-verified; accepted but no effect on boards without a buzzer (RAK18001 also opt-in) |
+| `ui.quiet` | `0`/`1` | default `0`; silent mode — all light and sound off, pending patterns cleared |
+| `ui.heartbeat` | `0`/`1` | default `1` on T1000-E / Heltec Tracker, `0` on the solar boards; idle heartbeat only |
+
+The four `ui.*` keys are ordinary generic key/value entries in the same CBOR entries array: there
+is **no message-schema or wire change**. The firmware's internal decode capacity for Config
+entries is raised 12 → 15, so a `ConfigGet` response can carry the implemented 15-key set. The
+keys persist in the v4 `om_cfg.bin` blob; v2/v3 blobs still load and the UI keys keep their board
+defaults. Hardware status indicators are an unreleased working-tree change on top of v0.7.2 — see
+[indicators.md §10](../design/indicators.md), [§3.2 of the firmware README](../../firmware/README.md)
+and [boards.md §2.5](../hardware/boards.md).
 
 ## 5. Radio behaviour requirements
 

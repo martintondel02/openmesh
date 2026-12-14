@@ -56,11 +56,14 @@ and gateways only (it needs the larger flash/queue budget and mains/solar power)
 Pin numbers are **Arduino/RadioLib pin indices** as used by the vendor Arduino core. On the nRF52
 boards these equal the raw nRF GPIO number (`port × 32 + pin`), which is the convention of the
 vendor variants. Sources are listed per board; the firmware definition lives in
-`firmware/boards/<board>.cpp`.
+`firmware/boards/<board>.cpp`, with the shared LED/buzzer/button capability table in
+`firmware/boards/board.h` (§2.5).
 
 ### 2.1 Seeed SenseCAP T1000-E
 
-Source: vendor nRF52 variant (Seeed open hardware) — see `firmware/NOTICE`.
+Source: vendor nRF52 variant (Seeed open hardware) — see `firmware/NOTICE`. The LED wiring is
+cross-checked against Seeed's T1000-E Arduino core variant and LoRaWAN firmware configuration
+(links in the LED note below).
 
 | Function | Pin | nRF GPIO | Notes |
 | --- | --- | --- | --- |
@@ -77,13 +80,52 @@ Source: vendor nRF52 variant (Seeed open hardware) — see `firmware/NOTICE`.
 | GNSS enable | 43 | P1.11 | active HIGH |
 | GNSS reset | 47 | P1.15 | |
 | Battery ADC | 2 | P0.02 / AIN0 | ×2.0 divider, 12-bit |
-| Charger detect | 36 | P1.04 | |
+| Charge done | 36 | P1.04 | CHARGE_DONE; asserted when the battery has finished charging (the modelled `ChargeComplete` event) |
+| Charging state | 35 | P1.03 | CHARGE_STA; actual charging state, **not modelled** — polarity bench-unverified |
 | USB detect | 5 | P0.05 | |
-| Status LED | 24 | P0.24 | green |
+| Notification LED | 3 | P0.03 | red channel of the red/green indicator; carries the indicator patterns (see note) |
+| Green LED | 24 | P0.24 | green channel of the same indicator; defined but kept off by this firmware |
 | User button | 6 | P0.06 | |
 | Sensor rail enable | 4 | P0.04 | |
 | 3V3 enable | 38 | P1.06 | |
-| Buzzer enable | 37 | P1.05 | |
+| Buzzer enable | 37 | P1.05 | asserted HIGH during indicator init |
+| Buzzer tone | 25 | P0.25 | vendor PWM output (`firmware/variants/Seeed_T1000-E/variant.h`) |
+
+> **T1000-E LED note.** Seeed specifies one status LED ("1\*LED and 1\* buzzer to indicate
+> status", [T1000-E introduction](https://wiki.seeedstudio.com/t1000_e_intro/)) and its DFU
+> instructions call it green ("the green LED will be solid on",
+> [Get Started with Meshtastic](https://wiki.seeedstudio.com/sensecap_t1000_e/)); that is the
+> green channel on P0.24. The same board also has a **red** channel on P0.03: Seeed's T1000-E
+> Arduino core variant defines `LED_RED (3)`, `LED_GREEN (24)` and
+> `LED_BLUE (PINS_COUNT) // No connection`
+> ([variant.h](https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino/blob/master/variants/Seeed_Tracker_T1000_E_LoRaWAN/variant.h)),
+> Seeed's open-source T1000-E LoRaWAN firmware config sets `USER_LED_G 24 // P0.24` and
+> `USER_LED_R 3 // P0.3`, and its `00_blinky` example alternates the two channels
+> ([smtc_hal_config.h](https://github.com/Seeed-Studio/Seeed-Tracker-T1000-E-for-LoRaWAN-dev-board/blob/main/smtc_hal/inc/smtc_hal_config.h),
+> [main_blinky.c](https://github.com/Seeed-Studio/Seeed-Tracker-T1000-E-for-LoRaWAN-dev-board/blob/main/apps/examples/00_blinky/main_blinky.c)).
+> A MeshCore T1000-E change that drives the red channel for charge indication (solid when charged,
+> breathing while charging) was checked on hardware in all three charger states
+> ([MeshCore PR #42](https://github.com/IoTThinks/MeshCore/pull/42)), following the stock Seeed
+> firmware's charge indication. That is stock-firmware behaviour: this firmware uses the red
+> channel for its notification patterns, and its charge event is charge-complete (P1.04
+> CHARGE_DONE, battery full), **not** the start of charging.
+>
+> So the colour is **firmware-selectable between red and green** (two GPIO channels), not a
+> multi-colour RGB LED and not a revision-dependent colour. No blue channel is defined or
+> documented for this board — `LED_BLUE` is explicitly "No connection" in the Seeed variant and
+> MeshCore's T1000-E variant likewise has `LED_BLUE (-1) // No blue led`
+> ([variant.h](https://github.com/meshcore-dev/MeshCore/blob/main/variants/t1000-e/variant.h));
+> the "1\*LED" count refers to one physical indicator, not a single colour. This firmware drives the
+> **red** channel (P0.03) for the notification patterns and keeps the green channel (P0.24) off, so
+> green is not the notification colour; there is no blue channel and the indicator is not RGB. A
+> bench check can confirm the channels in a scratch probe build (`t1000e_probe`/`LED_BUILTIN` is
+> P0.24, so a one-line temporary `pinMode`/`digitalWrite` on pin 3 is enough): the red channel lights
+> while P0.24 lights green.
+
+The firmware asserts the buzzer **enable** rail (P1.05) and drives the **tone** line (P0.25) as an
+on/off chirp; it does not generate a musical PWM waveform. Whether the fitted part is active
+(audible with a steady level) or passive (needs a PWM tone) is **unverified on hardware** — treat
+sound on this board as best-effort.
 
 ### 2.2 RAK WisBlock 4631 (RAK solar enclosure)
 
@@ -105,8 +147,8 @@ Source: RAK4631/RAK4630 datasheet and RAK variant definitions.
 | 3V3_S enable (GNSS) | 34 | P1.02 | HIGH powers peripheral rail |
 | GNSS PPS | 17 | P0.17 | optional |
 | Battery ADC | 5 | P0.05 / AIN0 | ×1.73 divider, 12-bit |
-| Green LED | 35 | P1.03 | |
-| Blue LED | 36 | P1.04 | |
+| Green LED | 35 | P1.03 | not used for notifications |
+| Blue LED | 36 | P1.04 | **notification LED** (green is not the notification colour) |
 | User button | 9 | P0.09 | |
 | Buzzer | 21 | P0.21 | optional RAK18001 |
 
@@ -132,7 +174,8 @@ Source: vendor variant definitions and Seeed SenseCAP Solar Node documentation.
 | GNSS standby/wake | D0 | 0 | |
 | Battery ADC | D16 | P0.31 | ×3.3 divider |
 | Battery read enable | D19 | P0.14 | |
-| LED | 12 | P0.12 | |
+| LED (D12 "Breathing") | 12 | P0.19 | notification LED used by the indicator (Arduino D12 maps to P0.19) |
+| LED (D11 "User") | 11 | P0.15 | **not modelled**; role/colour undocumented |
 | User button | D13 | 13 | |
 
 The P1 uses a XIAO-nRF52840-class pin map; the D-numbered macros in the vendor variant are the
@@ -167,6 +210,49 @@ Source: Heltec schematic and vendor variant definitions.
 | TFT MOSI | 42 | |
 | Status LED | 18 | |
 | User button | 0 | BOOT button |
+
+### 2.5 Status indicators and button feedback
+
+Source: `firmware/boards/board.h` (the shared capability table the board files copy) and the
+per-board pins above. **Status of this behaviour:** unreleased working-tree change on top of
+v0.7.2, awaiting human review. The normative pattern model is
+[indicators.md §3](../design/indicators.md).
+
+| Board | Notification LED | Colour | Other LED | Buzzer | Charge-done sense | Indicator defaults |
+| --- | --- | --- | --- | --- | --- | --- |
+| `t1000e` | P0.03 | red | P0.24 green (defined, kept off; no blue channel, not RGB) | P1.05 enable + P0.25 tone | yes, charge-done P1.04 (CHARGE_DONE) | `ui.sound=0`, `ui.heartbeat=1` |
+| `rak4631_solar` | P1.04 | blue | P1.03 green (not used for notifications) | P0.21 (optional RAK18001) | no | `ui.sound=0`, `ui.heartbeat=0` |
+| `seeed_solar` | P0.19 (D12) | not documented | P0.15 (D11 user LED, not modelled) | none | no | `ui.sound=0`, `ui.heartbeat=0` |
+| `heltec_tracker` | GPIO18 | not documented | none modelled | none | no | `ui.sound=0`, `ui.heartbeat=1` |
+
+Buttons: T1000-E P0.06, RAK4631 P0.09, Seeed Solar P1 D13, Heltec Tracker GPIO0 (BOOT). A short
+press gives `ButtonPress` feedback; the existing 3 s press forces an announce and gives
+`ButtonLongPress` feedback.
+
+* The firmware **cannot create a colour the hardware does not have** and never claims to: each
+  colour channel is a hardware fact, and the shared table selects which channel is the
+  notification LED. Green is not the notification colour: the RAK4631 uses its blue LED (P1.04)
+  and leaves the green one (P1.03) off; the T1000-E's one physical indicator has red (P0.03) and
+  green (P0.24) channels — this firmware uses **red** and keeps green off, and there is no blue
+  channel and no RGB. On the boards whose LED colour is undocumented (Seeed Solar P1, Heltec
+  Tracker) the meaning is carried by blink patterns, never by colour.
+* A board without a notification LED, buzzer or button still compiles and behaves as "no
+  indicator" for that output. Sound is never played without a buzzer and light is never driven
+  without an LED.
+* **Charge-done sense: no** means the board cannot sense the charge-complete status, so it never
+  shows the battery-full pattern. The T1000-E can, via P1.04 (`CHARGE_DONE`: charge complete /
+  battery full); P1.03 (`CHARGE_STA`, actual charging state) is **not modelled** because its
+  polarity is bench-unverified, so the firmware does not claim to detect the start of charging.
+* The T1000-E buzzer is enabled once (P1.05) and then driven as an on/off chirp on the tone line;
+  whether the fitted part is active (audible with a steady level) or passive (needs a PWM tone) is
+  unverified on hardware, so sound is best-effort until hardware QA. The RAK4631 buzzer pin is the
+  optional RAK18001 module. Sound is **off by default on every board** (an opt-in switch until
+  the buzzer is bench-verified) — an owner who fits the module turns it on with `ui.sound=1`;
+  without the module the setting is accepted but silent.
+* `ui.quiet=1` suppresses all light and sound; `ui.led`, `ui.sound` and `ui.heartbeat` disable
+  their output independently. The keys, defaults and the v4 `om_cfg.bin` migration are documented
+  in [firmware/README.md §3.2](../../firmware/README.md) and
+  [COMPANION-API.md §4](../architecture/COMPANION-API.md).
 
 ---
 

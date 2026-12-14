@@ -70,12 +70,12 @@ Arduino core; no Meshtastic application source is used. Pin maps are our own fil
 public hardware documentation and cited in `NOTICE`.
 
 > **Build verification status (honest):** the portable protocol library, the host test suite and
-> the golden-vector replay are compiled and executed locally (see §2). The four hardware
-> environments were **not compiled on this machine**: `pio run -e t1000e` failed while cloning the
-> pinned nRF52 platform fork (`Recv failure: Connection reset by peer` from github.com) before any
-> toolchain download. The CI workflow in `ci/build.yml` builds the full matrix; exact local
-> commands are above. Hardware bring-up (radio init, GNSS baud/ADC calibration, sleep current) is
-> unverified until the first board is flashed — see §9.
+> the golden-vector replay are compiled and executed locally (see §2). All four hardware
+> environments build locally with PlatformIO 6.2.0 (`t1000e`, `rak4631_solar`, `seeed_solar`,
+> `heltec_tracker`); the Heltec target also relies on the in-tree ESP32 variant and HAL
+> enablement present in this working tree. The CI workflow in `ci/build.yml` builds the full
+> matrix; exact local commands are above. Hardware bring-up (radio, GNSS baud/ADC calibration,
+> sleep current) remains unverified for boards that have not been flashed — see §8.1 and §9.
 
 ---
 
@@ -90,7 +90,7 @@ $ ./ci/host_tests.sh
 ==> compiler: zig c++
 ==> running firmware protocol tests
 ...
-51 test case(s), 3639 assertion(s), 0 failure(s)
+64 test case(s), 4140 assertion(s), 0 failure(s)
 RESULT: PASS
 ```
 
@@ -99,7 +99,7 @@ The same suite runs under PlatformIO's native environment (verified locally by p
 
 ```
 $ pio test -e native
-51 test cases: 51 succeeded
+64 test cases: 64 succeeded
 ```
 
 Golden vectors in `protocol/vectors/*.json` are replayed as part of the same run. All seven files
@@ -203,6 +203,87 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ---
 
+## 3.2 Hardware status indicators
+
+> **Status:** unreleased working-tree change on top of **v0.7.2**, awaiting human review. The
+> firmware version string stays `0.7.2`; no tag or release is cut for it.
+
+The firmware drives the board's notification LED and (where fitted) a buzzer from a small
+non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the
+single owner of the notification LED and buzzer; other firmware code requests an event instead of
+driving those pins. Patterns are advanced with caller-injected monotonic milliseconds
+(`update(now_ms)`): no `delay()`, no clock reads, no heap. The normative contract (priority, queue,
+cooldowns, quiet semantics, tests) is [docs/design/indicators.md §3](../docs/design/indicators.md).
+
+| Event | Pattern (on ms / off ms; L = light, S = chirp) |
+| --- | --- |
+| Boot | light held on continuously until another event (no sound) |
+| Ready | 80/120 L+S, 80/0 L |
+| LinkUp | 40/0 L |
+| CompanionConnected | 120/120 L, 120/0 L |
+| DirectMessage | 60/100 L+S, 60/100 L+S, 60/0 L |
+| ChannelMessage | 60/100 L+S, 60/0 L |
+| Delivery | 200/0 L+S |
+| TxDenied | 40/80 L+S, 40/80 L+S, 40/80 L+S, 40/0 L |
+| LowBattery | 200/200 L+S, 200/200 L, 200/0 L |
+| CriticalBattery | 80/120 L+S, 80/120 L+S, 80/120 L, 80/120 L, 80/0 L |
+| ChargeComplete | 60/120 L+S, 60/240 L, 60/0 L (battery full) |
+| ButtonPress | 30/0 L |
+| ButtonLongPress | 80/100 L+S, 80/0 L |
+| Error | 200/200 L+S, 200/200 L, 200/200 L, 200/0 L |
+
+The chirp duration of a step equals its light-on duration. `LinkUp` is the first frame received
+from the radio (a non-empty read; also used for a received announce); `Delivery` is an ACK or a
+replayed store-and-forward envelope; `TxDenied` is a duty-cycle budget drop, a refused TX request
+or a radio TX failure; `ChargeComplete` is the T1000-E's charge-done status (P1.04 `CHARGE_DONE`,
+battery full), not the start of charging.
+Queued patterns play with a **40 ms off gap** between them so two patterns never merge into one
+visible pulse. `Boot` is a **held** light, not a timed pattern. The firmware cannot signal "device
+off": no board has a firmware-controlled power latch and the LED is off when the MCU is off, so
+only device-on is shown.
+
+**Configuration.** Four `ui.*` keys (in the §5 table): `ui.led` (default 1), `ui.sound` (default
+**0 on every board** — sound is opt-in until the buzzer is bench-verified, so solar nodes stay
+muted and RAK18001 sound is opt-in), `ui.quiet` (default 0) and `ui.heartbeat` (default 1 on the
+non-solar T1000-E and Heltec Tracker, 0 on the two solar boards).
+
+**Quiet mode.** `ui.quiet=1` suppresses **all** light and sound — including boot, ready, button and
+error patterns — and clears pending patterns. The boot indication is requested only after the
+persisted configuration is loaded, so a saved `ui.quiet=1` keeps the node dark at boot.
+`ui.led=0` disables light only, `ui.sound=0` disables sound only; quiet overrides both.
+`ui.heartbeat=0` disables only the idle heartbeat (a 10 ms flash every 10 s) and leaves event
+patterns untouched.
+
+**Persistence.** `om_cfg.bin` bumps to **v4**: one UI flags byte (bit0 `ui.led`, bit1 `ui.sound`,
+bit2 `ui.quiet`, bit3 `ui.heartbeat`) after the v3 `mesh.relay` byte and before the CRC32. The
+loader accepts **90-byte v2, 91-byte v3 and 92-byte v4 files** (total file bytes including the
+4-byte CRC32; bodies are 86/87/88 bytes), so v2/v3 configs survive and the UI keys keep their board
+defaults. The in-tree loader never accepted v1; v1 is not claimed.
+
+**Board limits.** The firmware cannot invent a colour the hardware does not have and never claims
+to. The T1000-E has **one physical indicator with two GPIO channels**: green (P0.24) and red
+(P0.03, the channel used for the notification patterns), while green is kept off — there is no
+blue channel and the part is not RGB. RAK4631 uses its **blue** LED (P1.04) and leaves the green
+LED (P1.03) off; the Seeed Solar P1 and Heltec Tracker LED colours are not documented. On those
+boards the meaning is carried by the patterns, never by colour. The T1000-E buzzer is enabled once
+(P1.05) and then driven as an on/off chirp on the tone line (P0.25) — whether the fitted part is
+active (audible with a steady level) or passive (needs a PWM tone) is unverified on hardware, so
+T1000-E sound is best-effort until hardware QA; the RAK4631 buzzer pin is for the optional RAK18001
+and is silent if not fitted. Sound is **off by default on every board** (`ui.sound=0`, opt-in until
+bench-verified). The T1000-E exposes P1.03 (`CHARGE_STA`, actual charging state) but only P1.04
+(`CHARGE_DONE`, charge complete / battery full) is modelled — P1.03 is **not modelled** because its
+polarity is bench-unverified. Boards with no charge-done sense never show the battery-full pattern,
+and a board without the hardware compiles and behaves as "no indicator". Full pin and default
+matrix: [docs/hardware/boards.md §2.5](../docs/hardware/boards.md).
+
+**No wire, dependency or vector change.** There is no OMP/1 wire change, no new dependency, no
+`PROTO_VERSION` bump and no `protocol/vectors/` or protocol-spec edit. The companion `Config`
+message is unchanged (generic CBOR entries array); the firmware's internal Config decode capacity
+is raised 12 → 15 so a response can carry the implemented 15-key set. User-facing wording lives in
+the help topic [Lights, sounds and button feedback](../content/help/hardware-indicators.md).
+
+---
+
 ## 4. Protocol library notes
 
 * **Frame codec exactly per PROTOCOL.md §4**: 240-byte MTU, 22-byte header,
@@ -297,6 +378,10 @@ Configuration keys accepted through `ConfigSet` (one key/value per message):
 | `mesh.announce_interval` | seconds ≥300 | default 1800/3600 |
 | `mesh.position_sharing` | `0`/`1` | GNSS boards only |
 | `gps.enabled` | `0`/`1` | GNSS boards only |
+| `ui.led` | `0`/`1` | master notification-light enable (default 1) |
+| `ui.sound` | `0`/`1` | buzzer chirps; default `0` on every board — sound is opt-in until bench-verified (§3.2) |
+| `ui.quiet` | `0`/`1` | silent mode: all light and sound off, pending patterns cleared |
+| `ui.heartbeat` | `0`/`1` | idle heartbeat only; off by default on the solar boards |
 
 The default channel (`OM_DEFAULT_CHANNEL_NAME`, default `openmesh-public`) is derived from a
 well-known string and is **public by design**; it makes out-of-the-box mesh testing work. Add a
@@ -344,9 +429,10 @@ select it in `platformio.ini`, add the board to `apps/flasher/boards.json` and `
 
 
 > **Verification status:** the portable protocol core is validated on host against all golden
-> vectors (44 cases / 3 421 assertions) and the native PlatformIO env. The four hardware-target
-> PlatformIO builds need first-article board bring-up (`firmware/boards/pio/`,
-> `firmware/variants/`, SoftDevice linker script) and are marked best-effort in CI; see §9.
+> vectors (64 cases / 4 140 assertions) and the native PlatformIO env. All four hardware-target
+> PlatformIO builds succeed locally (`t1000e`, `rak4631_solar`, `seeed_solar`, `heltec_tracker`);
+> the four-board matrix in CI (`ci/build.yml`) is the required gate. Hardware bring-up remains a
+> board-by-board gate; see §8.1 and §9.
 ## 8.1 First-article bring-up — T1000-E and RAK4631 (2026-11-26/27)
 
 The T1000-E was the first physical board; the RAK4631 WisBlock 4631 followed. Both now compile,
@@ -396,11 +482,12 @@ sleep current and deep sleep, battery calibration, and the other two boards.
 
 These are tracked for v0.1.x/M1 and are worth reading before trusting the firmware in the field.
 
-1. **Hardware builds and first article.** The host library/tests and the T1000-E and RAK4631
-   targets build locally; both boards boot, flash and pass the USB companion + BLE + two-node RF
-   checks on their product images (§8.1). The remaining two board environments (Seeed Solar Node
-   P1, Heltec Wireless Tracker) still need first-article build/boot checks; GNSS bauds, ADC
-   calibration and sleep current need hardware measurement.
+1. **Hardware builds and first article.** The host library/tests and **all four** board
+   environments build locally (`t1000e`, `rak4631_solar`, `seeed_solar`, `heltec_tracker`). The
+   T1000-E and RAK4631 boards boot, flash and pass the USB companion + BLE + two-node RF checks on
+   their product images (§8.1); the other two boards (Seeed Solar Node P1, Heltec Wireless
+   Tracker) still need first-article boot checks; GNSS bauds, ADC calibration and sleep current
+   need hardware measurement.
 2. **Deep sleep missing for trackers.** v0.1 keeps the receiver on continuously and uses light
    sleep only (nRF52: `delay()` + FreeRTOS tickless idle); battery life is therefore days, not
    months. The power table reflects that. The scheduler and `PowerPolicy` already emit low-power
