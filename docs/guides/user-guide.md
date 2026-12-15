@@ -1,6 +1,7 @@
 # OpenMesh user guide
 
-**Status:** current release **v1.0.2** · last updated **2026-12-15**
+**Status:** current release **v1.1.0** ·
+last updated **2026-12-15**
 **Audience:** someone who wants to install OpenMesh, use each feature and know the trade-off before
 they rely on it. Every chapter is short on purpose; the long-form guides and in-app help topics are
 linked at the end of each one.
@@ -8,7 +9,7 @@ linked at the end of each one.
 If you only read one other page, read [What OpenMesh can do](../FEATURES.md) — it is the honest
 capability matrix, including the things OpenMesh does **not** do yet.
 
-> **Before you trust it with anything important.** OpenMesh v1.0.2 is engineering-complete but not
+> **Before you trust it with anything important.** OpenMesh v1.1.0 is engineering-complete but not
 > field-validated and not externally audited. It has no cross-session forward secrecy. Use it
 > alongside a normal messenger, not as your only lifeline.
 
@@ -33,7 +34,7 @@ The fastest supported path on Linux x86_64 or macOS Apple Silicon:
 
 ```sh
 curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/install.sh | sh
-openmesh-bridge --version        # expect the v1.0.2 release
+openmesh-bridge --version        # expect the v1.1.0 release
 ```
 
 The installer verifies the release `SHA256SUMS.txt` before writing anything, installs the binaries
@@ -44,7 +45,7 @@ overwrites your identity or data. Windows users download the `windows-x86_64` `.
 Linux aarch64 and macOS Intel build from source.
 
 **Trade-off:** the one-line installer trusts the released checksums and GitHub. If you need a
-pinned, reproducible version, pass `--version v1.0.2` or build from source. Full platform matrix,
+pinned, reproducible version, pass `--version v1.1.0` or build from source. Full platform matrix,
 `--system`/`--service` and Docker notes: [install guide](../INSTALL.md).
 
 **Next step:** [try demo mode](#2-demo-mode-without-hardware).
@@ -168,26 +169,54 @@ such as `om://<64-hex-site-key>/about`, and press **Open**. Saved pages open wit
 **Sites** tab lists what this device already has. **Discover** shows unverified catalog hints —
 choose **Open** to fetch and verify one; a hint alone never makes a page "checked".
 
-Author and publish from the CLI:
+If the page or site is not cached, the web reader shows **Fetch over radio**: pick a known node
+and press the button. It asks that peer for the signed manifest and page over the mesh (20 s
+timeout), then verifies and saves the result; nothing is fetched until you press it. The CLI has
+the equivalent command, and the Android app fetches explicitly when you press **Open** for an
+uncached `om://` address (see [Android](#12-android)).
+
+In v1.1.0, a valid `om://` address in a web direct or channel message
+renders as an explicit **Open in Pages** button with a confirmation dialog; it never fetches
+automatically. Android and the CLI still use copy-and-paste.
+
+Author, fetch and publish from the CLI:
 
 ```sh
 openmesh-cli pages validate content/pages/fixtures/text-site
 openmesh-cli pages pack content/pages/fixtures/text-site --out /tmp/site.ompb --profile MEDIUM_FAST --region EU868
 openmesh-cli pages publish /tmp/site.ompb --yes
 openmesh-cli pages browse om://<site-key>/index
-openmesh-cli pages serve content/pages/fixtures/text-site   # loopback authoring preview
-openmesh-cli pages catalog list                              # unverified public hints
+openmesh-cli pages fetch om://<site-key>/index --peer <node-id>   # explicit flow-C pull, then render
+openmesh-cli pages serve content/pages/fixtures/text-site        # loopback authoring preview
+openmesh-cli pages catalog list                                  # unverified public hints
 ```
 
 Publishing asks a running bridge to sign with its node identity; the seed never leaves the bridge.
-Images are supported in v0.9+ bundles and load only after an explicit tap. **Mirroring** (fetching a
-configured public HTTPS page into a labelled, text-only copy) is opt-in and off by default; on
-`main` for the next release it still awaits external review and is not in v1.0.2.
+Images are supported in v0.9+ bundles and load only after an explicit tap. **Mirroring** (fetching
+configured public HTTPS pages into a labelled, text-only copy) is implemented in v1.1.0 for the
+next release but is **off by default** (`enabled=false`), one mirror site with up to four pages,
+and in v1.1.0. An operator opts in through the CLI or the authenticated REST routes; leave it
+off until the external security review signs off:
 
-**Trade-off:** pages cannot run JavaScript, forms or remote images; Android can render bundled
-examples but has no mesh page pipeline yet, so real publishing and uncached reads are web/CLI.
-Page airtime is a computed estimate until the field report exists. **Next step:**
-[pages guide](pages.md) · [help: pages and sites](../../content/help/pages.md).
+```sh
+openmesh-cli pages mirror status
+openmesh-cli pages mirror add --id local-news \
+  --source-url https://example.org/news --allow-host example.org \
+  --operator "My mesh" --yes      # add --enable only after the review signs off
+openmesh-cli pages mirror refresh local-news --yes
+```
+
+The mirror site is signed with a dedicated mirror key and starts with a visible **Mirrored copy**
+label naming the source host and operator; **Checked** on a mirror proves the mirror key signed
+it, not that the source authorised or still agrees with the copy.
+
+**Trade-off:** pages cannot run JavaScript, forms or remote images. The Android app can fetch,
+cache, verify and show mesh pages plus unverified Public Mesh catalog hints in v1.1.0, but it
+still has no bridge REST client (so no bridge-connected catalog, mirror status or settings), no
+page image fetching or display, no passive page-block ingest or page serving, and peer discovery
+is limited to engine-known nodes with no device QA yet. Page airtime is a computed estimate until
+the field report exists. **Next step:** [pages guide](pages.md) ·
+[help: pages and sites](../../content/help/pages.md).
 
 ## 9. Identity backup and restore
 
@@ -208,7 +237,8 @@ reviewed yet. **Next step:** [restore runbook](../operations/identity-restore.md
 
 ## 10. AI agents and MCP
 
-The bridge ships a 32-tool MCP server over stdio. Print a paste-ready config for your client:
+The bridge ships a 33-tool MCP server over stdio (17 read + 16 write; 32 tools in v1.1.0). Print a
+paste-ready config for your client:
 
 ```sh
 openmesh-bridge mcp                                  # stdio JSON-RPC server
@@ -222,6 +252,11 @@ default; `/mcp` returns 404), keep it on loopback or a tunnel, and use
 `openmesh-cli agent config --transport http --url http://127.0.0.1:8787/mcp`. It is read-only by
 default; writes are audited and attributed to `agent:<name>`. Webhook **gateways** are also opt-in
 and break end-to-end encryption for the bridged leg.
+
+Page and mirror tools added in v1.1.0: `openmesh_pages_catalog` returns unverified Public Mesh
+catalog hints, `openmesh_pages_mirror` reads mirror policy/state metadata, and
+`openmesh_pages_mirror_refresh` requests a refresh only with `"confirm": true`. They do not
+bypass read-only mode or the normal confirm gates.
 
 **Trade-off:** an agent with write access has control of your node. Start read-only, read the
 activity log, and never expose `/mcp` on the public internet. **Next step:**
@@ -256,17 +291,34 @@ USB companion pipe. Install the APK from the release, then follow onboarding (ro
 **Secure my node**) and pair the radio on the Radio screen.
 
 ```sh
-adb install openmesh-v1.0.2-android-debug.apk
+adb install openmesh-v1.1.0-android-debug.apk
 ```
 
 The foreground service keeps the mesh alive; notifications open the right thread. Media, QR
 invites, the map and the offline help corpus are included. The app is sideload-only (no Play
 Store/F-Droid yet).
 
+**Pages on Android (in v1.1.0, in v1.1.0).** Open **Pages**, type an `om://` address
+(or choose **Example site**), and press **Open**. A saved page opens with no radio use. An
+uncached page or site is fetched explicitly over the mesh from a peer the app knows about: it
+asks for the signed manifest and one page block, verifies them with the Rust core, and saves the
+verified bytes on the device. The cache defaults to 64 MiB global, 1 MiB per site and 1,024
+sites with LRU eviction; private/session-only copies are not persisted. The screen also shows
+**Public Mesh catalog hints** with an **UNVERIFIED HINT** badge — choose **Open** to verify one —
+shows mirror provenance from the signed manifest, and has **Clear saved pages** and **Clear
+catalog hints** actions. Failures are typed (no peer, no answer, rate limited, failed check,
+rollback/equivocation, unsupported format) and a saved verified copy stays visible.
+
+Remaining gaps: no bridge REST client (so no bridge-connected catalog, mirror status or
+settings), no page image fetching or display (the asset cache API exists), no passive page-block
+ingest (only explicit fetch plus catalog), no serving of cached pages to other peers, peer
+discovery limited to engine-known nodes, and no device/instrumentation QA yet. Message `om://`
+links are web-only; copy the address.
+
 **Trade-off:** releases carry a debug APK and, unless the owner configures the Android keystore, an
-unsigned release APK; a verified signed release APK is owner-gated. The Pages screen renders bundled
-fixtures with Rust-core verification but there is **no mesh page pipeline** yet. Device/emulator QA is still an owner gate. **Next step:**
-[Android README](../../apps/android/README.md).
+unsigned release APK; a verified signed release APK is owner-gated. Device/emulator QA is still
+an owner gate. **Next step:** [Android README](../../apps/android/README.md) ·
+[help: pages and sites](../../content/help/pages.md).
 
 ## 13. Troubleshooting map
 
@@ -286,7 +338,8 @@ openmesh-cli stats
 | No radio, no nodes, one-way link, weak signal | [troubleshooting §3](troubleshooting.md) · [radio help](../../content/help/radio-and-region.md) |
 | Message stuck on one tick, no offline delivery | [messaging help](../../content/help/messaging.md) · [store-and-forward](#5-messaging-and-channels) |
 | Image/voice too slow or refused | [media help](../../content/help/media.md) · [media tiers](../design/media-tiers.md) |
-| Page will not open or fails its check | [pages guide §8](pages.md) · [pages help](../../content/help/pages.md) |
+| Page will not open, fails its check, or no peer answers | [pages guide §8](pages.md) · [pages help](../../content/help/pages.md) |
+| Page link in a chat, Android pages, or mirror setup | [pages guide](pages.md) · [help: pages](../../content/help/pages.md) · [Android README](../../apps/android/README.md) |
 | Agent 401, MCP 404, gateway silent | [remote operations §9](remote-operations.md) · [MCP reference](../agents/mcp.md) |
 | Backbone peers cannot connect | [backbone deployment](../operations/backbone-deployment.md) · [exposure](backbone-exposure.md) |
 | Lost identity or failed restore | [identity restore](../operations/identity-restore.md) |

@@ -32,9 +32,11 @@ identified by a **site key**.
 1. Open **Pages** in the navigation rail, or press the `om://` button in the top bar.
 2. Type or paste the full address, for example `om://<64-character site key>/about`, and press
    **Open**. You can also pick a site from the catalog. Nothing loads until you do this.
-3. If the page is already saved on this device, it opens immediately with **no radio use**. If it
-   is not saved, the app asks your bridge; a page the bridge already has comes back without using
-   the radio.
+3. If the page is already saved on this device, it opens immediately with **no radio use**. In the
+   web client, if it is not saved, the app asks your bridge; a page the bridge already has comes
+   back without using the radio. If neither has it, the reader offers **Fetch over radio** (see
+   below). On Android, pressing **Open** checks the phone cache first and then explicitly asks a
+   node it knows over the mesh.
 4. A same-site link opens that page; a link to another `om://` site asks for confirmation first and
    stays inside OpenMesh. An external web link is blocked and labelled; mesh pages never open
    websites.
@@ -42,8 +44,36 @@ identified by a **site key**.
    whether it is saved or was fetched a moment ago. The full key and the block details are in **Site
    info** (advanced mode shows more).
 
-Today an `om://` address is copy-and-paste only: clicking a link in a chat message does not open
-the Pages screen yet. Copy the address into the address bar.
+## Fetching a missing page over the radio
+
+A saved page costs no airtime. A page that is not saved yet has to cross the mesh:
+
+* **Web:** open the full address. If your bridge has no copy, the reader shows **Fetch over
+  radio**. Pick a known node that may have it and press the button. Nothing is sent until you do;
+  progress is shown while the bridge asks for the signed page list (manifest) and then the page,
+  waits up to **20 seconds** for an answer, and checks what comes back before showing it.
+* **Android:** type the address on the Pages screen and press **Open**. The app checks its own
+  cache, then asks a node the engine already knows, verifies the answer with its Rust core and
+  saves the page on the phone. The fetch starts only from that **Open** action and never follows
+  links. If no peer answers, choose another known peer from the retry row or wait for an announce.
+* **CLI:** `openmesh-cli pages fetch om://<site-key>/<page> --peer <node-id>`. `pages browse`
+  only reads what the bridge already has; its error points you at `fetch`.
+
+The serving node answers only for public sites it has, from its cache, at most **one request per
+second** and **60 requests per minute per sender**. Private sites are never served. A failed or
+missing answer never replaces a saved copy, and nothing is prefetched, crawled or fetched
+automatically.
+
+## Opening a page from a message
+
+In the web client, a message that contains a full `om://<64-hex-site-key>/<page>` address shows
+that address as an **Open in Pages** button, in direct messages and channels. Pressing it asks you
+to confirm opening the mesh site first; only then does the Pages screen open. It never fetches or
+opens anything on its own, and opening the link costs no airtime until you later choose **Fetch
+over radio**.
+
+Partial or malformed `om://` text and short display keys stay plain text. Android and the CLI do
+not turn message text into links yet: copy the address into the Pages screen or a `pages` command.
 
 ## Discover a site
 
@@ -59,23 +89,26 @@ the Pages screen yet. Copy the address into the address bar.
 5. With no bridge, Discover shows hints already received this session and offers the address bar
    as a way in. If nothing has been announced yet, you can still open an address — a site does not
    have to be discovered to work.
+6. On Android, Public Mesh catalog hints appear on the Pages screen with an **UNVERIFIED HINT**
+   badge. Choose **Open** to verify one; the hint itself is never provenance. The app keeps only
+   hints received on the Public Mesh channel, and **Clear catalog hints** removes them.
 
-## What "checked by the bridge" means
+## What "checked" means
 
-Before the bridge stores a site, it checks the **signature** on the page manifest against the site
-key in the address, then checks a **fingerprint** of every page block against the signed list. A
-saved copy is checked again when it is read. If the signature, the key or a fingerprint does not
-match, nothing from that copy is rendered.
+Before a bridge stores a site, or an Android phone renders one, it checks the **signature** on the
+page manifest against the site key in the address, then checks a **fingerprint** of every page
+block against the signed list. A saved copy is checked again when it is read. If the signature,
+the key or a fingerprint does not match, nothing from that copy is rendered.
 
 **Checked** therefore means: *this content was signed by this site key and every page matched its
 hash*. It does **not** mean the content is true, safe or official. A key proves authorship, not
 good intentions. Compare the short key with the site owner if it matters — the full key is in
 **Site info**, and only the full form is accepted in an address.
 
-Version rules are also enforced. A bridge will not silently replace your saved copy with an older
-version (a rollback), and if a site publishes two different manifests with the same version number
-it refuses both rather than choose one. The "site says updated …" date is the author's claim, not a
-timestamp the network verified.
+Version rules are also enforced. A bridge or phone will not silently replace your saved copy with
+an older version (a rollback), and if a site publishes two different manifests with the same
+version number it refuses both rather than choose one. The "site says updated …" date is the
+author's claim, not a timestamp the network verified.
 
 ## Mirrored pages (opt-in, off by default)
 
@@ -91,11 +124,12 @@ host and the mirror operator as visible provenance.
 * **"Checked" on a mirror means signed by the mirror key** and every block hash matched. It does
   **not** mean the source is official, correct, current or safe. The source may have changed or
   disappeared, so a mirror can be out of date; the operator controls when it is refreshed.
-* **It is off by default.** The operator must enable mirroring and list the exact HTTPS URLs; there
-  is no crawl, no link following and no reader-triggered fetch. It is limited to one mirror site and
-  at most four pages, text only (no images, JavaScript, forms, CSS or SVG), with quotas and a
-  takedown/purge path.
-* **It is not in v1.0.2.** Mirroring is landing on `main` for the next release behind
+* **It is off by default.** A bridge operator must enable mirroring and list the exact HTTPS URLs,
+  using `openmesh-cli pages mirror status|add|remove|refresh` or the authenticated
+  `/api/pages/mirror*` routes; readers cannot turn it on. There is no crawl, no link following and
+  no reader-triggered fetch. It is limited to one mirror site and at most four pages, text only
+  (no images, JavaScript, forms, CSS or SVG), with quotas and a takedown/purge path.
+* **It is not in v1.0.2.** Mirroring is implemented on `main` for the next release behind
   `enabled=false`; it stays off until an external security review signs off. A mirror is not a
   general web proxy, a search engine or a guarantee that a copy cached by someone else disappears
   when the operator removes it.
@@ -213,26 +247,28 @@ public sites it actually has, at most **one request per second per sender** and 
 minute per sender**; the requester times out after **20 s**. Private sites are never served. Flow-C
 control messages are hidden from chat.
 
-Today this pull is a bridge-API operation. The web reader shows sites the bridge already has; it
-does not send the fetch request, and a chat link does not trigger one. The CLI `pages browse` also
-reads only cached pages.
+On `main` for the next release, the web reader's **Fetch over radio**, the CLI `pages fetch` and
+the Android app start this pull explicitly; a message `om://` link only opens Pages after
+confirmation and never fetches by itself. The MCP `openmesh_pages_get` tool still reads cached
+pages only, and `openmesh_pages_catalog` returns unverified hints.
 
 ### Troubleshooting
 
 | What you see | Likely cause | What to do |
 | --- | --- | --- |
-| "This bridge has no saved copy of …" | The site was never published to this bridge, or the bridge lost its copy | Check the full 64-character address; ask the owner to publish it to your bridge or open it where it is already cached. The web reader does not pull from a peer by itself. |
+| "This bridge has no saved copy of …" | The site was never published to this bridge, or the bridge lost its copy | Check the full 64-character address; press **Fetch over radio** with a known peer (web) or run `openmesh-cli pages fetch <address> --peer <node-id>`, then try again. |
 | "This site's content failed its security check" | Signature, site key or block hash did not match; the copy was refused | Keep any saved copy shown below; ask the owner to re-publish and repack. Do not trust text from the failed copy. |
 | "The copy you have is newer" | The node offered an older manifest version (rollback) | Keep the saved copy; ask the owner to publish a higher version. |
 | "Two versions with the same number" | Same-version equivocation; the bridge refused both | Keep the saved copy and ask the owner to publish a clearly higher version. |
 | "This page uses a block this app does not support" | The page has a newer block type | The rest of the page still works; update the OpenMesh app to read the new part. |
 | "This page needs a newer version of OpenMesh" | The document's format version is newer than the reader | Update the app; the page is not rendered partially. |
-| "This page is not saved yet" or "block_missing" | Neither the device nor the bridge has the page bytes | Reconnect the bridge, open it where it is cached, or ask the owner to publish it to your bridge. |
+| "This page is not saved yet" or "block_missing" | Neither the device nor the bridge has the page bytes | Reconnect the bridge, use **Fetch over radio** with a known peer (or `pages fetch`), or ask the owner to publish it to your bridge. |
+| "No peer can be asked for this site" / "No answer from this peer" (Android) | No node the engine knows is online, or the chosen peer does not have the page | Wait for an announce, choose another known peer from the retry row, or open it where it is cached. A saved verified copy stays visible. |
 | "This bridge cannot serve mesh sites yet" | Bridge is older than the pages feature (v0.8) or it is absent | Update the bridge, then retry. |
 | "No space" / quota or eviction messages | Page store is at its global or per-site quota | Clear the bridge cache with `pages cache clear --yes`; raise `pages.max_bytes`/`pages.per_site_bytes` in the config API if the disk allows. |
 | `pages pack` says the bridge authoring key is unavailable | No bridge is reachable at `--api`/`--token`, or the token is wrong | Start the bridge, then retry `pages pack` with the correct `--api` and token. Production signing uses the bridge identity; never put a real seed in `site.json`. |
 | An image is only a placeholder | The image block is not loaded until you tap **Load image**; the bridge may not have the bytes cached | Tap **Load image**; if the bridge cannot serve it, the page text and links still work. The placeholder costs no airtime. |
-| A link in a chat message will not open Pages | There is no message-to-`om://` link integration yet | Copy the address into the Pages address bar. |
+| A link in an Android or CLI chat message will not open Pages | Message links are web-only on `main` | Copy the address into the Pages address bar or a `pages` command. In the web client the link is an explicit **Open in Pages** button with a confirmation dialog. |
 
 ## Related topics
 

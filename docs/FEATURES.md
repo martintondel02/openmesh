@@ -1,25 +1,29 @@
-# What OpenMesh can do — capability matrix (v1.0.2)
+# What OpenMesh can do — capability matrix (v1.1.0)
 
-**Status:** current tagged release **v1.0.2** · last updated **2026-12-15**
+**Status:** current tagged release **v1.1.0** · last updated **2026-12-15**
 **Audience:** anyone deciding whether OpenMesh fits their situation, and reviewers checking an
 honest claim. Plain-language walkthroughs live in the [user guide](guides/user-guide.md); the
 in-app versions are the [help topics](../content/help/index.json).
 
-OpenMesh is **engineering-complete at v1.0.2** but **not yet "recommended for real use"**: the
+OpenMesh is **engineering-complete at v1.1.0** but **not yet "recommended for real use"**: the
 real-radio field report, the signed Android release and the external security review are owner
-gates that are still open. This page separates what is shipped from what is opt-in, experimental,
-owner-gated or simply not built. If a claim here is not backed by the repository, treat it as a
-bug in this page, not as a promise.
+gates that are still open. **v1.1.0** adds opt-in OpenWeb mirroring,
+explicit page fetching in the web client and CLI, message links and the Android mesh page
+pipeline. This page separates what is shipped from what is opt-in,
+experimental, owner-gated or simply not built. If a claim here is not backed by the repository,
+treat it as a bug in this page, not as a promise.
 
 ## How to read the status column
 
 | Status | Meaning |
 | --- | --- |
-| **✅ Shipped in v1.0.2** | In the tagged release, exercised by CI/tests, usable today. |
+| **✅ Shipped in v1.1.0** | In the tagged release, exercised by CI/tests, usable today. |
 | **🟡 Opt-in / off by default** | Code is present, but an operator must enable it and understand the trade-off. |
 | **🧪 Experimental / unreviewed** | Implemented and tested by CI, but the crypto/protocol or hardware path has not had external review or field validation. Do not rely on it for safety-critical use. |
 | **🔒 Owner-gated** | The engineering exists; the honest claim is blocked on hardware, a keystore, a review or a signed report. |
 | **🗺️ Not implemented** | Roadmap intent only. No command, flag, endpoint or UI exists today. |
+
+Everything marked ✅ or 🟡 here is in the v1.1.0 tag; the repository `main` carries the same code.
 
 The four reference boards, the bridge, the web client and the Android client are the supported
 surface. A feature that is not listed here should not be assumed.
@@ -28,15 +32,15 @@ surface. A feature that is not listed here should not be assumed.
 
 | Area | Status | Detail |
 | --- | --- | --- |
-| Install & flashing | ✅ shipped in v1.0.2 | [§1](#1-install-and-flashing) |
-| Messaging & channels | ✅ shipped in v1.0.2 | [§2](#2-messaging-and-channels) |
-| Media & tiny voice | ✅ shipped in v1.0.2 | [§3](#3-media-and-tiny-voice) |
-| Position & map | ✅ shipped in v1.0.2 | [§4](#4-position-and-map) |
-| Store-and-forward | ✅ shipped in v1.0.2 (repeaters) | [§5](#5-store-and-forward) |
+| Install & flashing | ✅ shipped in v1.1.0 | [§1](#1-install-and-flashing) |
+| Messaging & channels | ✅ shipped in v1.1.0 | [§2](#2-messaging-and-channels) |
+| Media & tiny voice | ✅ shipped in v1.1.0 | [§3](#3-media-and-tiny-voice) |
+| Position & map | ✅ shipped in v1.1.0 | [§4](#4-position-and-map) |
+| Store-and-forward | ✅ shipped in v1.1.0 (repeaters) | [§5](#5-store-and-forward) |
 | Backbone | ✅ OBB/1; 🟡 OBB/2 opt-in, off by default, unreviewed | [§6](#6-backbone-obb1-and-opt-in-obb2) |
-| OpenWeb pages | ✅ page stack; 🟡 mirroring on `main`, off by default, not in v1.0.2 | [§7](#7-openweb-pages-catalog-deltas-and-images) |
-| AI & MCP | ✅ 32 tools; 🟡 HTTP/gateways opt-in, read-only default | [§8](#8-ai-agents-and-mcp) |
-| Android | ✅ debug/unsigned APK; 🔒 verified signed release; 🗺️ no mesh page pipeline | [§9](#9-android) |
+| OpenWeb pages | ✅ page stack; ✅ in v1.1.0: web/CLI flow-C, message links, catalog MCP; 🟡 mirroring in v1.1.0, off by default | [§7](#7-openweb-pages-catalog-deltas-and-images) |
+| AI & MCP | ✅ 33 tools (17 read + 16 write); 🟡 HTTP/gateways opt-in, read-only default | [§8](#8-ai-agents-and-mcp) |
+| Android | ✅ debug/unsigned APK; 🟡 in v1.1.0: mesh page pipeline (with listed gaps); 🔒 verified signed release | [§9](#9-android) |
 | Desktop & PWA | ✅ web/PWA; 🟡 Tauri shell source-only | [§10](#10-desktop-and-pwa) |
 | Identity & backup | ✅ OMBK1; 🧪 not externally reviewed; 🟡 at-rest key needed | [§11](#11-identity-and-backup) |
 | Security & regulatory | ✅ encryption/legal defaults; 🧪 no audit; 🔒 field/review gates | [§12](#12-security-privacy-and-regulatory-limits) |
@@ -46,21 +50,23 @@ surface. A feature that is not listed here should not be assumed.
 **Works today, without a cloud account:** encrypted direct messages and group channels, ACKs and
 retries, store-and-forward through a repeater, tiny images and Codec2/Opus voice notes, position
 sharing and a live map, signed mesh pages with an offline cache, an authenticated TCP backbone, a
-32-tool MCP surface for AI agents, an Android client and a web/PWA client.
+32-tool MCP surface for AI agents (33 tools in v1.1.0), an Android client and a web/PWA client.
 
 **Works only if you enable it:** the HTTP MCP transport, webhook gateways, multiple backbone
 links, OBB/2 authenticated backbone sessions, the repeater page cache, private-page persistence,
-the regulatory override, and (on `main`, not in v1.0.2) OpenWeb mirroring.
+the regulatory override, and (in v1.1.0) OpenWeb mirroring.
 
 **Does not exist yet:** external audit, cross-session forward secrecy, a real-radio field report,
-a signed-release APK until the owner configures the keystore, OBB/2 by default, an Android mesh
-page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/F-Droid listings.
+a signed-release APK until the owner configures the keystore, OBB/2 by default, mirroring by
+default (implemented opt-in in v1.1.0, off pending external review), an Android bridge REST
+client / page image fetching / passive page serving, WASM apps/feeds/forms, iOS, and Play
+Store/F-Droid listings.
 
 ---
 
 ## 1. Install and flashing
 
-**Status: ✅ shipped in v1.0.2.**
+**Status: ✅ shipped in v1.1.0.**
 
 **What it does**
 
@@ -68,7 +74,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
   manual install (no native installer; run it from PowerShell or Git Bash). The installer
   resolves the latest release (or a pinned version), verifies `SHA256SUMS.txt` before writing
   anything, installs into user paths, and never overwrites an existing data directory or identity.
-* The v1.0.2 release carries the bridge/CLI binaries, the web bundle, an Android APK and per-board
+* The v1.1.0 release carries the bridge/CLI binaries, the web bundle, an Android APK and per-board
   firmware images. It is specifically the patch that fixed firmware packaging after v1.0.1 shipped
   without firmware assets, and it added the flashing guide.
 * Four reference boards share one firmware codebase; the role (client, tracker, repeater,
@@ -93,7 +99,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 2. Messaging and channels
 
-**Status: ✅ shipped in v1.0.2.**
+**Status: ✅ shipped in v1.1.0.**
 
 **What it does**
 
@@ -106,6 +112,9 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
   be compared out of band (TOFU until you do).
 * Composite `(sender, msg_id)` storage keys (schema v2) keep two senders' messages from
   overwriting each other; the bridge migrates older stores on startup.
+* On `main` (in v1.1.0), a valid `om://` address inside a direct or channel message renders
+  in the **web client** as an explicit open-in-Pages button with the existing confirmation modal;
+  it never opens or fetches automatically.
 
 **Limitations**
 
@@ -116,7 +125,8 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 * There is no account recovery and no multi-device identity sync. Your node is your identity.
 * A channel cannot be re-keyed in place; create a new channel when membership changes and you need
   a clean break.
-* A chat link does not open the Pages screen (copy the `om://` address instead).
+* Message-link buttons are web-only in v1.1.0; the Android and CLI clients still require copying
+  the `om://` address into the Pages screen or `pages` command.
 
 **Where the how-to lives:** [user guide §5](guides/user-guide.md#5-messaging-and-channels) ·
 [help: messages](../content/help/messaging.md) · [help: channels](../content/help/channels.md) ·
@@ -124,7 +134,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 3. Media and tiny voice
 
-**Status: ✅ shipped in v1.0.2.**
+**Status: ✅ shipped in v1.1.0.**
 
 **What it does**
 
@@ -157,7 +167,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 4. Position and map
 
-**Status: ✅ shipped in v1.0.2.**
+**Status: ✅ shipped in v1.1.0.**
 
 **What it does**
 
@@ -185,7 +195,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 5. Store-and-forward
 
-**Status: ✅ shipped in v1.0.2 (repeater role).**
+**Status: ✅ shipped in v1.1.0 (repeater role).**
 
 **What it does**
 
@@ -211,7 +221,7 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 6. Backbone (OBB/1 and opt-in OBB/2)
 
-**Status: ✅ OBB/1 shipped in v1.0.2 · 🟡 OBB/2 opt-in, off by default · 🧪 unreviewed.**
+**Status: ✅ OBB/1 shipped in v1.1.0 · 🟡 OBB/2 opt-in, off by default · 🧪 unreviewed.**
 
 **What it does**
 
@@ -245,8 +255,9 @@ page pipeline, mirroring by default, WASM apps/feeds/forms, iOS, and Play Store/
 
 ## 7. OpenWeb pages, catalog, deltas and images
 
-**Status: ✅ shipped in v1.0.2 for the v1.0 page stack · 🟡 mirroring on `main` for the next release,
-off by default · 🧪 mirroring and OBB/2 not externally reviewed.**
+**Status: ✅ shipped in v1.1.0 for the page stack · ✅ in v1.1.0: web/CLI flow-C,
+message links, catalog MCP and the Android mesh page pipeline · 🟡 mirroring in v1.1.0, off by
+default · 🧪 mirroring and OBB/2 not externally reviewed.**
 
 **What it does**
 
@@ -266,17 +277,37 @@ off by default · 🧪 mirroring and OBB/2 not externally reviewed.**
   an image is absent.
 * The **repeater page cache** is opt-in (`pages.cache=1`), with per-board ceilings of 16–64 KiB and
   LRU/quota eviction.
-* **Mirroring (ADR-0019)** is accepted and implemented on `main` for the next release: an operator
-  lists explicit public HTTPS URLs, the bridge fetches and sanitizes them into a separate, labelled
-  text-only OMPage site signed with a dedicated mirror key. It is **off by default**
-  (`enabled=false`), capped at one mirror site and four pages, and cannot be switched on for
-  production until the external security review signs off. It is **not in the v1.0.2 tag**.
+* **Flow-C in the clients (in v1.1.0):** the web reader shows **Fetch over radio** for
+  an uncached site/page with a known-peer selector and `page_fetch_progress` handling; the CLI
+  adds `openmesh-cli pages fetch <om://...> --peer <node-id>`, which triggers the bridge flow-C
+  pull and polls for the verified result. Neither prefetches, crawls or follows links. The MCP
+  `openmesh_pages_catalog` read tool exposes unverified catalog hints; `openmesh_pages_mirror` is
+  read-only and `openmesh_pages_mirror_refresh` is confirm-gated.
+* **Message links (in v1.1.0):** a valid `om://` address in a web direct or channel
+  message becomes an explicit open-in-Pages button with the existing confirmation modal. Nothing
+  is fetched automatically.
+* **Android page pipeline (in v1.1.0):** the Pages screen opens `om://` addresses,
+  checks an on-device cache (64 MiB global / 1 MiB per site / 1,024 sites, LRU, private/session
+  only), explicitly fetches the manifest and one page block over flow C (`OM/page/1 root|block`
+  control requests, 20 s timeout, 1 req/s and 60/min pacing, peer chosen among engine-known
+  nodes), verifies manifest/block/page through the Rust core, shows mirror provenance from the
+  signed manifest and public-mesh catalog hints with an **UNVERIFIED HINT** badge plus an explicit
+  **Open** action, and can clear the page cache and catalog hints. Failure states are typed. No
+  bridge REST client is involved.
+* **Mirroring (ADR-0019)** is accepted and implemented in v1.1.0: an operator
+  lists explicit public HTTPS URLs (CLI `pages mirror status|add|remove|refresh` or the bridge
+  REST routes), the bridge fetches and sanitizes them into a separate, labelled text-only OMPage
+  site signed with a dedicated mirror key. It is **off by default** (`enabled=false`), capped at
+  one mirror site and four pages, and cannot be switched on for production until the external
+  security review signs off. It is **in v1.1.0**.
 
 **Limitations**
 
-* Android can render page fixtures and verify them through the Rust core, but has **no mesh page
-  pipeline** yet: no flow-C ingest, no bridge page store client, no catalog parity.
-* There is no message → `om://` link action; copy the address into the Pages bar.
+* **Android page-pipeline gaps (in v1.1.0):** no bridge REST client, so no bridge-connected
+  catalog, mirror status or settings; no image-tier fetch/render UI (the asset cache API exists);
+  no passive page-block ingest (only explicit fetch plus catalog); no serving of cached pages to
+  other peers; peer discovery limited to engine-known nodes; no device/instrumentation QA yet.
+* Message links are web-only; Android and CLI still copy/paste the `om://` address.
 * Deliberately no JavaScript, WASM, forms, feeds or declarative actions. Those are v1.1 roadmap
   items.
 * Image/asset deltas are not supported; a changed image means republishing the full site.
@@ -295,16 +326,20 @@ off by default · 🧪 mirroring and OBB/2 not externally reviewed.**
 
 ## 8. AI agents and MCP
 
-**Status: ✅ shipped in v1.0.2 · 🟡 HTTP transport and gateways opt-in · 🧪 remote write access is a
-privileged operator choice.**
+**Status: ✅ shipped in v1.1.0 (32 tools) · ✅ 33 tools in v1.1.0 · 🟡 HTTP transport
+and gateways opt-in · 🧪 remote write access is a privileged operator choice.**
 
 **What it does**
 
-* `openmesh-bridge mcp` runs a 32-tool MCP server over stdio for Claude Desktop/Code, Cursor, DSH
+* `openmesh-bridge mcp` runs a 33-tool MCP server over stdio for Claude Desktop/Code, Cursor, DSH
   and other MCP clients. `openmesh-cli agent config` prints a paste-ready JSON config.
-* Read tools cover health, status, nodes, messages, channels, contacts, backbone and help; write
-  tools include send message/channel message, share position, create/join/retry/mark-read,
-  config changes, confirm-gated page publish and the two pages read tools.
+* Read tools (17) cover health, status, nodes, messages, channels, contacts, backbone, setup,
+  activity, help, pages and mirror; write tools (16) include send message/channel message, share
+  position, create/join/retry/mark-read, config changes, confirm-gated page publish and
+  confirm-gated mirror refresh.
+* Page and mirror reads are `openmesh_pages_get` (cached pages), `openmesh_pages_catalog`
+  (unverified hints, never authority), `openmesh_pages_cache` (quota/eviction metadata) and
+  `openmesh_pages_mirror` (policy/state metadata, no page text or source bodies).
 * Remote MCP over HTTP is opt-in through `<data-dir>/mcp-http.json` (`enabled:false` by default,
   `/mcp` returns 404). It is token-authenticated, **read-only by default**, rate-limited and
   audited.
@@ -324,7 +359,8 @@ privileged operator choice.**
   review the activity log.
 * There is no built-in agent, model or prompt execution in OpenMesh: you bring an MCP client.
 * MCP resources/prompts are not a substitute for the docs; the tool catalog is owned by
-  [`docs/agents/mcp.md`](agents/mcp.md).
+  [`docs/agents/mcp.md`](agents/mcp.md). The catalog and mirror tools added in v1.1.0 are not in
+  the v1.1.0 tag.
 
 **Where the how-to lives:** [user guide §10](guides/user-guide.md#10-ai-agents-and-mcp) ·
 [MCP reference](agents/mcp.md) · [prompt pack](agents/prompts.md) ·
@@ -333,8 +369,9 @@ privileged operator choice.**
 
 ## 9. Android
 
-**Status: ✅ shipped (debug APK, plus an unsigned release APK unless the keystore is configured) ·
-🔒 verified signed release APK owner-gated · 🗺️ mesh page pipeline not implemented.**
+**Status: ✅ shipped standalone client (debug APK, plus an unsigned release APK unless the
+keystore is configured) · ✅ in v1.1.0: mesh page pipeline (with listed gaps) ·
+🔒 verified signed release APK owner-gated.**
 
 **What it does**
 
@@ -344,18 +381,28 @@ privileged operator choice.**
 * Chats, channels, media (gallery/camera images, voice notes), QR invites, map (osmdroid), node
   list, radio screen, onboarding, help corpus, beginner/advanced modes, notifications and identity
   backup warnings.
-* The Pages screen renders the bundled example site and verifies manifests/block hashes through the
-  Rust core.
+* The Pages screen renders the bundled example site and, **in v1.1.0**, the real mesh
+  page pipeline: an address bar for `om://` sites, the on-device cache (64 MiB / 1 MiB per site /
+  1,024 sites, LRU, private/session only), explicit flow-C fetch over the mesh (manifest then one
+  page block; 20 s timeout; 1 req/s and 60/min pacing; peer among engine-known nodes), Rust-core
+  verification of manifest, block and page, mirror provenance from the signed manifest, Public
+  Mesh catalog hints with an **UNVERIFIED HINT** badge and explicit **Open**, cache/catalog clear
+  and typed failure states.
 
 **Limitations**
 
-* **No mesh page pipeline**: pages are fixture-only; the app does not fetch a site over the radio,
-  read the bridge's page store or use the public catalog yet.
+* **Android page-pipeline gaps** (in v1.1.0): no bridge REST client, so no
+  bridge-connected catalog, mirror status or settings; no image-tier fetch/render UI (the asset
+  cache API exists); no passive page-block ingest (only explicit fetch plus catalog); no serving
+  of cached pages to other peers; peer discovery limited to engine-known nodes; no
+  device/instrumentation QA yet.
+* Message `om://` links are web-only; Android still copies/pastes the address.
 * CI produces a debug APK and, unless the owner configures the Android keystore secrets, an unsigned
   release APK. A **verified signed** release APK is an owner gate.
 * No Play Store or F-Droid listing; sideload only.
 * High-tier voice uses AAC/MP4 on platforms without OGG/Opus support.
 * JVM tests run in CI; device/emulator instrumentation and hardware QA are still owner gates.
+* The Android page pipeline is in v1.1.0 and has no device QA yet.
 * No iOS app anywhere in the tree.
 
 **Where the how-to lives:** [user guide §12](guides/user-guide.md#12-android) ·
@@ -364,7 +411,7 @@ privileged operator choice.**
 
 ## 10. Desktop and PWA
 
-**Status: ✅ web/PWA shipped in v1.0.2 · 🟡 Tauri desktop shell source-only.**
+**Status: ✅ web/PWA shipped in v1.1.0 · 🟡 Tauri desktop shell source-only.**
 
 **What it does**
 
@@ -388,7 +435,7 @@ privileged operator choice.**
 
 ## 11. Identity and backup
 
-**Status: ✅ OMBK1 shipped in v1.0.2 · 🧪 format/crypto not externally reviewed · 🟡 at-rest
+**Status: ✅ OMBK1 shipped in v1.1.0 · 🧪 format/crypto not externally reviewed · 🟡 at-rest
 encryption needs an operator key.**
 
 **What it does**
@@ -478,9 +525,9 @@ is not a hidden toggle.
 | **Real-radio field report** | No dated measured range/profile/duty, media round-trip or power report from physical boards. All airtime numbers are model estimates. | [field QA plan](operations/field-qa.md) · [ROADMAP §4.4](ROADMAP.md) |
 | **Signed release APK** | Releases carry a debug APK (and an unsigned release APK unless the keystore is configured); a verified signed release APK requires the owner's keystore secrets. | [ROADMAP §4.4](ROADMAP.md) · [apps/android/README.md](../apps/android/README.md) |
 | **OBB/2 by default** | OBB/2 is implemented behind `protocol: "v2"` or `"auto"`, but the default is `v1` until external review. | [ADR 0016](adr/0016-obb-2-trust-model.md) · [BACKBONE.md](architecture/BACKBONE.md) |
-| **Android mesh page pipeline** | Android renders bundled fixtures with Rust-core verification, but does not fetch/ingest pages over the mesh, read the bridge page store or show the catalog. | [ROADMAP §4.4 v1.1](ROADMAP.md) · [pages guide](guides/pages.md) |
-| **OpenWeb mirroring by default** | Mirroring is opt-in and `enabled=false`; it is implemented on `main` for the next release and needs the external review before activation. It is not in v1.0.2. | [ADR 0019](adr/0019-openweb-mirroring.md) · [mirroring contract](design/pages-mirroring.md) |
-| **Mirrored images, JS sites, crawling** | Mirroring is text-only, one mirror site, up to four explicit HTTPS pages, no link following, no public mirror directory, no remote takedown. | [ADR 0019](adr/0019-openweb-mirroring.md) |
+| **Android bridge REST client, page images and page serving** | The Android page pipeline in v1.1.0 can fetch over flow C, cache, list Public Mesh catalog hints and verify. It still has no bridge REST client (no bridge-connected catalog/mirror/settings), no page image fetch/render UI, no passive page-block ingest, no serving of cached pages to peers, and peer discovery only among engine-known nodes. | [ROADMAP §4.4 v1.1](ROADMAP.md) · [pages guide](guides/pages.md) · [Android README](../apps/android/README.md) |
+| **OpenWeb mirroring by default** | Mirroring is implemented in v1.1.0, opt-in and `enabled=false`, and needs the external review before activation or a default change. It ships in v1.1.0, off by default.  | [ADR 0019](adr/0019-openweb-mirroring.md) · [mirroring contract](design/pages-mirroring.md) |
+| **Mirrored images, JS sites, crawling** | Mirroring is text-only, one mirror site, up to four explicit HTTPS pages, no link following, no public mirror directory, no remote takedown. It ships in v1.1.0, off by default.  | [ADR 0019](adr/0019-openweb-mirroring.md) |
 | **WASM apps, feeds, forms, declarative actions** | Pages are static declarative documents. No executable app bundles, no forms, no feed subscriptions. | v1.1 in [ROADMAP §4.4](ROADMAP.md); ADR-0020 planned |
 | **iOS client** | No iOS app, no App Store build, no shared Swift package. | [ROADMAP §5](ROADMAP.md) |
 | **Play Store / F-Droid** | Android is sideload-only; no store listing or F-Droid metadata. | [ROADMAP §4.4](ROADMAP.md) |
@@ -490,9 +537,10 @@ is not a hidden toggle.
 
 ## Where the numbers come from
 
-* **683 Rust tests · 607 web tests · 274 Android JVM test methods · 75 firmware host cases
-  (4,463 assertions) · 20 help topics · 32 MCP tools** are the counts verified at the v1.0.2 tag
-  and repeated in the [README](../README.md) and [ROADMAP](ROADMAP.md). They are test-count
+* **691 Rust tests · 626 web tests · 301 Android JVM test methods · 75 firmware host cases
+  (4,463 assertions) · 20 help topics · 33 MCP tools** are the counts recorded for the v1.1.0 tag
+  and repeated in the [README](../README.md). The v1.0.2 tag had **683 Rust · 607 web · 274
+  Android · 75 firmware · 20 help topics · 32 MCP tools**. They are test-count
   bookkeeping, not coverage or quality scores.
 * Airtime, first-paint and media sizes are **computed estimates** from the protocol/airtime model
   unless a line says "measured". The only measured numbers on this page are the checked-in delta

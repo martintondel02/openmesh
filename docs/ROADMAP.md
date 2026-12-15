@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v1.0.2** · last updated **2026-12-15**
+**Status:** living document · current release **v1.1.0** · last updated **2026-12-15**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -50,25 +50,24 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v1.0.0](https://github.com/martintondel02/openmesh/releases/tag/v1.0.0) | 2026-12-15 | **v1.0 engineering gates (owner QA/review pending)** | Composite `(sender,msg_id)` keys end to end, opt-in OBB/2 mutual-auth backbone flag, Android + firmware data-safety hardening, identity backup/restore, Playwright e2e in CI, Vite 8, release automation |
 | [v1.0.1](https://github.com/martintondel02/openmesh/releases/tag/v1.0.1) | 2026-12-15 | **Flash-artifact patch (incomplete release)** | Intended to publish per-board flash images; the CI packaging step failed before producing them, so v1.0.1 has no firmware assets — use v1.0.2 |
 | [v1.0.2](https://github.com/martintondel02/openmesh/releases/tag/v1.0.2) | 2026-12-15 | **Working flash artifacts + flashing guide** | Fixes the packaging step; publishes `openmesh-<board>.uf2`, the merged Heltec image, DFU zips and `.sha256` sidecars; web flasher/CLI follow the latest release; adds the end-to-end flashing guide |
+| [v1.1.0](https://github.com/martintondel02/openmesh/releases/tag/v1.1.0) | 2026-12-15 | **OpenWeb completion + docs overhaul** | Opt-in off-by-default OpenWeb mirroring (ADR-0019), Android mesh page pipeline (flow-C fetch, verified cache, catalog hints), web/CLI flow-C, message→`om://` links, catalog MCP tool (33 tools), FEATURES overview + user guide + field-QA plan + security-review packet |
 
-**Today:** v1.0.2 is the current tagged release, shipped from `main` — a patch on the **v1.0
-engineering-complete** release that publishes the per-board flash artefacts and adds the flashing
-guide (the previous patch shipped without the images because its CI packaging step failed; this release fixes it).
-That engineering release is not yet a "recommended for real use" field release: all
-agent-implementable v1.0 gates are in, while the owner-only gates are explicitly outstanding. On
-top of v0.9 "Pages at speed" (deltas, image tiers, catalog/discovery, repeater cache, Android
-renderer parity, `pages serve`, Playwright), v1.0 adds composite `(sender, msg_id)` keys end to end
-(bridge schema v2 migration plus engine/FFI step 2), opt-in OBB/2 mutual-auth backbone sessions
-behind a default-off `protocol` flag, the Android and firmware ADR-0017 data-safety work,
-passphrase-encrypted identity backup/restore, Vite 8, and release automation with a version checker
-and runbook. The tree carries **683 Rust tests**, **607 web tests**, **274 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical
-since v0.5 and OMP/1 has no wire change. **Owner-gated, not claimed complete:** real-radio field QA
-(the first-load target is still a computed ≤ 15 s estimate, not a measurement), signed-APK
-keystore secrets, external crypto/security review of OBB/2 and the identity-backup format,
-ADR-0015/0016 owner acceptance (accepted 2026-12-15; ADR-0016 activation still waits on external
-review), ADR-0017 device/hardware QA, ADR-0019 external security review for mirroring (accepted
-and implemented, off by default), and the delta-envelope metric (settled 2026-12-15: changed
-content 100–800 B inside a ≈1 KiB signed envelope).
+**Today:** v1.1.0 is the current tagged release, shipped from `main`. It completes the OpenWeb
+arc on top of the **v1.0 engineering-complete** release (composite `(sender, msg_id)` keys end to
+end, opt-in OBB/2 behind a default-off flag, Android/firmware ADR-0017 data safety,
+passphrase-encrypted identity backup/restore, Vite 8, release automation) and the v0.8–v0.9 Pages
+stack. v1.1.0 adds **OpenWeb mirroring** (ADR-0019 accepted 2026-12-15; opt-in, off by default
+until external review), the **Android mesh page pipeline** (flow-C fetch, verified on-device
+cache, catalog hints), web/CLI-initiated flow-C pulls, message → `om://` links, the catalog MCP
+tool (33 tools total), and a user-facing documentation overhaul: [FEATURES](FEATURES.md),
+[user guide](guides/user-guide.md), [flashing guide](guides/flashing.md),
+[field-QA plan](operations/field-qa.md) and
+[security-review packet](operations/security-review-packet.md). The tree carries **691 Rust tests**, **626 web tests**, **301 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change.
+**Owner-gated, not claimed complete:** real-radio field QA, signed-APK keystore secrets, external
+crypto/security review of OBB/2, the identity-backup format and the mirroring fetch/sanitizer,
+ADR-0017 device/hardware QA, and mirroring activation (off by default). Owner decisions recorded
+2026-12-15: ADR-0019 and ADR-0015 accepted, ADR-0016 design accepted with OBB/2 still default-off,
+delta metric settled as 100–800 B changed content inside a ≈1 KiB signed envelope.
 
 ---
 
@@ -211,7 +210,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   - [ ] external crypto/security review findings triaged and fixed — **owner/external review**;
     this also gates flipping OBB/2's default and the ADR-0015/0016/0019 acceptances.
 
-#### v1.1 — OpenWeb completion + Apps & interop *(in progress)*
+#### v1.1 — OpenWeb completion + Apps & interop *(OpenWeb completion shipped in v1.1.0, 2026-12-15; Apps & interop next)*
 
 - **OpenWeb completion (agent-doable):** OpenWeb mirroring is accepted
   ([ADR-0019](adr/0019-openweb-mirroring.md), all recommended defaults confirmed 2026-12-15) and is
@@ -219,9 +218,11 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   the deterministic `omp-mirror-html/1` sanitizer, a dedicated mirror key, signed provenance,
   refresh/versioning/takedown, REST + CLI + web labels, and an MCP read tool. Android gets the real
   page pipeline over the mesh (flow-C client, page-resource ingest, verified on-device cache,
-  catalog parity) so pages work beyond the bundled fixture. Remaining small gaps: web/CLI/MCP-
-  initiated flow-C pulls, message → `om://` link action, image/asset deltas, MCP catalog read tool.
-- **Apps & interop:** feeds, forms and declarative actions; optional **signed WASM app bundles**
+  catalog parity) so pages work beyond the bundled fixture. Shipped in v1.1.0: mirroring
+  (off by default), Android mesh fetch/cache/catalog, web/CLI flow-C, message → `om://` links,
+  `openmesh_pages_catalog` (33 tools). Still open: image/asset deltas, Android bridge REST client,
+  page images on Android, passive page serving, and external review of mirroring.
+- **Apps & interop (next):** feeds, forms and declarative actions; optional **signed WASM app bundles**
   with a capability-scoped sandbox (opt-in, high-bandwidth links only); NomadNet/Micron importer;
   direct Matrix/email connectors on top of the gateway framework; richer charts/tables.
 - Exit criteria: an interactive checklist/board app works offline-first from a cached bundle; WASM
@@ -242,15 +243,16 @@ flowchart LR
   deps --> hard["v0.7.2 hardening + Public Mesh ✓"]
   hard --> p8["v0.8 Pages MVP ✓"]
   p8 --> p9["v0.9 Pages at speed ✓"]
-  p9 --> f10["v1.0 Field-ready"]
-  f10 --> a11["v1.1 Apps & interop"]
-  a11 --> later["OMP/2 · interop · ecosystem"]
+  p9 --> f10["v1.0 Field-ready ✓"]
+  f10 --> a11["v1.1 OpenWeb complete ✓"]
+  a11 --> i12["v1.2 Apps & interop"]
+  i12 --> later["OMP/2 · interop · ecosystem"]
   classDef done fill:#0b1420,stroke:#34d399,color:#e2e8f0
   classDef next fill:#0f1a26,stroke:#38bdf8,color:#e2e8f0
   classDef future fill:#0a121c,stroke:#64748b,color:#cbd5e1
-  class core,bb,ai,andr,reg,media,ops,deps,hard,p8,p9 done
-  class f10 next
-  class f10,a11,later future
+  class core,bb,ai,andr,reg,media,ops,deps,hard,p8,p9,f10,a11 done
+  class i12 next
+  class i12,later future
 ```
 
 ---

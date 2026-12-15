@@ -1,6 +1,7 @@
 # OpenWeb pages: author, publish and operate sites
 
-Operator and author guide for the **v0.9 Pages MVP** (released in v0.9.0 and carried into v1.0.x).
+Operator and author guide for the **OMPage v1 page stack** (released in v0.9.0 and carried through
+v1.0.x), plus the flow-C, message-link and mirroring surfaces in v1.1.0 for v1.1.0.
 It covers the OMPage v1 authoring format, the `openmesh-cli pages` commands, the airtime and size
 budget, the bridge page store and its quotas, explicit flow-C pulls, private-page policy and the
 known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path, and
@@ -28,9 +29,9 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 
 ---
 
-## 1. What v0.9 includes — and what it does not
+## 1. What the page stack includes — and what it does not
 
-**Shipped in v0.9.0:**
+**Shipped in v1.1.0 (carried from v0.9.0):**
 
 * OMPage v1 types, strict limits, canonical CBOR, SHA-256 block ids and Ed25519-signed manifests in
   `openmesh-core`, replayed by the checked-in golden page fixtures.
@@ -54,20 +55,41 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 * Web Pages screen: `om://` address bar, Discover/Sites tabs, device cache, provenance labels, the
   bundled demo example and a native OMPage renderer with explicit image loading.
 * Playwright end-to-end coverage of the demo, chat, Pages, help and mobile flows.
-* MCP read tools `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated write tool
-  `openmesh_pages_publish` (see [the MCP reference](../agents/mcp.md) for the current table).
+* MCP read tools `openmesh_pages_get` and `openmesh_pages_cache`, and confirm-gated write tool
+  `openmesh_pages_publish` (32 MCP tools in v1.1.0; see [the MCP reference](../agents/mcp.md)
+  for the current table).
+
+**New in v1.1.0:**
+
+* Web **Fetch over radio** for an uncached site/page, with a known-peer selector and
+  `page_fetch_progress` handling; it starts only when the user presses the button.
+* CLI `pages fetch <om://...> --peer <node-id>`, which sends the explicit flow-C request through
+  the bridge, polls for the verified result and renders it; `pages browse` error copy points at it.
+* Web message links: a valid `om://` address in a direct or channel message renders as an explicit
+  **Open in Pages** button with the existing confirmation modal; no auto-fetch.
+* Android mesh page pipeline: `om://` address bar; on-device cache (64 MiB global / 1 MiB per
+  site / 1,024 sites, LRU, private/session only); explicit flow-C fetch (manifest then one block,
+  20 s timeout, 1 req/s and 60/min pacing, peer among engine-known nodes); Rust-core verification
+  of manifest/block/page; mirror provenance from the signed manifest; Public Mesh catalog hints
+  with **UNVERIFIED HINT** + explicit **Open**; cache/catalog clear and typed failures.
+* OpenWeb mirroring (accepted ADR-0019): CLI `pages mirror status|add|remove|refresh` and bridge
+  REST routes, off by default (`enabled=false`), one mirror site with up to four labelled,
+  text-only pages signed by a dedicated mirror key.
+* MCP `openmesh_pages_catalog` (read-only unverified hints), `openmesh_pages_mirror` (read-only)
+  and confirm-gated `openmesh_pages_mirror_refresh`; the server now has 33 tools.
 
 **Not yet — do not promise these:**
 
 | Gap | Current state |
 | --- | --- |
-| Opening an `om://` link from a chat message | **No message-to-Pages integration yet.** Copy the address into the Pages bar. |
-| Web/CLI-initiated flow C | The bridge API supports explicit pulls; the web reader and `pages browse` still read cached copies and do not start pulls. |
-| Android bridge client and page ingest | **Not yet.** Android renders the bundled fixtures with Rust-verified provenance, but has no bridge REST/WS page client and does not ingest page resources from the mesh. |
-| Android image tiers, catalog and rollback cache | Not yet; the renderer shows image placeholders and no discovery list. |
+| Opening an `om://` link from an Android or CLI message | The **web** client renders explicit open-in-Pages buttons with a confirmation modal; Android and CLI still copy/paste the address. |
+| Android bridge REST client | Not yet: no bridge-connected catalog, mirror status or settings. The app uses its own engine and Public Mesh catalog hints. |
+| Android image-tier page fetch/render | Not yet; image blocks still show placeholders. The asset cache API exists. |
+| Android passive page-block ingest and page serving | Not yet: only explicit flow-C fetch plus catalog hints; the device does not serve cached pages to peers. |
+| Android peer discovery beyond engine-known nodes | Not yet; fetch peers come from nodes the engine already knows. |
+| Android page device/instrumentation QA | Not yet; page tests are JVM unit tests. |
 | Page deltas for image/asset changes | v0.9 deltas are page-level only; publish the full site when assets change. |
-| OpenWeb mirroring (URL → OMPage) | **Accepted (ADR-0019), landing on `main` for the next release.** Opt-in and `enabled=false`, one mirror site with up to four text-only pages, labelled provenance; not in a tagged release and needs the external security review before activation. See the [mirroring contract](../design/pages-mirroring.md). |
-| Catalog MCP read tool and Android parity | Later slice; the bridge/CLI/web catalog surfaces are live. |
+| OpenWeb mirroring activation review | Implemented in v1.1.0, opt-in and off by default; **shipped in v1.1.0** and needs the external security review before activation. See the [mirroring contract](../design/pages-mirroring.md) and [ADR-0019](../adr/0019-openweb-mirroring.md). |
 | Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
 
 ---
@@ -242,14 +264,35 @@ openmesh-cli pages browse <ADDRESS>
 ```
 
 Resolves an `om://` address through the bridge and renders the cached page as text (80 columns),
-with a provenance line. It has **no peer-fetch flag** in v0.8: if the bridge does not have the site
-or page, it says so and suggests opening it from a node/web client that can fetch it explicitly.
+with a provenance line. It reads only cached pages: if the bridge does not have the site or page,
+it says so and points at `openmesh-cli pages fetch <address> --peer <node-id>`.
 
 ```sh
 openmesh-cli pages browse om://9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220
 ```
 
-### 3.5 `pages sites` and `pages cache`
+### 3.5 `pages fetch`
+
+```text
+openmesh-cli pages fetch <ADDRESS> --peer <NODE_ID>
+```
+
+Sends an explicit flow-C request (`?fetch=1&peer=<node-id>`) through the bridge and waits (up to
+25 seconds) while polling plain GETs for the verified manifest and page, then renders the page. A
+bare `om://<site-key>` fetches the manifest first and then its index page. The peer must be a
+known node (announce or contact). The command does not write page bytes itself; the bridge caches
+the verified result. Nothing is fetched automatically and links are not followed.
+
+```sh
+openmesh-cli pages fetch om://<site-key>/index --peer <node-id>
+```
+
+The web reader exposes the same pull as **Fetch over radio** (choose a known peer, press the
+button; progress comes from `page_fetch_progress`). The Android client performs its own explicit
+flow-C fetch through its engine when you open an uncached `om://` address; it does not need the
+bridge REST API.
+
+### 3.6 `pages sites` and `pages cache`
 
 ```text
 openmesh-cli pages sites
@@ -262,7 +305,7 @@ prints the page-store accounting; `cache clear --yes` deletes every cached page 
 the session-private area (the REST equivalent is `DELETE /api/pages/cache` with
 `{"confirm": true}`). Clearing never touches messages, contacts or identity.
 
-### 3.6 `pages serve` — local authoring preview
+### 3.7 `pages serve` — local authoring preview
 
 ```bash
 openmesh-cli pages serve <site-dir> [--port <PORT>] [--profile <PROFILE>] [--region <REGION>]
@@ -275,7 +318,7 @@ static HTML plus `/<page>.json`, `/site.json` and `/manifest.json` for tooling. 
 `default-src 'none'` with no remote references. `--profile/--region` still enforce the attachment
 cap. See `docs/design/pages.md` §10 for the contract row.
 
-### 3.7 `pages catalog` — discovery hints
+### 3.8 `pages catalog` — discovery hints
 
 ```bash
 openmesh-cli pages catalog list [--fresh] [--json]
@@ -293,6 +336,29 @@ and refuses to overwrite; `import`/`announce` validate with the core limits and 
 `/api/pages/catalog/announce` after an explicit confirm; `clear` deletes hints only (sites, pages
 and cache are untouched); `validate --catalog` cross-checks a bundle against a hint and reports
 stale/expired/version mismatches as warnings.
+
+### 3.9 `pages mirror` — opt-in URL mirroring
+
+On `main` for v1.1.0, `pages mirror` inspects and configures the operator mirror
+policy:
+
+```text
+openmesh-cli pages mirror status [--json]
+openmesh-cli pages mirror add --id <ID> --source-url <URL> [--path <page>]
+  [--allow-host <HOST>] [--refresh-s <SECS>] [--operator <LABEL>]
+  [--disabled] [--enable] [--yes]
+openmesh-cli pages mirror remove <ID> [--purge] [--yes]
+openmesh-cli pages mirror refresh [ID] [--yes]
+```
+
+`add` replaces the bridge mirror config with the same policy plus one entry (the exact source host
+must already be allowlisted or be passed with `--allow-host`); nothing is fetched until mirroring
+is enabled. `refresh` asks the bridge for a manual refresh (one per entry per minute and ten per
+rolling hour by default; over budget returns 429). `remove --purge` asks for immediate removal
+instead of a staged takedown courtesy version. Mirroring is **off by default**, is **not in
+v1.1.0**, and needs the external security review before activation. The operator walkthrough is
+in the [user guide §8](user-guide.md#8-openweb-pages-and-catalog); contracts are
+[ADR-0019](../adr/0019-openweb-mirroring.md) and the [mirroring design](../design/pages-mirroring.md).
 
 ---
 
@@ -408,6 +474,11 @@ never included in events or cache reports. WebSocket clients receive `page_site`
 `page_fetch_progress` and `page_cache` events; see
 [WEBSOCKET-API §5.2](../architecture/WEBSOCKET-API.md#52-openweb-page-bundles-v08).
 
+Mirroring adds `GET`/`PUT /api/pages/mirror`, `POST /api/pages/mirror/refresh`,
+`GET /api/pages/mirror/state` and `DELETE /api/pages/mirror/entries/:id` in v1.1.0; these are not
+in the v1.1.0 tag. They are confirm-gated writes and return metadata only (no page text or source
+bodies).
+
 ### 5.3 Clearing and factory reset
 
 * `openmesh-cli pages cache clear --yes`
@@ -445,9 +516,12 @@ following links, no background fetch.
   and flow-C metadata is visible to the participating peers by design. The site key is
   self-authenticating, so a wrong peer is a denial, not a forgery.
 
-The v0.8 **web reader does not send `fetch=1`**, `pages browse` has no fetch flag, and the MCP
-`openmesh_pages_get` tool only reads cached pages. Use the REST routes above when you intentionally
-want to pull from a peer, then read the cached result from the web/CLI/MCP.
+The v1.1.0 web reader does not send `fetch=1`, and `pages browse` has no fetch flag. On `main`
+for v1.1.0, the web reader's **Fetch over radio** action, `pages fetch` and the Android client
+start the same explicit pull; the MCP `openmesh_pages_get` tool still only reads cached pages,
+and `openmesh_pages_catalog` returns unverified hints. None of them auto-fetches, and a message
+`om://` link only opens Pages after confirmation. You can still use the REST routes above
+directly when you intentionally want to pull from a known peer.
 
 ---
 
@@ -480,8 +554,9 @@ factory reset clears the page store, including private data.
 | `publish` returns `409` | Cached version is newer, or two manifests share a version | Bump `site.json` `version`, repack, publish again; keep the cached copy until then. |
 | `publish` returns `413` | Bundle/body over the HTTP limit or the per-site/global quota | Reduce the site; clear the cache; raise `pages.max_bytes`/`pages.per_site_bytes` if disk allows. |
 | `publish` returns `400` | Signature, block hash, manifest limit or address/path problem | Re-run `pages validate`; check `site.json`, page limits and the packer output. |
-| `pages browse` says the site is not cached | CLI has no peer-fetch flag; bridge does not have it | Open the address where it is cached, or use an explicit REST flow-C pull, then browse again. |
-| Web says the bridge has no saved copy | Site not published to this bridge; web does not pull by itself | Publish to the bridge, or pull explicitly through REST and reload the page. |
+| `pages browse` says the site is not cached | The bridge does not have it; `browse` only reads cached pages | Run `openmesh-cli pages fetch <address> --peer <node-id>` (or press **Fetch over radio** in the web reader), then browse again. |
+| Web says the bridge has no saved copy | Site not published to this bridge; nothing is pulled automatically | Publish to the bridge, or use **Fetch over radio** with a known peer and reload. |
+| Android says “No peer can be asked for this site” / “No answer from this peer” | No node the engine knows is online, or the chosen peer does not have the page | Wait for an announce, choose another known peer from the retry row, or open it where it is cached. A saved verified copy stays visible. |
 | Web says "failed its security check" | Signature/site-key/block-hash mismatch; refused | Do not trust the copy; ask the owner to repack/publish. A previously saved copy may still open. |
 | "newer version" / "two versions with the same number" | Rollback or same-version equivocation; bridge refused both | Keep the saved copy; ask for a higher version. |
 | "block cannot be served" / `block_missing` | Manifest cached but the block bytes are absent | Ask the owner to publish the complete bundle; retry when the peer/bridge has it. |
@@ -489,8 +564,8 @@ factory reset clears the page store, including private data.
 | Old bridge, web page blank, or 404 on `/api/pages/*` | Version mismatch between web bundle and bridge | Upgrade both from the same release; pages are additive and require both. |
 | `pages cache` shows evictions | Global/per-site quota or site-count cap reached | Clear the cache; raise the quota; pin only author sites you need. |
 | Image block renders as a placeholder | The image is not loaded until you tap **Load image**; the bridge may not have the block cached, or the page is a v0.8 site with no image assets | The placeholder consumes no airtime. Tap **Load image** when you want it; if the bridge cannot serve it, the page text and links still work. |
-| `om://` link in a chat does nothing | No message-to-Pages integration yet | Copy the full address into the Pages bar. |
-| `pages serve` is unknown | The authoring preview server is not implemented | Publish to a bridge and read from there. |
+| `om://` link in an Android or CLI message does nothing | Message links are web-only in v1.1.0 | Copy the full address into the Pages bar or a `pages` command. In the web client the link is an explicit **Open in Pages** button with a confirmation dialog. |
+| `pages serve` port is already in use | The default preview port (4321) is taken | Pass `--port <PORT>`; `--port 0` picks an ephemeral port. |
 
 ---
 
@@ -498,19 +573,22 @@ factory reset clears the page store, including private data.
 
 | Item | Milestone | Notes |
 | --- | --- | --- |
-| OpenWeb mirroring activation review | next release | [ADR-0019](../adr/0019-openweb-mirroring.md) is **accepted**; the feature is implemented opt-in/off by default and waits for the external security review before activation |
-| Android bridge page client + mesh page ingest | v1.1 | REST/WS reads, page store and rollback cache on device |
-| Android image tiers and catalog parity | v1.1 | Renderer support for image blocks and the Discover list |
+| OpenWeb mirroring activation review | next release | [ADR-0019](../adr/0019-openweb-mirroring.md) is **accepted**; the feature is implemented opt-in/off by default and waits for the external security review before activation or a default change |
+| Android bridge REST client | later | Bridge-connected catalog/mirror/settings; Android today uses its own engine, on-device cache and Public Mesh catalog hints |
+| Android image-tier page fetch/render | later | Renderer support and fetching for image blocks; the asset cache API exists |
+| Android passive page-block ingest and page serving | later | Today only explicit flow-C fetch plus catalog hints; the device does not serve cached pages |
+| Android page device/instrumentation QA | v1.1 release gate | Page tests are JVM unit tests today |
+| Message → `om://` link action on Android/CLI | later | The web client renders explicit open-in-Pages buttons; Android and CLI copy/paste |
 | Deltas for image/asset changes | later | Page-level deltas only in v0.9; full republish for asset changes |
-| Web/CLI-initiated flow C | later | Explicit `?fetch=1&peer=` pulls exist in the bridge API but not in the clients |
-| Message → `om://` link action | later | Copy the address for now |
 | Feeds, forms, declarative actions, signed WASM apps | v1.1 | ADR-0020 (planned); capability sandbox before any code |
 | NomadNet/Micron import | v1.1 | Licence review and mapping to OMPage |
 
 ## 10. Verification notes
 
-The command surface in this guide was checked against the working tree with
-`cargo run -q -p openmesh-cli -- pages <cmd> --help`. The fixture was packed and re-validated with
+The v0.9 command surface in this guide was checked against the working tree with
+`cargo run -q -p openmesh-cli -- pages <cmd> --help`; `pages fetch` and the `pages mirror`
+subcommands were re-checked the same way for this update. No live radio or production data was
+used for the fetch/mirror documentation. The fixture was packed and re-validated with
 the real CLI, and a temporary demo bridge was used to exercise production pack (bridge
 authoring-key/sign), publish, `sites`, `browse` and `cache clear` end to end. No production data,
 real radio or user data directory was touched. REST names, quota constants, rate limits and signing

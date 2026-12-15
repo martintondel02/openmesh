@@ -5,10 +5,13 @@
 > a local bridge daemon with WebSocket/REST/MCP APIs, a React web/PWA client, LoRa firmware, a
 > self-hosted backbone mode for linking distant meshes, and an AI-native agent surface.
 
-OpenMesh v1.0.2. AI-assisted, human-directed; engineering-complete, with owner field QA, a signed
-Android release and an external security review still pending. See AI-POLICY.md. Normative contracts
-live in `docs/architecture/`; user-facing help topics live in `content/help/` and are served by the
-bridge and web UI. Repository: https://github.com/martintondel02/openmesh
+OpenMesh v1.1.0. AI-assisted, human-directed; engineering-complete, with owner field QA, a signed
+Android release and an external security review still pending. v1.1.0 adds
+opt-in OpenWeb mirroring, web/CLI explicit page fetching, message links and the Android mesh page
+pipeline. v1.1.0 records 691 Rust tests, 626 web tests, 301
+Android JVM test methods, 75 firmware host cases and a 33-tool MCP server. See AI-POLICY.md.
+Normative contracts live in `docs/architecture/`; user-facing help topics live in `content/help/`
+and are served by the bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 
 ## Start here
 
@@ -34,7 +37,7 @@ bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 - [AI-NATIVE](https://github.com/martintondel02/openmesh/blob/main/docs/architecture/AI-NATIVE.md): MCP server, tool catalog, activity log, prompt pack, OpenAPI requirements.
 - [UX & help system](https://github.com/martintondel02/openmesh/blob/main/docs/design/ux-help-system.md): beginner/advanced modes, help surfaces, setup presets.
 - [OpenWeb pages (OMPage v1)](https://github.com/martintondel02/openmesh/blob/main/docs/design/pages.md): signed mesh sites, canonical CBOR, block limits, manifest and cache contract.
-- [OpenWeb mirroring](https://github.com/martintondel02/openmesh/blob/main/docs/design/pages-mirroring.md): opt-in URL → sanitized OMPage copies, signed provenance, fetch/sanitizer limits (accepted ADR-0019; external review pending, off by default).
+- [OpenWeb mirroring](https://github.com/martintondel02/openmesh/blob/main/docs/design/pages-mirroring.md): opt-in URL → sanitized OMPage copies, signed provenance, fetch/sanitizer limits (accepted ADR-0019; shipped in v1.1.0, external review pending, off by default).
 - [COMPANION-API](https://github.com/martintondel02/openmesh/blob/main/docs/architecture/COMPANION-API.md): BLE/USB companion protocol for mobile firmware links.
 - [ROADMAP](https://github.com/martintondel02/openmesh/blob/main/docs/ROADMAP.md): milestones and scope; v1.0 is engineering-complete, owner gates remain.
 
@@ -45,7 +48,7 @@ bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 - [Remote operations](https://github.com/martintondel02/openmesh/blob/main/docs/guides/remote-operations.md): opt-in MCP over HTTP, signed webhook gateways, multiple backbone links.
 - [Advanced cookbook](https://github.com/martintondel02/openmesh/blob/main/docs/guides/advanced-cookbook.md): radio tuning, WireGuard backbone, API scripting, MCP automations, backups/migration.
 - [Troubleshooting](https://github.com/martintondel02/openmesh/blob/main/docs/guides/troubleshooting.md): symptom → check → fix, logs, diagnostic commands.
-- [Pages guide](https://github.com/martintondel02/openmesh/blob/main/docs/guides/pages.md): authoring, publishing, catalog, cache, deltas, images and operating mesh sites.
+- [Pages guide](https://github.com/martintondel02/openmesh/blob/main/docs/guides/pages.md): authoring, publishing, catalog, cache, deltas, images, explicit flow-C fetch, message links, mirroring operator pointer and operating mesh sites.
 - [Field QA plan and report template](https://github.com/martintondel02/openmesh/blob/main/docs/operations/field-qa.md): the owner gate for real-radio range/profile/duty, media, store-forward, backbone and power measurements. No field report exists yet.
 - [External security review packet](https://github.com/martintondel02/openmesh/blob/main/docs/operations/security-review-packet.md): OBB/2, OMBK1, at-rest keys, mirroring sanitizer/fetch, API auth/activity log, release integrity, reviewer checklist and blocked claims.
 - [Release runbook](https://github.com/martintondel02/openmesh/blob/main/docs/operations/release.md): owner-only gates, versioning, artefacts, rollback.
@@ -53,7 +56,7 @@ bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 
 ## Agents and automation
 
-- [MCP server reference](https://github.com/martintondel02/openmesh/blob/main/docs/agents/mcp.md): install/config for Claude Desktop/Code, Cursor, DSH and generic clients; env vars; 32-tool catalog; resources/prompts; read-only mode; safety; troubleshooting.
+- [MCP server reference](https://github.com/martintondel02/openmesh/blob/main/docs/agents/mcp.md): install/config for Claude Desktop/Code, Cursor, DSH and generic clients; env vars; 33-tool catalog (17 read + 16 write, including pages catalog/mirror tools); resources/prompts; read-only mode; safety; troubleshooting.
 - [Prompt pack](https://github.com/martintondel02/openmesh/blob/main/docs/agents/prompts.md): copy-paste prompts for troubleshooting, family setup, backup/migration, VPS backbone, API integration, sensor/radio tweaks, daily operations.
 - [Help topic: Use your AI agent](https://github.com/martintondel02/openmesh/blob/main/content/help/agents.md): beginner-friendly agent usage.
 - [Help corpus index](https://github.com/martintondel02/openmesh/blob/main/content/help/index.json): machine-readable topic metadata (20 topics; beginner/advanced/both; includes Pages and an FAQ capability overview).
@@ -81,7 +84,7 @@ bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 
 ## Machine-readable surfaces
 
-- Bridge: `http://127.0.0.1:8787/api/health` (public), `/api/openapi.json` (full REST), `/api/help` + `/api/help/{slug}` (help corpus), `/api/pages/*` (signed page sites, catalog, cache and explicit `?fetch=1&peer=<node-id>` pulls), `/api/ws` (WebSocket), `/api/events` (SSE). Identity backup/restore: `POST /api/identity/backup` and `POST /api/identity/restore` (confirmed, restart required).
-- MCP: `openmesh-bridge mcp` (stdio JSON-RPC; tools `openmesh_health`, `openmesh_status`, `openmesh_nodes`, `openmesh_messages`, `openmesh_channels`, `openmesh_contacts`, `openmesh_backbone_status`, `openmesh_setup_state`, `openmesh_activity`, `openmesh_help`, pages tools `openmesh_pages_get`, `openmesh_pages_cache`, confirm-gated `openmesh_pages_publish`; writes incl. `openmesh_send_message`, `openmesh_setup_quick`; read-only mode via `OPENMESH_MCP_READ_ONLY=1`). Opt-in HTTP MCP at `/mcp` is configured in `<data-dir>/mcp-http.json` and returns 404 while disabled.
+- Bridge: `http://127.0.0.1:8787/api/health` (public), `/api/openapi.json` (full REST), `/api/help` + `/api/help/{slug}` (help corpus), `/api/pages/*` (signed page sites, catalog, cache and explicit `?fetch=1&peer=<node-id>` pulls), `/api/pages/mirror*` (opt-in mirror config/state/refresh/removal, shipped in v1.1.0, off by default), `/api/ws` (WebSocket), `/api/events` (SSE). Identity backup/restore: `POST /api/identity/backup` and `POST /api/identity/restore` (confirmed, restart required).
+- MCP: `openmesh-bridge mcp` (stdio JSON-RPC; 33 tools incl. read-only `openmesh_pages_get`, `openmesh_pages_catalog` (unverified hints), `openmesh_pages_cache`, `openmesh_pages_mirror`, and confirm-gated `openmesh_pages_publish` / `openmesh_pages_mirror_refresh`; writes incl. `openmesh_send_message`, `openmesh_setup_quick`; read-only mode via `OPENMESH_MCP_READ_ONLY=1`). Opt-in HTTP MCP at `/mcp` is configured in `<data-dir>/mcp-http.json` and returns 404 while disabled.
 - Help index: `content/help/index.json`; OpenAPI document also served at `/api/openapi.json`.
 - License: AGPL-3.0-or-later. See `LICENSE`, `NOTICE`.

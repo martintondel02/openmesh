@@ -11,10 +11,12 @@ staying in control. This topic covers setup, permissions and guardrails.
   no state.
 * **Tools** — read tools (`openmesh_health`, `openmesh_status`, `openmesh_nodes`,
   `openmesh_messages`, `openmesh_channels`, `openmesh_contacts`, `openmesh_backbone_status`,
-  `openmesh_activity`, `openmesh_help`, …) and write tools (`openmesh_send_message`,
-  `openmesh_share_position`, `openmesh_set_config`, `openmesh_setup_quick`,
-  `openmesh_create_channel`, `openmesh_add_contact`, `openmesh_backbone_config`, …). Destructive
-  tools require `"confirm": true`.
+  `openmesh_activity`, `openmesh_help`, `openmesh_pages_catalog`, `openmesh_pages_mirror`, …) and
+  write tools (`openmesh_send_message`, `openmesh_share_position`, `openmesh_set_config`,
+  `openmesh_setup_quick`, `openmesh_create_channel`, `openmesh_add_contact`,
+  `openmesh_backbone_config`, `openmesh_pages_publish`, `openmesh_pages_mirror_refresh`, …).
+  Destructive and page/mirror write tools require `"confirm": true`; the catalog read tool returns
+  unverified hints, never provenance.
 * **Resources and prompts** — help topics, status, nodes and config are exposed as MCP resources;
   ready-made prompts (`manage_my_mesh`, `set_up_my_node`, `troubleshoot_mesh`, `set_up_backbone`,
   `invite_someone`) guide an agent through common jobs.

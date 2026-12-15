@@ -9,6 +9,11 @@ runs a git write command, never tags, pushes or publishes, and never talks to th
 > **Agents do not release.** `AGENTS.md` and `AI-POLICY.md` reserve tag, push, publish, approval and
 > release decisions for the human owner. An agent may draft the version bump, but the human reviews
 > every diff and runs the commands in this document.
+>
+> **Current state:** **v1.1.0** is the latest tagged release. It shipped opt-in OpenWeb
+> mirroring, web/CLI explicit page fetching, message links, the Android mesh page pipeline and the
+> documentation overhaul. The version surfaces, counts, CHANGELOG and ROADMAP are finalised at tag
+> time.
 
 ---
 
@@ -98,7 +103,7 @@ python3 scripts/check_versions.py # current release must be internally consisten
 ```
 
 The CI `docs` job also runs `scripts/check_versions.py`, so a version-surface drift fails before a
-tag. Confirm that CI is green on `main` for the commit you are about to release, and that the
+tag. Confirm that CI is green in v1.1.0 for the commit you are about to release, and that the
 previous tag (for example `v0.9.0`) is the version currently in `Cargo.toml`.
 
 Do not proceed if a gate is red. Record environmental skips (no `pnpm`, no `git`, no Docker, no

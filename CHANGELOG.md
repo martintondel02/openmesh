@@ -5,7 +5,20 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-15
+
+OpenWeb completion + the user-facing documentation overhaul. 1.1.0 delivers the last v0.9 exit
+criterion — opt-in, off-by-default OpenWeb mirroring under accepted ADR-0019 — plus the Android
+mesh page pipeline (mesh fetch, verified on-device cache, catalog hints), web/CLI-initiated flow-C
+pulls, message → `om://` links and the catalog MCP tool. It also records the owner decisions
+(ADR-0019/0015 accepted, ADR-0016 design accepted with OBB/2 still default-off, delta metric
+restated honestly), and adds a plain-language [FEATURES overview](docs/FEATURES.md), a
+task-oriented [user guide](docs/guides/user-guide.md), a real-radio
+[field-QA plan](docs/operations/field-qa.md) and an
+[external security-review packet](docs/operations/security-review-packet.md). **No OMP/1 wire
+change**; golden vectors are byte-identical. The owner-only gates (field QA, signed-APK keystore,
+external crypto/security review, hardware QA, mirroring activation) remain outstanding and are
+stated as such in the docs.
 
 ### Changed
 - Owner decisions recorded (2026-12-15, delegated to the agent team with "choose what is best for
@@ -19,6 +32,35 @@ explicitly.
 
 
 ### Added
+- **OpenWeb mirroring (ADR-0019, accepted 2026-12-15)** — opt-in, **off by default**: a bridge can
+  mirror allowlisted HTTPS pages into signed OMPage sites with a dedicated sealed mirror key,
+  deterministic `omp-mirror-html/1` text-only sanitisation, per-page signed provenance in the
+  manifest `mirror` map (existing manifests stay byte-identical), a mandatory "Mirrored copy"
+  callout and "Shortened copy" marker, ETag/Last-Modified refresh with jitter/floors/rate limits,
+  a persistent version counter, staged 30-day takedown grace plus immediate purge, and
+  metadata-only activity entries. Surfaces: `GET/PUT /api/pages/mirror`,
+  `GET /api/pages/mirror/state`, `POST /api/pages/mirror/refresh`,
+  `DELETE /api/pages/mirror/entries/{id}`; `openmesh-cli pages mirror status|add|remove|refresh`;
+  a web mirrored-provenance bar + mirror status card; MCP `openmesh_pages_mirror` and
+  confirm-gated `openmesh_pages_mirror_refresh`. The feature stays off until the external security
+  review.
+- **Android mesh page pipeline** — Android can now open `om://` sites over the mesh: on-device
+  cache (64 MiB / 1 MiB per site / 1024 sites, LRU, session-only private copy, content-addressed
+  blocks re-verified with the Rust core on every read), flow-C fetch (`OM/page/1 root|block`
+  requests via the new FFI `sendPageRequest` + request helpers, 20 s timeout, 1 req/s and 60/min
+  pacing, peer selection among known nodes), verified manifest/page/block rendering, mirror
+  provenance from the signed manifest, public-mesh catalog hints with an UNVERIFIED HINT badge and
+  explicit Open, cache clear and no-dead-end failure states. New FFI events carry message `kind`,
+  resource `mime`/`filename`/`resId` so page resources are routable.
+- **Web/CLI flow-C and message links** — web "Fetch over radio" with a peer selector and live
+  `page_fetch_progress` stages; `om://` addresses in direct/channel messages become explicit
+  open-in-Pages buttons behind the existing confirmation; `openmesh-cli pages fetch <om://...>
+  --peer <node-id>` triggers a pull and polls; MCP read-only `openmesh_pages_catalog` marks every
+  hint `verified:false` (33 tools total: 17 read, 16 write).
+- **Docs** — new [FEATURES overview](docs/FEATURES.md), task-oriented
+  [user guide](docs/guides/user-guide.md), [field-QA plan](docs/operations/field-qa.md) and
+  [external security-review packet](docs/operations/security-review-packet.md); README and help
+  corpus rewritten for an honest "what OpenMesh does / does not do" picture.
 - OpenWeb follow-ups (no OMP/1 wire or API change): MCP read tool `openmesh_pages_catalog` reads `GET /api/pages/catalog` with `fresh?`/`limit?` and marks every entry `verified: false` / unverified hint (never authority; catalog table updated, 33 tools total, 17 read-only); the web Pages screen adds "Fetch over radio" for a missing/not-cached site or page with a known-peer selector, live `page_fetch_progress` stages (requesting/fetching/verified/failed) and reload on success; `om://` addresses in direct and channel message text render as explicit buttons that open Pages only after the existing "Open this mesh site?" confirmation; `openmesh-cli pages fetch <om://...> --peer <node-id>` triggers a flow-C pull and polls the bridge until the verified page is cached.
 
 

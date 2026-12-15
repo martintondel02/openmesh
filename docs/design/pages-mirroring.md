@@ -832,10 +832,10 @@ re-fetches it. Takedown means removing/disabling the entry (and purging if requi
 * **Factory reset:** the existing confirmed reset clears the page store; the mirror config/key
   are part of the reset data. A later re-enable must not resurrect an old address/version.
 
-### 7.5 Proposed surface (implementation slice, not this change)
+### 7.5 REST/CLI surface (implemented 2026-12-15)
 
-These are proposals for §11; they are not implemented here and do not change OpenAPI/WS in this
-docs-only change:
+Implemented in the bridge per ADR-0019 (off by default); the OpenAPI spec and WEBSOCKET-API rows
+cover these routes. The shapes below are the contract the CLI/web/MCP surfaces use:
 
 | Method | Path | Purpose |
 | --- | --- | --- |

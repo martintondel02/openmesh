@@ -812,7 +812,7 @@ export function createDemoDataset(nowMs: number = Date.now()): DemoDataset {
   };
 
   const hello: HelloData = {
-    bridge_version: '1.0.2-demo',
+    bridge_version: '1.1.0-demo',
     protocol: 'omp/1',
     node: { node_id: ownId, name: 'martin-nord', class: 'client', caps: 0b1010001 },
     radios: [

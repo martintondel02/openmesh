@@ -46,17 +46,19 @@ meshes can connect.
 It carries encrypted text and channels, small images and voice notes, positions and a live map,
 signed mesh pages, offline store-and-forward delivery and a backbone link, with an Android and a
 web client. It does **not** yet have an external security audit, cross-session forward secrecy, a
-dated real-radio field report, a signed release APK, an Android mesh-page pipeline, or WASM
-apps/feeds/forms. OpenWeb mirroring is opt-in and off by default pending external review, and
-there is no iOS app or app-store listing. The repository's `docs/FEATURES.md` keeps the full list.
+dated real-radio field report, a signed release APK, or WASM apps/feeds/forms. OpenWeb mirroring
+is implemented on `main` for the next release but is opt-in and off by default (not in v1.0.2)
+pending external review, and there is no iOS app or app-store listing. Android still lacks
+bridge-side page features, image fetching and page serving. The repository's
+`docs/FEATURES.md` keeps the full list.
 
 **Is OpenWeb mirroring available?**
 Mirroring is an operator feature, not something a reader turns on: a bridge can fetch a small list
 of public HTTPS pages, turn them into text-only mesh pages and sign the copy with a separate mirror
 key. It is **off by default**, limited to one mirror site and at most four pages, and clearly
-labelled "Mirrored copy" with the source host and operator. It is landing on `main` for the next
-release; it is not in v1.0.2, and the default will not change until an external security review
-signs off. No crawling, JavaScript sites, images or public mirror directory.
+labelled "Mirrored copy" with the source host and operator. It is implemented on `main` for the
+next release; it is not in v1.0.2, and the default will not change until an external security
+review signs off. No crawling, JavaScript sites, images or public mirror directory.
 
 **Is there a mobile app?**
 Yes, Android is a standalone client: the Rust engine runs on the phone and the radio is a BLE or
@@ -64,6 +66,14 @@ USB companion. Releases carry a debug APK and, unless the owner configures the A
 release APK (sideload only; no Play Store/F-Droid listing); a verified signed release APK is
 owner-gated. The web client is installable as a PWA, and a
 Tauri desktop shell exists in the source tree. There is no iOS app.
+
+**Can Android read mesh pages?**
+Yes, on `main` for the next release. The Pages screen opens `om://` addresses, opens saved pages
+from its own cache, explicitly fetches uncached pages over the mesh, and checks what arrives with
+its Rust core before showing it. It also lists Public Mesh catalog hints with an **UNVERIFIED
+HINT** badge and shows mirrored-copy labels. It still lacks a bridge connection for bridge-side
+catalog/mirror/settings, page image fetching and page serving, and peer discovery is limited to
+nodes the engine already knows. See [Pages and sites](pages.md).
 
 **Is it free/open source?**
 Yes, AGPL-3.0. You can self-host, modify and audit it; the repository's ADR 0008 records the licensing

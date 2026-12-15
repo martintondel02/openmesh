@@ -1,6 +1,7 @@
 # OpenMesh for Android
 
-Standalone Android client for OpenMesh v1.0.2 (regulatory maxima + emergency override). The Rust OMP/1 protocol engine runs
+Standalone Android client for OpenMesh v1.1.0 (regulatory maxima + emergency override); v1.1.0
+adds the OpenWeb page pipeline. The Rust OMP/1 protocol engine runs
 **on the phone** through UniFFI; the LoRa radio is a dumb authenticated companion pipe over BLE or
 USB. No bridge, no server, no account.
 
@@ -22,7 +23,7 @@ USB. No bridge, no server, no account.
 
 ---
 
-## What is implemented (v0.4.0)
+## What is implemented
 
 | Area | Status |
 | --- | --- |
@@ -40,8 +41,9 @@ USB. No bridge, no server, no account.
 | Radio screen | ✅ BLE/USB connect, firmware/region/profile, signal, frames/airtime counters, tips |
 | Settings | ✅ beginner/advanced modes, name/role/region/profile/store-forward/announce, notifications, radio, airtime, identity/backup warning, help/about links |
 | Help | ✅ bundled `content/help` (20 topics, offline), search, beginner/advanced filter, lightweight markdown reader; every control maps to a help topic (`HelpKeys`) |
+| Pages | ✅ in v1.1.0: `om://` address bar, on-device cache, explicit flow-C fetch, Rust-core verification, Public Mesh catalog hints, mirror provenance and cache clear (see below) |
 | About/agents/backbone | ✅ MCP guidance, backbone tip with public-exposure/Openflare note, licences, version |
-| Tests | ✅ 39 JVM unit tests (preset parity with `content/presets/setup.json`, QR parse/build, media caps/math, notifications, help registry, framing, airtime) + `cargo test -p openmesh-ffi` (8) |
+| Tests | ✅ 301 JVM unit tests (including page cache, catalog, fetch-pipeline and UI-state suites) + `cargo test -p openmesh-ffi` (42) |
 
 A **regulatory override** is deliberately hard to enable and is never offered in beginner mode or the setup wizard. It is not legal advice: values are EIRP ceilings, antenna gain changes effective power, and national law varies. See “Regulatory override” below.
 
@@ -262,6 +264,33 @@ leave the user guessing:
   `resource pace: profile=… region=… batch=2 -> Nms` once per configuration (useful for the stability
   test); the core default is kept if the helper is unavailable.
 
+## OpenWeb pages (v1.1.0)
+
+The Pages screen is a real mesh-page client, not just the bundled example:
+
+* **Open** — an `om://<64-hex-site-key>/<page>` address bar; the bundled example site remains
+  available. Cached pages open without using the radio.
+* **Explicit flow-C fetch** — an uncached site/page asks a peer the engine knows for the signed
+  manifest (`OM/page/1 root <site-key>`) and then one page block (`OM/page/1 block <block-id>`)
+  over control messages. The client waits up to **20 s** per answer, paces requests at **1/s** and
+  **60/min**, and never crawls, prefetches or follows links. A retry row offers other known peers
+  after failures.
+* **On-device cache** — **64 MiB global / 1 MiB per site / 1,024 sites**, LRU eviction, persistent
+  verified blocks; private/session-only copies stay in memory and are never written to disk.
+* **Verification** — the Rust core checks the manifest signature against the site key, the
+  manifest version rules and the block/page hashes before anything is rendered. Rollback,
+  same-version equivocation, tamper, unsupported format and unsafe text are typed failures; a
+  previously saved verified copy stays visible when an update fails.
+* **Provenance and catalog** — signed mirror provenance from the manifest is labelled; Public
+  Mesh catalog hints received on the Public Mesh channel appear with an **UNVERIFIED HINT** badge
+  and an explicit **Open** action (never auto-open or auto-fetch).
+* **Clear** — **Clear saved pages** and **Clear catalog hints** are confirmed actions.
+
+Remaining gaps: no bridge REST client (so no bridge-connected catalog, mirror status or settings),
+no image-tier fetch/render UI (the asset cache API exists), no passive page-block ingest (only
+explicit fetch plus catalog hints), no serving of cached pages to other peers, peer discovery only
+among engine-known nodes, and no device/instrumentation page QA yet.
+
 ## Build
 
 ### Prerequisites
@@ -430,7 +459,7 @@ The copy rules live in `docs/design/ux-help-system.md` §6.1; the pure presentat
   metadata and timing only.
 * No analytics, no cloud calls, no accounts. Map tiles are the only optional network use (osmdroid);
   cache the area you need if fully offline.
-* API/MCP: the Android app has no local MCP server in v0.9.0. To give an AI agent control, run
+* API/MCP: the Android app has no local MCP server. To give an AI agent control, run
   `openmesh-bridge mcp` on the machine that hosts a bridge/backbone; see `docs/agents/mcp.md`.
 
 ---
@@ -440,10 +469,10 @@ The copy rules live in `docs/design/ux-help-system.md` §6.1; the pure presentat
 ```sh
 cd apps/android
 ./gradlew lintDebug testDebugUnitTest assembleDebug
-cargo test -p openmesh-ffi          # 8/8
+cargo test -p openmesh-ffi          # 42/42
 ```
 
-Current results: **274/274 JVM unit tests pass**, `lintDebug` passes, `assembleDebug` produces
+Current results: **301/301 JVM unit tests pass**, `lintDebug` passes, `assembleDebug` produces
 `app/build/outputs/apk/debug/app-debug.apk` (~23 MB), `assembleRelease` produces an unsigned
 ~5.1 MB APK. The APK contains `assets/help/*` (20 topics + index), `assets/presets/setup.json`, and
 `lib/{arm64-v8a,armeabi-v7a,x86_64}/libopenmesh_ffi.so`.
@@ -455,7 +484,9 @@ index, SLIP/CRC/CBOR framing, airtime model, and the ADR-0017 data-safety behavi
 sender-scoped keys (two senders reusing one id), a real SQLite v1 → v2 Room migration fixture,
 log-redaction regression paths, Keystore-wrap roundtrip/legacy/re-wrap/failure, atomic attachment
 write/interrupted-write/corrupt-file recovery, serialized lifecycle races (second reset rejected,
-reset restarts exactly once) and lossless control-event delivery under telemetry pressure.
+reset restarts exactly once), lossless control-event delivery under telemetry pressure, and the
+page pipeline: on-device cache quotas/LRU/session-only rules, Public Mesh catalog ingestion,
+flow-C manifest/block verification and failure states, and the Pages UI-state copy.
 
 ---
 
@@ -489,6 +520,7 @@ apps/android/
 │   ├── data/db/            # Room entities/DAO/database
 │   ├── data/prefs/         # DataStore preferences (mode, setup, identity ciphertext)
 │   ├── data/presets/       # shared beginner presets parser + apply logic
+│   ├── data/pages/         # OpenWeb pages: address, cache, flow-C fetch, catalog, verification
 │   ├── data/security/      # AndroidKeyStore-wrapped identity seed
 │   ├── data/help/          # bundled help corpus + control→topic registry
 │   ├── data/notify/        # notification channels + preview builder
@@ -497,7 +529,7 @@ apps/android/
 │   └── ui/                 # Compose screens, navigation, theme, components
 ├── app/src/ffiStub/        # local-only stub bindings (excluded when real bindings exist)
 ├── scripts/build-ffi.sh    # cargo-ndk + uniffi-bindgen
-└── app/src/test/           # 274 JVM unit tests
+└── app/src/test/           # 301 JVM unit tests
 ```
 
 ## Licence

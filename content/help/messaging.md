@@ -63,6 +63,10 @@ or move to a better position.
   conversation, not when you were online. Keep them off in high-threat settings.
 * **Long text** — messages over one frame become a **resource** (chunked transfer with selective
   repeat), so a 2,000-character note may take several seconds and show progress.
+* **Mesh-page links** — a full `om://` address in a direct or channel message becomes an explicit
+  **Open in Pages** button in the web client. Pressing it asks for confirmation first and never
+  fetches automatically; see [Pages and sites](pages.md). Android and the CLI still copy/paste the
+  address.
 * **Store-and-forward** — requires a relay with the `store` capability and storage budget. It
   stores ciphertext only; the relay cannot read your message and cannot prove it delivered. Treat
   "stored" as "likely to arrive later", not a guarantee: envelopes expire after 72 hours by

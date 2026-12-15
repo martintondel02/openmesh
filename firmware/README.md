@@ -210,7 +210,7 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ## 3.2 Hardware status indicators
 
-> **Status:** shipped in **v1.0.2**. The firmware version string is `1.0.2`.
+> **Status:** shipped in **v1.1.0**. The firmware version string is `1.1.0`.
 
 The firmware drives the board's notification LED and (where fitted) a buzzer from a small
 non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the
@@ -291,7 +291,7 @@ the help topic [Lights, sounds and button feedback](../content/help/hardware-ind
 
 ## 3.3 Opt-in repeater / room-server page cache (v1.0.0)
 
-> **Status:** shipped in **v1.0.2**. The firmware version string is `1.0.2`; no wire/vector change.
+> **Status:** shipped in **v1.1.0**. The firmware version string is `1.1.0`; no wire/vector change.
 > Contract: [docs/design/pages-repeater-cache.md](../docs/design/pages-repeater-cache.md).
 
 A repeater or room server can cache public OMPage blocks and signed manifests, and answer flow-C

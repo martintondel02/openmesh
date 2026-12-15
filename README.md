@@ -14,9 +14,10 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Status:** shipped through **v1.0.2** — engineering-complete, with **owner field QA, a signed
+> **Status:** shipped through **v1.1.0** — engineering-complete, with **owner field QA, a signed
 > Android release and an external security review still pending**. Not yet "recommended for real
-> use". Roadmap and owner gates: [docs/ROADMAP.md](docs/ROADMAP.md).
+> use". **v1.1.0** adds opt-in OpenWeb mirroring, explicit page fetching in the web/CLI, message
+> links and the Android mesh page pipeline. Roadmap and owner gates: [docs/ROADMAP.md](docs/ROADMAP.md).
 >
 > **Start here:** [What it can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) ·
 > [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -38,7 +39,7 @@ boards, repeaters that extend range and hold messages for people who are offline
 daemon, and web/desktop/Android clients with chat, channels, a live map, media, signed mesh pages and
 an AI-native control plane. Relays and backbones only ever see ciphertext and routing metadata.
 
-**What you get today (v1.0.2):**
+**What you get today (v1.1.0):**
 
 - 🔐 **Encrypted text and channels** over a 240-byte-frame protocol, with ACKs, retries,
   store-and-forward repeaters and byte-identical golden vectors between Rust and C++ firmware.
@@ -54,8 +55,13 @@ an AI-native control plane. Relays and backbones only ever see ciphertext and ro
   QR invites and offline help.
 - 📖 **Mesh pages (v0.9)** — signed OMPage sites at `om://` addresses, a catalog, deltas, image
   blocks, bridge/device/repeater caches, and CLI validate/pack/publish/serve/catalog.
-- 🤖 **AI-native operations** — a 32-tool MCP server over stdio or opt-in HTTP, signed webhook
+- 🤖 **AI-native operations** — a 33-tool MCP server over stdio or opt-in HTTP, signed webhook
   gateways, an activity log attributing every write, and OpenAPI 3.1 for everything else.
+
+**New in v1.1.0:** opt-in OpenWeb URL mirroring, **Fetch
+over radio** in the web reader, `openmesh-cli pages fetch`, message `om://` links in the web
+client, the pages catalog/mirror MCP tools, and the Android mesh page pipeline (explicit flow-C
+fetch, on-device cache, Public Mesh catalog hints, Rust-core verification).
 
 ### What it looks like
 
@@ -79,9 +85,10 @@ The full list with evidence is in [FEATURES.md](docs/FEATURES.md#what-openmesh-d
 
 > **Not there yet:** no external security audit · no cross-session forward secrecy · no dated
 > real-radio field report · no signed-release APK until the owner configures the Android keystore ·
-> OBB/2 is opt-in and off by default pending external review · Android has **no mesh page pipeline**
-> yet (fixtures only) · OpenWeb mirroring is opt-in/off by default with an external review gate (it
-> is **not in v1.0.2**) · no WASM apps, feeds, forms or declarative actions · no iOS · no Play
+> OBB/2 is opt-in and off by default pending external review · OpenWeb mirroring is off by default
+> in v1.1.0 and gated on external review ·
+> Android still lacks a bridge REST client, page image fetching, passive page serving and device
+> QA · no WASM apps, feeds, forms or declarative actions · no iOS · no Play
 > Store/F-Droid listing · no regular-web browsing over LoRa.
 
 Airtime and first-paint figures are **computed estimates** unless explicitly labelled measured.
@@ -112,7 +119,7 @@ pnpm --dir apps/web dev        # http://localhost:5173/?demo=1
 
 ```sh
 curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/install.sh | sh
-openmesh-bridge --version      # expect v1.0.2
+openmesh-bridge --version      # expect v1.1.0
 ```
 
 Linux x86_64 and macOS Apple Silicon are supported by the installer; Windows uses the
@@ -140,7 +147,7 @@ normal gcc/clang machine. Rust 1.85+, Node 22+ and pnpm are required; Android ne
 
 ### Flash a radio
 
-The v1.0.2 release carries ready-to-flash images for the four reference boards — no build required. The
+The v1.1.0 release carries ready-to-flash images for the four reference boards — no build required. The
 full walkthrough (bootloader entry per board, browser vs CLI, first boot, recovery and integrity)
 is the **[flashing guide](docs/guides/flashing.md)**.
 
@@ -159,29 +166,31 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 
 ---
 
-## Feature status (v1.0.2)
+## Feature status (v1.1.0)
 
 | Area | Status | Where the detail lives |
 | --- | --- | --- |
-| **Install & flashing** | ✅ v1.0.2 — installer, four board images, browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
+| **Install & flashing** | ✅ v1.1.0 — installer, four board images, browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
 | **Messaging & channels** | ✅ direct + group messages, ACKs/retries, Public Mesh, invites, composite keys | [User guide §5](docs/guides/user-guide.md#5-messaging-and-channels) · [help](content/help/messaging.md) |
 | **Media & tiny voice** | ✅ image tiers, Codec2 1.3/3.2 kbps + Opus, airtime preview, cancel/retry | [Media tiers](docs/design/media-tiers.md) · [FEATURES §3](docs/FEATURES.md#3-media-and-tiny-voice) |
 | **Position & map** | ✅ sharing, live node map, telemetry, offline basemap fallback | [Map help](content/help/map-and-position.md) · [FEATURES §4](docs/FEATURES.md#4-position-and-map) |
 | **Store-and-forward** | ✅ repeaters hold encrypted envelopes (72 h default), bounded queue | [Messaging help](content/help/messaging.md) · [PROTOCOL](docs/architecture/PROTOCOL.md) |
 | **Backbone** | ✅ OBB/1 + multiple links; 🟡 OBB/2 opt-in, default `v1`, unreviewed | [Backbone guide](docs/operations/backbone-deployment.md) · [FEATURES §6](docs/FEATURES.md#6-backbone-obb1-and-opt-in-obb2) |
-| **OpenWeb pages** | ✅ pages/catalog/deltas/image blocks/repeater cache; 🟡 mirroring on `main`, off by default, not in v1.0.2 | [Pages guide](docs/guides/pages.md) · [FEATURES §7](docs/FEATURES.md#7-openweb-pages-catalog-deltas-and-images) |
-| **AI & MCP** | ✅ 32 tools over stdio; 🟡 HTTP transport and gateways opt-in, read-only default | [MCP reference](docs/agents/mcp.md) · [FEATURES §8](docs/FEATURES.md#8-ai-agents-and-mcp) |
-| **Android** | ✅ standalone debug/unsigned APK; 🔒 verified signed release owner-gated; 🗺️ no mesh page pipeline | [apps/android/README.md](apps/android/README.md) · [FEATURES §9](docs/FEATURES.md#9-android) |
+| **OpenWeb pages** | ✅ pages/catalog/deltas/image blocks/repeater cache; ✅ in v1.1.0: web/CLI flow-C, message links, catalog MCP; 🟡 mirroring off by default | [Pages guide](docs/guides/pages.md) · [FEATURES §7](docs/FEATURES.md#7-openweb-pages-catalog-deltas-and-images) |
+| **AI & MCP** | ✅ 33 tools over stdio (17 read + 16 write); 🟡 HTTP transport and gateways opt-in, read-only default | [MCP reference](docs/agents/mcp.md) · [FEATURES §8](docs/FEATURES.md#8-ai-agents-and-mcp) |
+| **Android** | ✅ standalone debug/unsigned APK; 🟡 in v1.1.0: mesh page pipeline (fetch/cache/catalog, with gaps); 🔒 verified signed release owner-gated | [apps/android/README.md](apps/android/README.md) · [FEATURES §9](docs/FEATURES.md#9-android) |
 | **Desktop & PWA** | ✅ web/PWA bundle; Tauri 2 shell source-only (needs WebView deps) | [FEATURES §10](docs/FEATURES.md#10-desktop-and-pwa) |
 | **Identity & backup** | ✅ OMBK1 export/restore; 🧪 format/crypto not externally reviewed | [Backup contract](docs/design/identity-backup.md) · [FEATURES §11](docs/FEATURES.md#11-identity-and-backup) |
 | **Security & regulatory** | ✅ encryption + legal maxima; 🧪 no audit, no forward secrecy; 🔒 field QA/review | [Security model](docs/architecture/ARCHITECTURE.md#6-security-model) · [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits) |
 
-**Verified at this tag:** 683 Rust tests · 607 web tests · 274 Android JVM test methods · 75 firmware host cases (4,463 assertions) · 20 help topics · 32 MCP tools · `check_docs`/`check_help`/`check_versions`/`check_openapi` green · CI, Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
+**Verified at this tag:** 691 Rust tests · 626 web tests · 301 Android JVM test methods · 75 firmware host cases (4,463 assertions) · 20 help topics · 33 MCP tools · `check_docs`/`check_help`/`check_versions`/`check_openapi` green · CI, Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
 
 **Android (sideload):** install the debug APK from the release with
-`adb install openmesh-v1.0.2-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
-A signed release APK is owner-gated on the Android keystore; the app has no mesh page pipeline yet
-(bundled fixtures only). Details: [apps/android/README.md](apps/android/README.md) ·
+`adb install openmesh-v1.1.0-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
+v1.1.0 adds the Android mesh page pipeline (explicit flow-C fetch,
+on-device cache, Public Mesh catalog hints, Rust-core verification); it still lacks a bridge REST
+client, page image fetching, passive page serving and device QA. A signed release APK is
+owner-gated on the Android keystore. Details: [apps/android/README.md](apps/android/README.md) ·
 [FEATURES §9](docs/FEATURES.md#9-android).
 
 ---
@@ -243,7 +252,7 @@ flowchart LR
 | [What OpenMesh can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) | [Architecture](docs/architecture/ARCHITECTURE.md) · [OMP/1 protocol](docs/architecture/PROTOCOL.md) |
 | [Quick start (10 min)](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) | [WebSocket + REST API](docs/architecture/WEBSOCKET-API.md) · [OpenAPI 3.1](docs/api/openapi.json) |
 | [Help corpus](content/help/index.json) · [FAQ](docs/guides/faq.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Glossary](docs/glossary.md) | [Backbone (OBB/1)](docs/architecture/BACKBONE.md) · [deployment](docs/operations/backbone-deployment.md) |
-| [Firmware flashing](docs/guides/flashing.md) · [Hardware](docs/hardware/boards.md) · [Indicators](docs/design/indicators.md) | [Pages guide](docs/guides/pages.md) · [media tiers](docs/design/media-tiers.md) · [remote operations](docs/guides/remote-operations.md) |
+| [Firmware flashing](docs/guides/flashing.md) · [Hardware](docs/hardware/boards.md) · [Indicators](docs/design/indicators.md) | [Pages guide](docs/guides/pages.md) · [mirroring contract](docs/design/pages-mirroring.md) · [media tiers](docs/design/media-tiers.md) · [remote operations](docs/guides/remote-operations.md) |
 | [AI agents (MCP)](docs/agents/mcp.md) · [agent prompts](docs/agents/prompts.md) | [ADRs](docs/adr/) · [research](docs/research/) · [roadmap](docs/ROADMAP.md) · [changelog](CHANGELOG.md) |
 | [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) | [Field QA plan](docs/operations/field-qa.md) · [security review packet](docs/operations/security-review-packet.md) · [release runbook](docs/operations/release.md) |
 
@@ -251,7 +260,7 @@ flowchart LR
 
 ## Security and privacy
 
-OpenMesh is **engineering-complete at v1.0.2 and has not been externally audited**. The protocol
+OpenMesh is **engineering-complete at v1.1.0 and has not been externally audited**. The protocol
 provides end-to-end encryption for messages and attachments and signature authentication for group
 messages, but v1 has **no cross-session forward secrecy and no traffic-analysis resistance**. Do not
 use it as your only lifeline. The full limitations are in [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits).

@@ -173,7 +173,12 @@ offline; private pages are session-only by default.
 
 **Flow C** — the explicit pull of an uncached public site or block from a known peer over the mesh.
 Requests are control messages, rate-limited per sender (1/s, 60/min), served from cache only, and
-timed out after 20 s; there is no crawling, prefetching or following page links.
+timed out after 20 s; there is no crawling, prefetching or following page links. The web reader,
+CLI and Android app start it only after you ask.
+
+**Catalog hint** — an unsigned Public Mesh announcement describing a site (title, key, version,
+page count, size). Hints are discovery only and are always shown as unverified until you open the
+site and its signed manifest is checked.
 
 **Checked** — a page state meaning the manifest signature matched the site key and every block
 hash matched the signed list. It proves who signed the content, not that the content is true or

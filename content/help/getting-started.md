@@ -29,13 +29,15 @@ You can use OpenMesh now for encrypted direct messages and group channels, deliv
 retries, offline delivery through a store-and-forward repeater, small images and voice notes,
 position sharing and a live map, signed mesh pages, a backbone between distant meshes, an Android
 client and a web client. AI agents can read your node through MCP and, if you allow it, send
-messages or change settings.
+messages or change settings. On `main` for the next release, the web client, CLI and Android app
+can fetch an uncached mesh page over the radio when you ask.
 
 It does **not** yet have an external security audit, cross-session forward secrecy, a dated
-real-radio field report, a signed release APK, an Android mesh-page pipeline, or WASM apps, feeds
-and forms. OpenWeb mirroring (copying a public web page into a clearly labelled mesh page) is
-opt-in and off by default, and it needs an external review before that changes. There is no iOS app
-and no app-store listing.
+real-radio field report, a signed release APK, or WASM apps, feeds and forms. OpenWeb mirroring
+(copying a public web page into a clearly labelled mesh page) is implemented on `main` for the
+next release but is opt-in and off by default; it is not in v1.0.2 and needs an external review
+before that changes. Android still lacks bridge-side page features, image fetching and page
+serving. There is no iOS app and no app-store listing.
 
 The full, maintained list is `docs/FEATURES.md` in the repository. A demo or a simulator run is
 not a field guarantee — real range, battery life and media timing still need the field QA report.

@@ -31,7 +31,9 @@ backbone.
 
 The web client is a PWA and works in a mobile browser against a bridge on the same device or
 network. Android is a standalone client (Rust engine on the phone, BLE/USB companion) shipped as a
-debug APK; a signed release APK and a Play/F-Droid listing are owner gates. A Tauri 2 desktop shell
+debug APK; a signed release APK and a Play/F-Droid listing are owner gates. On `main` for the
+v1.1.0 the Android Pages screen fetches, caches and verifies mesh pages (still no
+bridge REST client, page image fetching, page serving or device QA). A Tauri 2 desktop shell
 exists in the source tree and needs system WebView deps. Check the [roadmap](../ROADMAP.md) before
 planning on a store app.
 
@@ -143,10 +145,12 @@ devices until multi-device sync lands, and do not run two bridges on the same da
 
 ### What can an AI agent do?
 
-Read tools: health, status, nodes, messages, channels, contacts, backbone status/peers/setup,
-setup state, activity, help. Write tools: send messages, share position, announce, mark read,
-retry, set config, quick setup, create/join channel, add contact, backbone config, rotate token,
-kick peer (destructive tools need `confirm: true`). See the full table in
+Read tools (17): health, status, nodes, messages, channels, contacts, backbone, setup state,
+activity, help, and the pages tools `openmesh_pages_get`, `openmesh_pages_catalog` (unverified
+hints), `openmesh_pages_cache` and `openmesh_pages_mirror`. Write tools (16): send messages, share
+position, announce, mark read, retry, set config, quick setup, create/join channel, add contact,
+backbone config, rotate token, kick peer, page publish and mirror refresh (destructive and page/
+mirror writes need `confirm: true`). See the full table in
 [docs/agents/mcp.md](../agents/mcp.md).
 
 ### Is it safe to let an agent write?
