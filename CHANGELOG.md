@@ -23,6 +23,24 @@ explicitly.
 - Web: Playwright end-to-end suite (11 specs) covering the demo entry, chat send/delivery, the Pages
   address bar/cache/provenance, the `Pages and sites` help topic and a mobile viewport; runs as an
   independent `web-e2e` CI job.
+- Core: v0.9 site catalog/announce contract and module — a bounded canonical-CBOR public-mesh
+  catalog document (`application/openmesh-page-catalog+cbor`) with strict limits, freshness,
+  stale/duplicate/conflict merge rules and a pure announce rate limiter; entries are hints only and
+  never replace the signed site manifest. Contract:
+  [`docs/design/pages-catalog.md`](docs/design/pages-catalog.md); checked-in
+  [`catalog`](content/pages/fixtures/catalog/) fixture. Bridge store/REST/WS, CLI and web discovery
+  follow in the same milestone.
+- Android: page provenance is now verified by the Rust core over UniFFI — the app decodes page CBOR,
+  checks the Ed25519 manifest signature over the canonical body, the site key, version, and every
+  referenced page/asset block hash and size before showing "CHECKED"; tamper, wrong-site,
+  unsupported-version and unsafe-text states fail closed (223 JVM tests, host FFI). Bridge/page
+  ingestion and image tiers remain future Android slices.
+- Pages: v0.9 image tiers inside OMPage bundles — the v0.8 pack rejection is replaced by a checked
+  image policy (manifest-listed block, `image/png|jpeg|webp|avif`, profile cap ≤ 24 KiB), a
+  deterministic `image-site` fixture, CLI `site.json` asset resolution and verification, a
+  token-authenticated `GET /api/pages/sites/:key/block/:id` bridge read, and a profile-aware web
+  "Load image" renderer with a bounded LRU byte cache; v0.8 manifests without assets still verify
+  and page deltas still refuse asset changes. No OMP/1 wire or vector change.
 
 - Bridge: v0.9 page-delta ingest — `application/openmesh-page-delta+cbor` resources are verified
   and applied against the cached base (fail-closed on base version/hash, replay, rollback,
