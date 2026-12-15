@@ -438,6 +438,7 @@ live-editable in the panel (and via `POST /api/backbone/config`), and persisted 
 | idle timeout | 90 s without traffic | drops dead peers | leave (clients reconnect with backoff) |
 | per-peer queue cap | engine/bridge default | backpressure on slow peers | keep; raising risks memory blow-up |
 | `auth` | `token` | token HMAC vs `open` | never `open` on a public port |
+| `protocol` | `v1` | OBB wire revision: `v1`, `v2` or `auto` | leave `v1`; see §10.1 before touching it |
 | `allowlist` | empty | node-id allowlist in addition to the token | clubs/known peers; combine with token |
 | `store_forward` | on for relay-class | retain envelopes for offline peers | disable on a pure relay hub or when disk-bound |
 | `ping_interval_s`, `stats_push_s` | 30 s | keepalive/RTT and panel pressure | raise to 60 s on very large peer counts |
@@ -474,6 +475,42 @@ and throughput saturated (uplink or fan-out). Change one knob at a time and re-m
 Backbone protocol compatibility: OBB/1 is versioned in the handshake (`obb/1`, `v:1`). v0.2.x
 keeps it; a future change will be negotiated, and the release notes will say whether mixed-version
 peers work. Keep at least one previous binary on disk for rollback.
+
+### 10.1 OBB/2 opt-in flag and migration (not externally reviewed)
+
+OBB/2 is the proposed mutual-authentication/encryption revision in
+[BACKBONE.md §3b](../architecture/BACKBONE.md#3b-obb2--mutually-authenticated-encrypted-sessions-opt-in-proposed).
+**It is not externally reviewed, is not enabled by default and is not wired into the live
+listener in this build.** Do not enable it on a production backbone yet.
+
+What the flag does today:
+
+* `protocol` (`backbone.json`, `POST /api/backbone/config`, `GET /api/backbone`) accepts `v1`
+  (default), `v2` and `auto`. A file with an unknown value falls back to `v1`; the API rejects an
+  unknown value.
+* Connection strings carry `v=1`, `v=2` or `v=auto`. Existing `v=1` strings are unchanged.
+* `protocol: "v2"` on a listener fails to start with an explicit error ("OBB/2 listener wiring is
+  not enabled in this build"). A link with `v=2` refuses to dial rather than silently using OBB/1.
+  This is deliberate: a requested revision must never be downgraded. `auto` currently serves
+  OBB/1 only.
+* No OMP/1 radio change: firmware, `PROTO_VERSION` and golden vectors are untouched.
+
+When OBB/2 is activated (after owner acceptance and external review), the intended migration is:
+
+1. Upgrade every bridge on the link first; keep `protocol: "v1"` and existing `v=1` URLs.
+2. Switch the **server** to `protocol: "auto"` for the upgrade window (accepts both revisions).
+3. Re-issue the connection string with `node=` (pin) and `v=2`; the OBB/2 client requires the pin
+   and refuses an OBB/1 answer. Update each link (`PUT /api/backbone/links/{name}`).
+4. Once all peers show the OBB/2 authentication label, set the listener to `protocol: "v2"` and
+   retire `auto`.
+5. Rotate the bootstrap token as usual; the token still authorizes the attempt, while the
+   identity proof authorizes the peer.
+6. Keep the previous binary for rollback. There is no in-band downgrade from a v2 peer.
+
+Operational checks: `GET /api/backbone` reports `protocol`; peer rows report the session
+authentication label (`token`/`open` for OBB/1, OBB/2 when wired). `auth_failures` and the panel's
+peer table remain the first place to look after a protocol change. Never expose the API port
+(§9b); OBB/2 does not replace firewall/VPN hygiene, and it is **not** TLS/Web-PKI interoperability.
 
 ---
 

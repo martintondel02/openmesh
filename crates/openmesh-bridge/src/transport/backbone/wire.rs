@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use openmesh_core::NodeId;
 
+use super::Protocol;
+
 /// Protocol string in the `hello` control message.
 pub const OBB_PROTO: &str = "obb/1";
 /// Protocol version in the `hello` control message.
@@ -260,20 +262,72 @@ pub enum WireMessage {
 // Framing
 // ---------------------------------------------------------------------------------------------
 
+/// A raw OBB message after the length prefix: the kind byte and its payload.
+#[derive(Clone, Debug)]
+pub struct RawMessage {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Encode one control message as the inner OBB message bytes (`kind 0x00 || CBOR`).
+pub fn encode_control(msg: &ControlMsg) -> WireResult<Vec<u8>> {
+    let mut cbor = Vec::new();
+    ciborium::into_writer(msg, &mut cbor)
+        .map_err(|e| WireError::Protocol(format!("cbor encode: {e}")))?;
+    let mut message = Vec::with_capacity(cbor.len() + 1);
+    message.push(KIND_CONTROL);
+    message.extend_from_slice(&cbor);
+    Ok(message)
+}
+
+/// Encode one OMP/1 frame as the inner OBB message bytes (`kind 0x01 || frame`).
+pub fn encode_frame(frame: &[u8]) -> WireResult<Vec<u8>> {
+    if frame.is_empty() {
+        return Err(WireError::Protocol("empty OMP frame".into()));
+    }
+    let mut message = Vec::with_capacity(frame.len() + 1);
+    message.push(KIND_FRAME);
+    message.extend_from_slice(frame);
+    Ok(message)
+}
+
+/// Decode inner OBB message bytes (`kind || payload`) into a [`WireMessage`].
+pub fn decode_message_bytes(bytes: &[u8]) -> WireResult<WireMessage> {
+    let Some((kind, payload)) = bytes.split_first() else {
+        return Err(WireError::Protocol("empty OBB message".into()));
+    };
+    match *kind {
+        KIND_CONTROL => {
+            let msg: ControlMsg = ciborium::from_reader(payload)
+                .map_err(|e| WireError::Protocol(format!("control cbor: {e}")))?;
+            Ok(WireMessage::Control(msg))
+        }
+        KIND_FRAME => Ok(WireMessage::Frame(payload.to_vec())),
+        other => Ok(WireMessage::Unknown(other)),
+    }
+}
+
 /// Encode and write one control message.
 pub async fn write_control<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &ControlMsg,
 ) -> WireResult<()> {
-    let mut cbor = Vec::new();
-    ciborium::into_writer(msg, &mut cbor)
-        .map_err(|e| WireError::Protocol(format!("cbor encode: {e}")))?;
-    write_message(writer, KIND_CONTROL, &cbor).await
+    let message = encode_control(msg)?;
+    write_message(writer, KIND_CONTROL, &message[1..]).await
 }
 
 /// Encode and write one OMP/1 frame as a `kind 0x01` message.
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> WireResult<()> {
     write_message(writer, KIND_FRAME, frame).await
+}
+
+/// Write one raw OBB message (`kind` plus `payload`, excluding the `kind` byte).
+pub async fn write_raw_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> WireResult<()> {
+    write_message(writer, kind, payload).await
 }
 
 async fn write_message<W: AsyncWrite + Unpin>(
@@ -294,8 +348,10 @@ async fn write_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read one OBB/1 message. Returns `None` on a clean EOF.
-pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> WireResult<Option<WireMessage>> {
+/// Read one raw OBB message. Returns `None` on a clean EOF.
+pub async fn read_raw_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> WireResult<Option<RawMessage>> {
     let mut header = [0u8; 2];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -316,13 +372,23 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> WireResult<Op
             WireError::Io(e)
         }
     })?;
-    match payload[0] {
+    let kind = payload[0];
+    payload.remove(0);
+    Ok(Some(RawMessage { kind, payload }))
+}
+
+/// Read one OBB/1 message. Returns `None` on a clean EOF.
+pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> WireResult<Option<WireMessage>> {
+    let Some(message) = read_raw_message(reader).await? else {
+        return Ok(None);
+    };
+    match message.kind {
         KIND_CONTROL => {
-            let msg: ControlMsg = ciborium::from_reader(&payload[1..])
+            let msg: ControlMsg = ciborium::from_reader(&message.payload[..])
                 .map_err(|e| WireError::Protocol(format!("control cbor: {e}")))?;
             Ok(Some(WireMessage::Control(msg)))
         }
-        KIND_FRAME => Ok(Some(WireMessage::Frame(payload[1..].to_vec()))),
+        KIND_FRAME => Ok(Some(WireMessage::Frame(message.payload))),
         other => Ok(Some(WireMessage::Unknown(other))),
     }
 }
@@ -445,6 +511,7 @@ pub struct ClientHandshakeParams<'a> {
 }
 
 /// Handshake result from the server's point of view.
+#[derive(Debug)]
 pub struct ServerHandshakeInfo {
     pub node_id: NodeId,
     pub app: String,
@@ -484,6 +551,18 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     params: &ServerHandshakeParams<'_>,
 ) -> WireResult<ServerHandshakeInfo> {
     let hello = read_control_step(stream, params.timeout).await?;
+    server_handshake_with_hello(stream, params, hello).await
+}
+
+/// Continue the OBB/1 server handshake after the caller already read the first control message.
+///
+/// Used by the protocol-selecting accept loop (`protocol: "auto"`); the behaviour and wire bytes
+/// are identical to [`server_handshake`] for the same `hello`.
+pub async fn server_handshake_with_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    params: &ServerHandshakeParams<'_>,
+    hello: ControlMsg,
+) -> WireResult<ServerHandshakeInfo> {
     let (client_id, client_nonce, app, caps) = match hello {
         ControlMsg::Hello {
             proto,
@@ -731,6 +810,9 @@ pub struct ConnectionString {
     pub token: Option<String>,
     pub node: Option<NodeId>,
     pub name: Option<String>,
+    /// Requested OBB wire revision. Defaults to `v1`; absent `v=`/unknown historical values
+    /// parse as `v1` for compatibility, but an explicitly invalid value is rejected.
+    pub protocol: Protocol,
 }
 
 impl ConnectionString {
@@ -800,7 +882,7 @@ pub fn format_connection_string(connection: &ConnectionString) -> String {
     if let Some(name) = &connection.name {
         out.push_str(&format!("&name={}", percent_encode(name)));
     }
-    out.push_str("&v=1");
+    out.push_str(&format!("&v={}", connection.protocol.as_wire_version()));
     out
 }
 
@@ -816,6 +898,7 @@ pub fn parse_connection_string(input: &str) -> Result<ConnectionString, String> 
     let mut token = None;
     let mut node = None;
     let mut name = None;
+    let mut protocol = Protocol::V1;
     for pair in rest.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = percent_decode(value);
@@ -835,6 +918,11 @@ pub fn parse_connection_string(input: &str) -> Result<ConnectionString, String> 
                 )
             }
             "name" => name = Some(value),
+            "v" => {
+                protocol = Protocol::parse(&value).ok_or_else(|| {
+                    format!("invalid protocol version {value:?} (use v1, v2 or auto)")
+                })?
+            }
             _ => {}
         }
     }
@@ -846,6 +934,7 @@ pub fn parse_connection_string(input: &str) -> Result<ConnectionString, String> 
         token,
         node,
         name,
+        protocol,
     })
 }
 
@@ -1019,12 +1108,37 @@ mod tests {
             token: Some(generate_token()),
             node: Some(NodeId::new([1, 2, 3, 4, 5, 6, 7, 8])),
             name: Some("oslo backbone".into()),
+            protocol: Protocol::V1,
         };
         let text = format_connection_string(&connection);
         assert!(text.starts_with("openmesh://backbone?host=mesh.example.org&port=9443"));
         assert!(text.contains("name=oslo%20backbone"));
         assert_eq!(parse_connection_string(&text).unwrap(), connection);
         assert!(parse_connection_string("http://example.com").is_err());
+    }
+
+    #[test]
+    fn connection_string_protocol_revision() {
+        let base = "openmesh://backbone?host=mesh.example.org&port=9443&token=abc";
+        // Absent `v=` keeps the historical default.
+        assert_eq!(
+            parse_connection_string(base).unwrap().protocol,
+            Protocol::V1
+        );
+        for protocol in [Protocol::V1, Protocol::V2, Protocol::Auto] {
+            let connection = ConnectionString {
+                host: "mesh.example.org".into(),
+                port: 9443,
+                token: Some("abc".into()),
+                node: Some(NodeId::new([1, 2, 3, 4, 5, 6, 7, 8])),
+                name: None,
+                protocol,
+            };
+            let text = format_connection_string(&connection);
+            assert_eq!(parse_connection_string(&text).unwrap(), connection);
+        }
+        // An explicitly unknown revision must fail closed instead of silently becoming v1.
+        assert!(parse_connection_string(&format!("{base}&v=v9")).is_err());
     }
 
     #[test]

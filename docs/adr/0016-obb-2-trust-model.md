@@ -1,9 +1,9 @@
 # ADR 0016 — OBB/2 backbone trust model
 
-* **Status:** proposed — deferred (v0.7.2 shipped without it; design only, no implementation before
-  external review). Scope: OBB/2 per-peer Ed25519/X25519 authenticated and encrypted sessions with
-  native TLS, replacing the shared-token-plus-allowlist trust model of OBB/1.
-* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13)
+* **Status:** **proposed — implemented behind the opt-in protocol flag; default stays v1;
+  activation pending owner acceptance + external crypto review.** The implementation is not
+  externally reviewed and MUST NOT be enabled by default.
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; implementation note added 2026-12-15)
 * **Decision record:** supersedes the trust section of [ADR 0009](0009-backbone-mode.md) for the
   OBB/2 transition; implementation contract for [BACKBONE.md](../architecture/BACKBONE.md)
 * **Related:** [ADR 0003](0003-static-ecdh-then-ratchet.md) (static ECDH),
@@ -73,6 +73,36 @@ the design direction so the implementation is a reviewable increment rather than
 - Interop: v2↔v2 across two real in-process bridges (existing duplex test style), v2↔v1 refused,
   `auto` mode with one v1 peer during migration.
 - Docs/help: `BACKBONE.md`, operations guide, setup payload/QR, control-panel copy; threat model.
+
+## 4a. Implementation note (2026-12-15)
+
+Behind the opt-in `protocol: "v1" | "v2" | "auto"` setting (default `v1`) there is now an OBB/2
+module in `crates/openmesh-bridge/src/transport/backbone/obb2.rs`: version negotiation, mutual
+Ed25519 identity proof over a transcript that binds both node ids, both nonces, both ephemeral
+X25519 identities, capabilities, session id and protocol version; ephemeral X25519 + HKDF-SHA256
+per-direction keys; XChaCha20-Poly1305 records with strict per-direction monotonic counters
+(replay/reorder/truncation/tamper rejected); mandatory server pinning; token kept as bootstrap
+authorization; downgrade refusal; bounded handshake sizes/timeouts. It reuses the core
+`Identity`/`PublicIdentity`/`dm_key` primitives and adds no dependency and no OMP/1 wire/vector
+change. The normative wire contract is `docs/architecture/BACKBONE.md` §3b.
+
+**Live wiring is deliberately incomplete.** The backbone manager is constructed without the
+bridge signing identity (it is owned by the engine in `lib.rs`), so a `v2` listener refuses to start
+with an explicit error, a `v=2` link refuses to dial instead of silently using OBB/1, and `auto`
+currently serves OBB/1 only. The module and configuration are covered by in-process duplex tests in
+`crates/openmesh-bridge/tests/backbone_obb2.rs`; the remaining step is passing a narrow signing
+capability (or the identity) into `BackboneManager::new` and the link loop in `lib.rs`/`main.rs`,
+then switching the accept loop and session I/O to the sealed codec. A `--protocol` CLI flag is also
+not present yet (config file/API/connection string only).
+
+New bridge-only domain strings: `openmesh/v1/obb2/handshake`, `/token`, `/session`, `/c2s`,
+`/s2c`, `/frame`. They follow the existing `openmesh/v1/...` convention but are not OMP/1 payload
+domains; they need review together with the transcript/nonce construction before activation.
+
+Open review items: the core `dm_key` helper does not expose an X25519 low-order/contributory
+check; tokenless `open` mode is refused entirely for v2 (stricter than the "loopback/testing only"
+wording in §2.4); there is no rekey/ratchet, revocation or separate backbone identity; records
+are not padded (length/timing metadata remains).
 
 ## 5. Open questions for the human owner
 

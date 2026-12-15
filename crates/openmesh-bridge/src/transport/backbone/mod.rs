@@ -14,6 +14,7 @@
 //! other local transports by the core runtime.
 
 pub mod client;
+pub mod obb2;
 pub mod server;
 pub mod wire;
 
@@ -82,6 +83,56 @@ fn default_stats_push() -> u16 {
 fn default_true() -> bool {
     true
 }
+fn default_protocol() -> String {
+    "v1".to_string()
+}
+
+/// OBB wire revision selected for a backbone listener or outbound link.
+///
+/// `V1` keeps the OBB/1 shared-token handshake byte-identical; `V2` requires the OBB/2 mutual
+/// identity handshake (ADR 0016); `Auto` is the migration mode that may use OBB/1 when the peer
+/// does not speak OBB/2. The default is and remains `V1` until the owner accepts OBB/2 after
+/// external review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Protocol {
+    #[default]
+    #[serde(rename = "v1")]
+    V1,
+    #[serde(rename = "v2")]
+    V2,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Historical `v=` connection-string spelling (`"1"`, `"2"`, `"auto"`). The v1 spelling stays
+    /// `v=1` byte-for-byte so existing OBB/1 connection strings are unchanged.
+    pub fn as_wire_version(self) -> &'static str {
+        match self {
+            Self::V1 => "1",
+            Self::V2 => "2",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parse an operator-supplied protocol value (case-insensitive, trimmed).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "v1" | "obb/1" | "1" => Some(Self::V1),
+            "v2" | "obb/2" | "2" => Some(Self::V2),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
 
 /// Persisted backbone server configuration. The token is a base64url (no padding) encoding of
 /// 32 random bytes; it is never returned by read APIs.
@@ -112,6 +163,10 @@ pub struct BackboneConfig {
     pub ping_interval_s: u16,
     #[serde(default = "default_stats_push")]
     pub stats_push_s: u16,
+    /// OBB wire revision: `"v1"` (default), `"v2"` or `"auto"`. Stored as a string so an operator
+    /// typo cannot invalidate the whole file; [`BackboneConfig::clamp`] normalises it to `"v1"`.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
 }
 
 impl Default for BackboneConfig {
@@ -129,6 +184,7 @@ impl Default for BackboneConfig {
             public_host: None,
             ping_interval_s: default_ping_interval(),
             stats_push_s: default_stats_push(),
+            protocol: default_protocol(),
         }
     }
 }
@@ -151,6 +207,11 @@ impl BackboneConfig {
             .iter()
             .filter_map(|id| NodeId::from_hex(id).ok())
             .collect()
+    }
+
+    /// Selected OBB wire revision. Unknown persisted values fall back to `v1` (the safe default).
+    pub fn protocol(&self) -> Protocol {
+        Protocol::parse(&self.protocol).unwrap_or_default()
     }
 
     /// Clamp/normalize user-provided values per `BACKBONE.md` §5.
@@ -176,6 +237,7 @@ impl BackboneConfig {
         }
         self.ping_interval_s = self.ping_interval_s.clamp(5, 3600);
         self.stats_push_s = self.stats_push_s.clamp(1, 3600);
+        self.protocol = self.protocol().as_str().to_string();
         self.allowlist = self
             .allowlist
             .iter()
@@ -203,6 +265,7 @@ impl BackboneConfig {
             "public_host": self.public_host,
             "ping_interval_s": self.ping_interval_s,
             "stats_push_s": self.stats_push_s,
+            "protocol": self.protocol(),
             "mode": mode,
             "peers": peers,
         })
@@ -362,6 +425,8 @@ pub struct ConfigOverrides {
     pub name: Option<String>,
     pub public_host: Option<String>,
     pub ping_interval_s: Option<u16>,
+    /// OBB wire revision override (`"v1"`, `"v2"` or `"auto"`).
+    pub protocol: Option<String>,
 }
 
 impl ConfigOverrides {
@@ -377,6 +442,7 @@ impl ConfigOverrides {
             && self.name.is_none()
             && self.public_host.is_none()
             && self.ping_interval_s.is_none()
+            && self.protocol.is_none()
     }
 
     fn apply_to(&self, config: &mut BackboneConfig) {
@@ -412,6 +478,9 @@ impl ConfigOverrides {
         }
         if let Some(ping) = self.ping_interval_s {
             config.ping_interval_s = ping;
+        }
+        if let Some(protocol) = &self.protocol {
+            config.protocol = protocol.clone();
         }
     }
 }
@@ -1174,6 +1243,16 @@ impl BackboneManager {
             }
             config
         };
+        // Safety gate until OBB/2 is wired into the listener: never start an OBB/2 listener that
+        // would silently speak OBB/1. `auto` is allowed to serve OBB/1 during the migration window;
+        // v2-capable peers are refused by the v2 client rather than downgraded.
+        if config.protocol() == Protocol::V2 {
+            return Err(
+                "OBB/2 listener wiring is not enabled in this build (the backbone manager has no \
+                 signing identity yet); set backbone protocol to \"v1\" or \"auto\""
+                    .to_string(),
+            );
+        }
         let address = format!("{}:{}", config.bind, config.port);
         let listener = tokio::net::TcpListener::bind(&address)
             .await
@@ -1759,6 +1838,12 @@ impl BackboneManager {
             config.stats_push_s =
                 u16::try_from(value).map_err(|_| "stats_push_s out of range".to_string())?;
         }
+        if let Some(value) = object.get("protocol").and_then(|v| v.as_str()) {
+            if Protocol::parse(value).is_none() {
+                return Err("protocol must be \"v1\", \"v2\" or \"auto\"".to_string());
+            }
+            config.protocol = value.trim().to_ascii_lowercase();
+        }
         if let Some(value) = object.get("join_url").and_then(|v| v.as_str()) {
             join_request = Some(value.to_string());
         }
@@ -1920,6 +2005,7 @@ impl BackboneManager {
                 .then(|| config.token.clone()),
             node: Some(self.own_node_id),
             name: Some(config.name.clone()),
+            protocol: config.protocol(),
         };
         let connection_string = format_connection_string(&connection);
         let listen = format!("{}:{}", config.bind, port);
@@ -1942,6 +2028,7 @@ impl BackboneManager {
             "connection_string": connection_string,
             "token_set": !config.token.is_empty(),
             "auth": config.auth,
+            "protocol": config.protocol(),
             "steps": [
                 {
                     "title": "Install OpenMesh",
@@ -2544,6 +2631,7 @@ mod tests {
         config.public_host = Some("h".repeat(400));
         config.allowlist = vec!["zzzz".into(), "0102030405060708".into()];
         config.auth = "weird".into();
+        config.protocol = "nonsense".into();
         config.clamp();
         assert_eq!(config.port, 0);
         assert_eq!(config.max_peers, 256);
@@ -2551,6 +2639,9 @@ mod tests {
         assert_eq!(config.public_host.as_ref().unwrap().chars().count(), 255);
         assert_eq!(config.allowlist, vec!["0102030405060708".to_string()]);
         assert_eq!(config.auth, "token");
+        // Unknown protocol values fall back to the safe default instead of invalidating the file.
+        assert_eq!(config.protocol, "v1");
+        assert_eq!(config.protocol(), Protocol::V1);
     }
 
     #[test]
@@ -2568,12 +2659,27 @@ mod tests {
             public_host: Some("mesh.example.org".into()),
             ping_interval_s: 20,
             stats_push_s: 10,
+            protocol: "v2".into(),
         };
         let text = serde_json::to_string(&config).unwrap();
         let back: BackboneConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back.token, config.token);
         assert_eq!(back.auth_mode(), AuthMode::Open);
         assert_eq!(back.port, 1234);
+        assert_eq!(back.protocol(), Protocol::V2);
+        assert!(text.contains("\"protocol\":\"v2\""));
+    }
+
+    #[test]
+    fn config_protocol_defaults_and_legacy_files() {
+        // A file written before OBB/2 has no `protocol` key: it must deserialize as v1.
+        let legacy: BackboneConfig =
+            serde_json::from_str(r#"{"enabled":true,"port":9443}"#).unwrap();
+        assert_eq!(legacy.protocol, "v1");
+        assert_eq!(legacy.protocol(), Protocol::V1);
+        assert_eq!(Protocol::parse("AUTO").unwrap(), Protocol::Auto);
+        assert_eq!(Protocol::parse("v2").unwrap(), Protocol::V2);
+        assert!(Protocol::parse("v3").is_none());
     }
 
     #[test]

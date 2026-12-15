@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use super::wire::{self, ClientHandshakeParams};
-use super::{BackboneManager, ClientLink, PeerDirection, WireError};
+use super::{BackboneManager, ClientLink, PeerDirection, Protocol, WireError};
 
 /// Run one outbound link's reconnect loop until the link stop flag or bridge shutdown fires.
 pub async fn client_loop(
@@ -24,6 +24,24 @@ pub async fn client_loop(
     let join = &link.target;
     let mut backoff = join.reconnect_min_ms;
     let address = join.connection.authority();
+    // OBB/2 client wiring needs the bridge signing identity, which the manager does not own yet
+    // (see the ADR-0016 implementation note). Refuse to dial rather than silently downgrade an
+    // explicit `v=2` link to OBB/1. `auto` may use OBB/1 during the migration window.
+    if join.connection.protocol == Protocol::V2 {
+        link.note_error(
+            "OBB/2 client wiring is not enabled in this build; use v=1 (or v=auto during migration)"
+                .to_string(),
+        );
+        link.mark_disconnected();
+        manager.on_link_loop_exit(&link).await;
+        return;
+    }
+    if join.connection.protocol == Protocol::Auto {
+        tracing::info!(
+            link = %link.name,
+            "backbone link requested protocol auto; using OBB/1 until OBB/2 client wiring lands"
+        );
+    }
     if join.connection.token.is_some() && join.token_key.is_none() {
         // A configured token that does not decode to 32 bytes can never authenticate; treat it
         // as a configuration error instead of silently connecting in a weaker mode.
