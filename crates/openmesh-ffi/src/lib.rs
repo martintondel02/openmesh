@@ -19,6 +19,8 @@
 
 uniffi::setup_scaffolding!();
 
+mod pages;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

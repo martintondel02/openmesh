@@ -92,7 +92,24 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = false
-        unitTests.all { it.systemProperty("openmesh.repoRoot", repoRoot.absolutePath) }
+        unitTests.all {
+            it.systemProperty("openmesh.repoRoot", repoRoot.absolutePath)
+            // JVM page-provenance tests call the same Rust verifier that ships in the APK. The
+            // host cdylib is built by apps/android/scripts/build-ffi.sh (CI runs it before Gradle).
+            val osName = System.getProperty("os.name").lowercase()
+            val hostFfiName = when {
+                osName.contains("mac") -> "libopenmesh_ffi.dylib"
+                osName.contains("win") -> "openmesh_ffi.dll"
+                else -> "libopenmesh_ffi.so"
+            }
+            val hostFfi = File(repoRoot, "target/debug/$hostFfiName")
+            if (hostFfi.isFile) {
+                it.systemProperty(
+                    "uniffi.component.openmesh_ffi.libraryOverride",
+                    hostFfi.absolutePath,
+                )
+            }
+        }
     }
 
     lint {
@@ -166,6 +183,9 @@ dependencies {
 
     // UniFFI-generated Kotlin uses JNA to load libopenmesh_ffi.so.
     implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // Desktop JNA for JVM unit tests that exercise the host Rust verifier; the @aar above only
+    // contains Android native dispatch libraries.
+    testImplementation("net.java.dev.jna:jna:5.14.0@jar")
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

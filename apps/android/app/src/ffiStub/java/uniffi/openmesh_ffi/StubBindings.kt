@@ -129,3 +129,118 @@ class OpenMeshNode(seed: ByteArray, config: FfiConfig) {
     fun exportState(): ByteArray = "stub-state".toByteArray()
     fun importState(state: ByteArray) = Unit
 }
+
+// ---------------------------------------------------------------------------------------------
+// OMPage verification stub (mirrors crates/openmesh-ffi/src/pages.rs).
+//
+// The stub cannot verify Ed25519 signatures, so these entry points fail closed. Run
+// apps/android/scripts/build-ffi.sh to compile with the real Rust verifier.
+// ---------------------------------------------------------------------------------------------
+
+sealed class FfiManifestInput {
+    data class Envelope(val `bytes`: ByteArray) : FfiManifestInput()
+    data class BodyAndSignature(val `body`: ByteArray, val `signature`: ByteArray) : FfiManifestInput()
+}
+
+data class FfiPageBlockBytes(val `path`: String, val `bytes`: ByteArray) {
+    override fun equals(other: Any?): Boolean = this === other
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+
+data class FfiPageInfo(
+    val `v`: UInt,
+    val `blockIdHex`: String,
+    val `size`: UInt,
+    val `blockCount`: UInt,
+    val `unsupportedBlocks`: UInt,
+    val `blockedLinks`: List<UInt>,
+    val `imageBlockIdsHex`: List<String>,
+)
+
+data class FfiManifestPage(
+    val `path`: String,
+    val `title`: String,
+    val `blockIdHex`: String,
+    val `size`: UInt,
+)
+
+data class FfiManifestAsset(val `blockIdHex`: String, val `mime`: String, val `size`: UInt)
+
+data class FfiManifestInfo(
+    val `v`: UInt,
+    val `siteKeyHex`: String,
+    val `version`: ULong,
+    val `updatedMs`: ULong,
+    val `index`: String,
+    val `pages`: List<FfiManifestPage>,
+    val `assets`: List<FfiManifestAsset>,
+    val `bodySha256Hex`: String,
+    val `envelopeSha256Hex`: String,
+    val `envelopeSize`: UInt,
+)
+
+data class FfiVerifiedPage(
+    val `path`: String,
+    val `title`: String,
+    val `blockIdHex`: String,
+    val `size`: UInt,
+    val `page`: FfiPageInfo,
+)
+
+data class FfiPageVerification(val `manifest`: FfiManifestInfo, val `page`: FfiVerifiedPage)
+
+data class FfiSiteVerification(
+    val `manifest`: FfiManifestInfo,
+    val `pages`: List<FfiVerifiedPage>,
+    val `missingPaths`: List<String>,
+    val `complete`: Boolean,
+)
+
+sealed class PageVerifyException : Exception() {
+    class InvalidInput(val `detail`: String) : PageVerifyException()
+    class InvalidSiteKey(val `detail`: String) : PageVerifyException()
+    class PageTooLarge(val `size`: UInt, val `max`: UInt) : PageVerifyException()
+    class ManifestTooLarge(val `size`: UInt, val `max`: UInt) : PageVerifyException()
+    class MalformedPage(val `detail`: String) : PageVerifyException()
+    class UnsupportedPageVersion(val `version`: UByte) : PageVerifyException()
+    class UnsafeText(val `detail`: String) : PageVerifyException()
+    class MalformedManifest(val `detail`: String) : PageVerifyException()
+    class UnsupportedManifestVersion(val `version`: UByte) : PageVerifyException()
+    class SignatureInvalid : PageVerifyException()
+    class SiteMismatch(val `manifestSite`: String, val `requestedSite`: String) : PageVerifyException()
+    class UnknownPage(val `path`: String) : PageVerifyException()
+    class DuplicatePage(val `path`: String) : PageVerifyException()
+    class BlockHashMismatch(
+        val `path`: String,
+        val `expected`: String,
+        val `actual`: String,
+    ) : PageVerifyException()
+    class BlockSizeMismatch(
+        val `path`: String,
+        val `expected`: UInt,
+        val `actual`: UInt,
+    ) : PageVerifyException()
+}
+
+fun openmeshPageDecode(pageCbor: ByteArray): FfiPageInfo = stubPageVerifierUnavailable()
+
+fun openmeshPageManifestVerify(manifest: FfiManifestInput, siteKeyHex: String): FfiManifestInfo =
+    stubPageVerifierUnavailable()
+
+fun openmeshPageVerify(
+    manifest: FfiManifestInput,
+    siteKeyHex: String,
+    path: String,
+    pageCbor: ByteArray,
+): FfiPageVerification = stubPageVerifierUnavailable()
+
+fun openmeshPageVerifyBlocks(
+    manifest: FfiManifestInput,
+    siteKeyHex: String,
+    pageBlocks: List<FfiPageBlockBytes>,
+): FfiSiteVerification = stubPageVerifierUnavailable()
+
+private fun stubPageVerifierUnavailable(): Nothing =
+    throw IllegalStateException(
+        "OpenMesh page verification is not linked in this stub build; run apps/android/scripts/build-ffi.sh",
+    )

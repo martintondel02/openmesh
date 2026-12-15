@@ -25,9 +25,9 @@ class PagesFixtureReplayTest {
         } ?: error("content/pages/fixtures/text-site not found from ${File(".").absolutePath}")
     }
     private val fixtureRoot = File(repoRoot, "content/pages/fixtures/text-site")
-    private val source = PageFixtureSource { name ->
-        File(fixtureRoot, name.removePrefix("text-site/")).readBytes()
-    }
+    private val source = PageFixtureSource(
+        read = { name -> File(fixtureRoot, name.removePrefix("text-site/")).readBytes() },
+    )
     private val expected = Json { ignoreUnknownKeys = true }.decodeFromString<FixtureExpected>(
         File(fixtureRoot, "expected.json").readText(),
     )
@@ -176,6 +176,8 @@ class PagesFixtureReplayTest {
             assertTrue("${entry.path}: $loaded", loaded is FixturePageResult.Loaded)
             loaded as FixturePageResult.Loaded
             assertTrue(loaded.page.checked)
+            assertEquals(PageProvenance.CHECKED, loaded.page.provenance)
+            assertEquals(expected.manifestBodySha256, loaded.page.manifest.bodySha256Hex)
             assertEquals(entry.block, loaded.page.blockId)
             assertEquals(entry.size, loaded.page.size)
             assertEquals(FixturePageSourceKind.CANONICAL_CBOR, loaded.page.source)
@@ -192,17 +194,157 @@ class PagesFixtureReplayTest {
 
     @Test
     fun `fixture source refuses a page whose bytes do not match the manifest`() {
-        val tampered = PageFixtureSource { name ->
-            val bytes = File(fixtureRoot, name.removePrefix("text-site/")).readBytes()
-            if (name.endsWith("blocks/index.cbor")) {
-                bytes.copyOf().also { it[it.lastIndex] = (it[it.lastIndex] + 1).toByte() }
-            } else {
-                bytes
-            }
-        }
+        val tampered = PageFixtureSource(
+            read = { name ->
+                val bytes = File(fixtureRoot, name.removePrefix("text-site/")).readBytes()
+                if (name.endsWith("blocks/index.cbor")) {
+                    bytes.copyOf().also { it[it.lastIndex] = (it[it.lastIndex] + 1).toByte() }
+                } else {
+                    bytes
+                }
+            },
+        )
         val tamperedSite = tampered.loadTextSite()!!
         val result = tampered.loadPage(tamperedSite, "index")
-        assertTrue("$result", result is FixturePageResult.HashMismatch)
+        assertTrue("$result", result is FixturePageResult.Tamper)
+        assertTrue((result as FixturePageResult.Tamper).detail.contains("did not match"))
+    }
+
+    @Test
+    fun `ffi verifies the fixture manifest and every referenced page block`() {
+        val manifest = (site.manifestVerification as ManifestVerifyOutcome.Verified).manifest
+        assertEquals(expected.site, manifest.siteKeyHex)
+        assertEquals(expected.version, manifest.version)
+        assertEquals(expected.index, manifest.index)
+        assertEquals(expected.pages.size, manifest.pages.size)
+        assertEquals(expected.manifestBodySha256, manifest.bodySha256Hex)
+        assertEquals(expected.manifestEnvelopeSha256, manifest.envelopeSha256Hex)
+        assertEquals(expected.manifestEnvelopeSize, manifest.envelopeSize)
+
+        val blocks = expected.pages.map { entry ->
+            PageBlockBytes(
+                path = entry.path,
+                bytes = File(fixtureRoot, "blocks/${entry.path}.cbor").readBytes(),
+            )
+        }
+        val verified = FfiPageVerifier().verifyBlocks(
+            site.manifestEnvelope,
+            site.siteKey,
+            blocks,
+        )
+        assertTrue("$verified", verified is SiteVerifyOutcome.Verified)
+        verified as SiteVerifyOutcome.Verified
+        assertTrue(verified.complete)
+        assertEquals(5, verified.pages.size)
+        assertTrue(verified.missingPaths.isEmpty())
+        assertEquals(expected.pages.map { it.path }, verified.pages.map { it.path })
+        for (page in verified.pages) {
+            assertEquals(1, page.info.v)
+            val loaded = source.loadPage(site, page.path) as FixturePageResult.Loaded
+            assertEquals(PageProvenance.CHECKED, loaded.page.provenance)
+            assertEquals(page.blockIdHex, loaded.page.blockId)
+        }
+    }
+
+    @Test
+    fun `wrong site key maps to the site mismatch state`() {
+        val other = "11".repeat(32)
+        val result = source.loadPage(site.copy(siteKey = other), "index")
+        assertTrue("$result", result is FixturePageResult.SiteMismatch)
+        assertTrue((result as FixturePageResult.SiteMismatch).detail.contains("signed for site"))
+    }
+
+    @Test
+    fun `version two page maps to the unsupported state`() {
+        val v2 = TestCbor.map(
+            "v" to TestCbor.uint(2),
+            "blocks" to TestCbor.array(),
+        )
+        val decoded = FfiPageVerifier().decodePage(v2)
+        assertTrue("$decoded", decoded is PageDecodeVerification.Failed)
+        decoded as PageDecodeVerification.Failed
+        assertEquals(PageProvenance.UNSUPPORTED, decoded.provenance)
+        assertEquals(2, decoded.version)
+    }
+
+    @Test
+    fun `unsupported page verification maps to the unsupported state`() {
+        val unsupported = object : PageVerifier by FfiPageVerifier() {
+            override fun verifyPage(
+                manifestEnvelope: ByteArray,
+                siteKeyHex: String,
+                path: String,
+                pageBytes: ByteArray,
+            ): PageVerifyOutcome = PageVerifyOutcome.Failed(
+                PageProvenance.UNSUPPORTED,
+                "This page uses format version 2; this app reads OMPage v1.",
+                version = 2,
+            )
+        }
+        val unsupportedSource = PageFixtureSource(
+            read = { name -> File(fixtureRoot, name.removePrefix("text-site/")).readBytes() },
+            verifier = unsupported,
+        )
+        val unsupportedSite = unsupportedSource.loadTextSite()!!
+        val result = unsupportedSource.loadPage(unsupportedSite, "index")
+        assertTrue("$result", result is FixturePageResult.Unsupported)
+        result as FixturePageResult.Unsupported
+        assertEquals(2, result.version)
+        assertTrue(result.detail.contains("format version 2"))
+    }
+
+    @Test
+    fun `unsafe text is rejected by the ffi verifier`() {
+        val unsafe = TestCbor.map(
+            "v" to TestCbor.uint(1),
+            "blocks" to TestCbor.array(
+                TestCbor.map(
+                    "type" to TestCbor.text("paragraph"),
+                    "text" to TestCbor.text("a\u0000b"),
+                ),
+            ),
+        )
+        val decoded = FfiPageVerifier().decodePage(unsafe)
+        assertTrue("$decoded", decoded is PageDecodeVerification.Failed)
+        assertEquals(PageProvenance.UNSAFE_TEXT, (decoded as PageDecodeVerification.Failed).provenance)
+    }
+
+    @Test
+    fun `blocked link targets are reported but do not reject the page`() {
+        val blocked = TestCbor.map(
+            "v" to TestCbor.uint(1),
+            "blocks" to TestCbor.array(
+                TestCbor.map(
+                    "type" to TestCbor.text("link"),
+                    "text" to TestCbor.text("External"),
+                    "to" to TestCbor.text("https://example.com"),
+                ),
+            ),
+        )
+        val decoded = FfiPageVerifier().decodePage(blocked)
+        assertTrue("$decoded", decoded is PageDecodeVerification.Verified)
+        assertEquals(listOf(0), (decoded as PageDecodeVerification.Verified).info.blockedLinks)
+        assertTrue(PageParser.parseJson(
+            """{"v":1,"blocks":[{"type":"link","text":"External","to":"https://example.com"}]}""",
+        ) is PageDecodeResult.Success)
+    }
+
+    @Test
+    fun `manifest failure is fail closed before page bytes are read`() {
+        val tamperedManifest = PageFixtureSource(
+            read = { name ->
+                val bytes = File(fixtureRoot, name.removePrefix("text-site/")).readBytes()
+                if (name.endsWith("manifest-envelope.cbor")) {
+                    bytes.copyOf().also { it[it.lastIndex] = (it[it.lastIndex] + 1).toByte() }
+                } else {
+                    bytes
+                }
+            },
+        )
+        val tamperedSite = tamperedManifest.loadTextSite()!!
+        assertTrue(tamperedSite.manifestVerification is ManifestVerifyOutcome.Failed)
+        val result = tamperedManifest.loadPage(tamperedSite, "index")
+        assertTrue("$result", result is FixturePageResult.VerificationFailed)
     }
 
     @Test

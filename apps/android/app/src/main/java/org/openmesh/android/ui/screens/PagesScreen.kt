@@ -50,6 +50,8 @@ import org.openmesh.android.data.pages.PageFailureReason
 import org.openmesh.android.data.pages.PageFixtureSite
 import org.openmesh.android.data.pages.PageFixtureSource
 import org.openmesh.android.data.pages.PageLinkTarget
+import org.openmesh.android.data.pages.PageProvenance
+import org.openmesh.android.data.pages.VerifiedPageInfo
 import org.openmesh.android.data.pages.formatOmAddress
 import org.openmesh.android.data.pages.parseOmAddress
 import org.openmesh.android.data.pages.shortSiteKey
@@ -89,12 +91,14 @@ fun PagesScreen(
     var addressError by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableStateOf<LoadedFixturePage?>(null) }
     var pageError by remember { mutableStateOf<String?>(null) }
+    var securityTitle by remember { mutableStateOf<String?>(null) }
     var securityError by remember { mutableStateOf<String?>(null) }
     var demoUnavailableAddress by remember { mutableStateOf<String?>(null) }
     var pendingMeshLink by remember { mutableStateOf<PageLinkTarget.Mesh?>(null) }
 
     fun showFailure(failure: PageDecodeResult.Failure) {
         page = null
+        securityTitle = null
         securityError = null
         pageError = when (failure.reason) {
             PageFailureReason.UNSUPPORTED_VERSION ->
@@ -120,6 +124,7 @@ fun PagesScreen(
             is FixturePageResult.Loaded -> {
                 page = result.page
                 pageError = null
+                securityTitle = null
                 securityError = null
                 demoUnavailableAddress = null
                 addressInput = formatOmAddress(site.siteKey, path)
@@ -127,15 +132,41 @@ fun PagesScreen(
             }
             FixturePageResult.NotFound -> {
                 page = null
+                securityTitle = null
                 securityError = null
                 pageError = "The example site has no page named “$path”."
                 demoUnavailableAddress = null
                 addressInput = formatOmAddress(site.siteKey, path)
                 addressError = null
             }
-            is FixturePageResult.HashMismatch -> {
+            is FixturePageResult.Tamper -> {
                 page = null
                 pageError = null
+                securityTitle = "This page's content was tampered with"
+                securityError = result.detail
+            }
+            is FixturePageResult.SiteMismatch -> {
+                page = null
+                pageError = null
+                securityTitle = "This page belongs to a different site"
+                securityError = result.detail
+            }
+            is FixturePageResult.Unsupported -> {
+                page = null
+                pageError = null
+                securityTitle = "This page needs a newer version of OpenMesh"
+                securityError = result.detail
+            }
+            is FixturePageResult.UnsafeText -> {
+                page = null
+                pageError = null
+                securityTitle = "This page contains unsafe text"
+                securityError = result.detail
+            }
+            is FixturePageResult.VerificationFailed -> {
+                page = null
+                pageError = null
+                securityTitle = "This page failed its security check"
                 securityError = result.detail
             }
             is FixturePageResult.DecodeFailure -> showFailure(result.failure)
@@ -155,6 +186,7 @@ fun PagesScreen(
                     // Still an in-app state: nothing is fetched or opened outside OpenMesh.
                     page = null
                     pageError = null
+                    securityTitle = null
                     securityError = null
                     demoUnavailableAddress = parsed.address.raw
                     addressInput = parsed.address.raw
@@ -173,6 +205,7 @@ fun PagesScreen(
             return
         }
         pageError = null
+        securityTitle = null
         securityError = null
         demoUnavailableAddress = null
         openPath(site.index)
@@ -271,10 +304,9 @@ fun PagesScreen(
                 }
                 securityError != null -> {
                     InfoStateCard(
-                        title = "This site's content failed its security check",
+                        title = securityTitle ?: "This page failed its security check",
                         detail = securityError!! +
-                            " Nothing from this page was rendered. The page bytes did not match " +
-                            "the example site's manifest hash.",
+                            " Nothing from this page was rendered.",
                         actionLabel = "Open the example site",
                         onAction = { openExampleSite() },
                         helpLabel = "How checking works",
@@ -376,13 +408,22 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val provenance = page?.provenance
                 StatusPill(
-                    if (page?.checked == true) "checked" else "example site",
-                    if (page?.checked == true) MeshPrimary else MeshTertiary,
+                    when (provenance) {
+                        PageProvenance.CHECKED -> "checked"
+                        null -> "example site"
+                        else -> provenance.name.lowercase().replace('_', ' ')
+                    },
+                    when (provenance) {
+                        PageProvenance.CHECKED -> MeshPrimary
+                        null -> MeshTertiary
+                        else -> MaterialTheme.colorScheme.error
+                    },
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "From site ${shortSiteKey(site.siteKey)}",
+                    "From site ${shortSiteKey(page?.manifest?.siteKeyHex ?: site.siteKey)}",
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
@@ -392,8 +433,9 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
                 color = MeshOnSurfaceVariant,
             )
             Text(
-                "Checked means these page bytes match the example site's manifest hash. It does " +
-                    "not mean the content is safe: signing only proves who published it.",
+                "Checked means the Rust core verified the site manifest signature, this site's " +
+                    "key, the manifest version and this page's SHA-256 and size. It does not " +
+                    "mean the content is safe: signing only proves who published it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MeshOnSurfaceVariant,
             )
@@ -402,13 +444,28 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
                     Modifier.padding(vertical = 4.dp),
                     color = MeshOutline,
                 )
-                Text("Site key: ${site.siteKey}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
+                val manifest = page?.manifest
                 Text(
-                    "Manifest v${site.version} · index “${site.index}” · envelope " +
-                        "${site.manifestEnvelopeSize} B",
+                    "Site key: ${manifest?.siteKeyHex ?: site.siteKey}",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Text(
+                    "Manifest v${manifest?.version ?: site.version} · index " +
+                        "“${manifest?.index ?: site.index}” · envelope " +
+                        "${manifest?.envelopeSize ?: site.manifestEnvelopeSize} B · " +
+                        "${manifest?.pages?.size ?: site.pagePaths.size} pages",
                     style = MaterialTheme.typography.labelSmall,
                     color = MeshOnSurfaceVariant,
                 )
+                manifest?.let {
+                    Text(
+                        "Body SHA-256 ${it.bodySha256Hex.take(16)}… · envelope SHA-256 " +
+                            "${it.envelopeSha256Hex.take(16)}…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MeshOnSurfaceVariant,
+                    )
+                }
                 page?.let {
                     Text(
                         "Page ${it.path} · ${it.size} B · block ${it.blockId}",
@@ -416,10 +473,8 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
                         color = MeshOnSurfaceVariant,
                     )
                     Text(
-                        "Decoder: ${it.source.name.lowercase()} · " +
-                            "${it.document.blocks.size} blocks · " +
-                            "${it.document.unknownBlocks} unknown · " +
-                            "${it.document.invalidBlocks} malformed",
+                        "Verifier: Rust core (Ed25519 + SHA-256) · ${it.info.blockCount} blocks · " +
+                            "${it.info.unknownOrInvalidSummary()}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MeshOnSurfaceVariant,
                     )
@@ -428,6 +483,15 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
         }
     }
 }
+
+private fun VerifiedPageInfo.unknownOrInvalidSummary(): String {
+    val unknown = unsupportedBlocks
+    val blocked = blockedLinks.size
+    return buildString {
+        append("$unknown unsupported · $blocked blocked links")
+    }
+}
+
 
 @Composable
 private fun PageFooter(page: LoadedFixturePage, advanced: Boolean) {
