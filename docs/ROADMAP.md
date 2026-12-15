@@ -146,8 +146,9 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 
 - Block-level deltas and version manifests; repeater/room-server page cache with quotas and LRU;
   backbone site mirror (URL → sanitized OMPage, clearly labelled; [ADR-0019](adr/0019-openweb-mirroring.md),
-  [contract](design/pages-mirroring.md)); Android Compose renderer parity; site catalog/announce;
-  image tiers in bundles; profile-aware "load images" affordances.
+  [contract](design/pages-mirroring.md)); Android Compose renderer parity; site catalog/announce
+  ([contract](design/pages-catalog.md)); image tiers in bundles; profile-aware "load images"
+  affordances.
 - Exit criteria: typical update <1 KiB; cached page survives site offline; two clients render the
   same site; cache quotas enforced on a flash-constrained board; mirroring is opt-in and audited
   ([ADR-0019](adr/0019-openweb-mirroring.md)).

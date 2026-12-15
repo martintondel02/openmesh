@@ -1,0 +1,48 @@
+{
+  "$comment": "TEST FIXTURE - deterministic keys, never real identities. A v0.9 site-catalog hint list: three entries, canonical CBOR. Regenerate catalog.cbor/expected.json with the ignored pages_catalog test; see README.md.",
+  "test_key": {
+    "warning": "TEST ONLY: deterministic seed 0x54 repeated 32 times (the same TEST key as content/pages/fixtures/text-site). Never use this key for a real site.",
+    "seed_hex": "5454545454545454545454545454545454545454545454545454545454545454"
+  },
+  "derived_keys": [
+    {
+      "label": "site-two",
+      "domain": "openmesh/test-only/page-catalog/site-two"
+    },
+    {
+      "label": "site-three",
+      "domain": "openmesh/test-only/page-catalog/site-three"
+    }
+  ],
+  "entries": [
+    {
+      "site": "primary",
+      "version": 7,
+      "title": "Trail notes (TEST catalog hint)",
+      "pages": 5,
+      "bytes": 1794,
+      "updated_ms": 1767225600000,
+      "description": "The checked-in TEST text-site, used to verify catalog hints against a real signed manifest."
+    },
+    {
+      "site": "site-two",
+      "version": 3,
+      "title": "Ridge weather (TEST)",
+      "pages": 3,
+      "bytes": 902,
+      "updated_ms": 1767312000000,
+      "channel": "a16d63142854cef4",
+      "description": "TEST-ONLY entry with the Public Mesh home-channel hint. No manifest exists for this key."
+    },
+    {
+      "site": "site-three",
+      "version": 1,
+      "title": "Harbour notices (TEST)",
+      "pages": 2,
+      "bytes": 611,
+      "updated_ms": 1767398400000,
+      "expires_ms": 1767484800000,
+      "description": "TEST-ONLY entry with an explicit expiry, one day after its author-asserted update time."
+    }
+  ]
+}

@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error;
 pub mod fragment;
 pub mod pages;
+pub mod pages_catalog;
 pub mod pages_delta;
 pub mod public_channel;
 pub mod regulatory;
@@ -49,6 +50,10 @@ pub use pages::{
     AssetEntry, Block, BlockId, CachedManifestVersion, ManifestBody, ManifestEnvelope,
     ManifestVersionState, Page, PageAddress, PageEntry, PagePath, SiteKey, VerifiedManifest,
     verify_manifest,
+};
+pub use pages_catalog::{
+    AnnounceLimiter, CATALOG_FORMAT_VERSION, CatalogDocument, CatalogEntry, MIME_PAGE_CATALOG_CBOR,
+    MergeReport, catalog_limits,
 };
 pub use pages_delta::{
     AppliedDelta, DELTA_FORMAT_VERSION, DeltaBlock, MIME_PAGE_DELTA_CBOR, PageDelta,
