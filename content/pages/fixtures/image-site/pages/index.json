@@ -1,0 +1,25 @@
+{
+  "blocks": [
+    {
+      "level": 1,
+      "text": "Ridge map",
+      "type": "heading"
+    },
+    {
+      "text": "A tiny checked-in PNG carried as one OMPage image asset.",
+      "type": "paragraph"
+    },
+    {
+      "alt": "Red, green, blue and white squares",
+      "block": "4d01524111816b3318a093b852f8da4b823b092462d290cc15e0ad401573cd9e",
+      "caption": "2×2 test image",
+      "type": "image"
+    },
+    {
+      "text": "Back to trail notes",
+      "to": "index",
+      "type": "link"
+    }
+  ],
+  "v": 1
+}

@@ -49,7 +49,7 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 | Gap | Current state |
 | --- | --- |
 | `pages serve` authoring preview server | **Not implemented.** Validate and pack locally, publish to a bridge, then browse/read there. |
-| Images inside bundles | **Rejected by the v0.8 packer.** The schema reserves image blocks; the renderer shows a no-download placeholder. |
+| Images inside bundles | **Supported in v0.9.** `site.json` lists image assets; `pages pack` resolves and verifies the files. The renderer shows a no-download placeholder until the user taps **Load image** (with size and profile-aware airtime). |
 | Opening an `om://` link from a chat message | **No message-to-Pages integration yet.** Copy the address into the Pages bar. |
 | Web/CLI-initiated flow C | The bridge API supports explicit pulls; the v0.8 web reader and `pages browse` only read cached copies. |
 | Android renderer parity | v0.9. v0.8 Android clients ignore page resources gracefully. |
@@ -109,9 +109,37 @@ content/pages/fixtures/text-site/
 ```
 
 The descriptor fields are `version` (monotonic per site key), `updated_ms` (author's claim, display
-only), `index` (root page path), `pages[]` (`path`, `title`, `file`) and an optional `channel`
-hint. `assets` must be empty in v0.8. A `test_key` block is accepted for deterministic offline
-tests only; its warning must contain `TEST`, and a production seed must never be used this way.
+only), `index` (root page path), `pages[]` (`path`, `title`, `file`), an optional `channel` hint and
+an optional `assets[]` list for v0.9 image tiers. A `test_key` block is accepted for deterministic
+offline tests only; its warning must contain `TEST`, and a production seed must never be used this
+way.
+
+### 2.3 Images (v0.9)
+
+An `image` block references a content-addressed block. The author lists that block, its MIME and
+the site-relative file in `site.json`:
+
+```json
+{
+  "assets": [
+    {
+      "block": "<SHA-256 of images/ridge.png>",
+      "mime": "image/png",
+      "file": "images/ridge.png"
+    }
+  ]
+}
+```
+
+Supported image MIMEs are `image/png`, `image/jpeg`, `image/webp` and `image/avif`; SVG and other
+types are refused. `block` must be the SHA-256 of the file bytes (for example
+`sha256sum images/ridge.png`). The packer computes the signed `size` from the file, checks the
+hash, MIME and profile cap, and carries the exact bytes in the `.ompb` blocks map. The
+`image-site` fixture under `content/pages/fixtures/` is the checked-in example (a deterministic
+2×2 PNG, 86 B). Readers load an image only after an explicit tap, through
+`GET /api/pages/sites/:key/block/:id`; the page remains readable when the image is absent. Page
+deltas stay page-level and refuse an asset-list change (`pages pack --delta-from` says so); publish
+the full site when images change.
 
 > **Signing.** For a real site, omit `test_key`. `pages pack` then calls the bridge at
 > `--api`/`--token` for its authoring site key and a detached signature over the canonical manifest
@@ -121,7 +149,7 @@ tests only; its warning must contain `TEST`, and a production seed must never be
 > `9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220` and must never sign a real
 > site.
 
-### 2.3 Addresses
+### 2.4 Addresses
 
 `om://<site-key>` normalises to the manifest index; `om://<site-key>/<page>` opens one page. The
 site key is the full Ed25519 public key: 64 lowercase hex characters. A page path is 1–64 bytes of
@@ -420,7 +448,7 @@ factory reset clears the page store, including private data.
 | "bridge cannot serve mesh sites yet" | Bridge older than the pages surface, or no pages route | Update the bridge; verify `/api/pages/sites` returns JSON. |
 | Old bridge, web page blank, or 404 on `/api/pages/*` | Version mismatch between web bundle and bridge | Upgrade both from the same release; pages are additive and require both. |
 | `pages cache` shows evictions | Global/per-site quota or site-count cap reached | Clear the cache; raise the quota; pin only author sites you need. |
-| Image block renders as a placeholder | v0.8 bundles carry no image assets and the packer rejects them | Use text; image tiers in bundles are v0.9. The placeholder consumes no airtime. |
+| Image block renders as a placeholder | The image is not loaded until you tap **Load image**; the bridge may not have the block cached, or the page is a v0.8 site with no image assets | The placeholder consumes no airtime. Tap **Load image** when you want it; if the bridge cannot serve it, the page text and links still work. |
 | `om://` link in a chat does nothing | No message-to-Pages integration in v0.8 | Copy the full address into the Pages bar. |
 | `pages serve` is unknown | The authoring preview server is not implemented | Publish to a bridge and read from there. |
 
@@ -435,7 +463,7 @@ factory reset clears the page store, including private data.
 | Backbone URL → OMPage mirroring | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); provenance, sanitisation, takedown |
 | Android Compose renderer parity | v0.9 | Same schema and golden fixtures; UniFFI surface |
 | Site catalog / announce discovery | v0.9 | An address is the only entry point in v0.8 |
-| Image tiers inside bundles | v0.9 | Profile-aware load-images affordance and airtime labels |
+| Image tiers inside bundles | v0.9 (implemented) | `site.json` image assets, `pages pack` verification, `/block/:id` reads and profile-aware **Load image** labels |
 | Feeds, forms, declarative actions, signed WASM apps | v1.1 | ADR-0020 (planned); capability sandbox before any code |
 | NomadNet/Micron import | v1.1 | Licence review and mapping to OMPage |
 

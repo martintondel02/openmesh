@@ -109,8 +109,23 @@ pub mod limits {
     pub const MAX_CALLOUT_TEXT_CHARS: usize = 500;
     /// Maximum pages in one site manifest (v1).
     pub const MAX_PAGES_PER_SITE: usize = 8;
-    /// Maximum assets in one site manifest (v1; unused in v0.8).
+    /// Maximum assets in one site manifest (v1).
     pub const MAX_ASSETS_PER_SITE: usize = 16;
+    /// Maximum declared byte size of one image asset.
+    ///
+    /// Derived, not invented: pages.md §6.2 makes every block subject to the target profile's
+    /// effective `max_attachment_bytes`, whose largest value is 24 KiB (`SHORT_TURBO` /
+    /// `SHORT_FAST`). A manifest is profile-independent, so this is the absolute per-asset ceiling;
+    /// [`validate_pack`] additionally enforces the publisher's requested profile cap, which is
+    /// lower on `MEDIUM_FAST` (12 KiB), `LONG_FAST` (6 KiB) and `LONG_SLOW` (1 080 B).
+    pub const MAX_IMAGE_ASSET_BYTES: usize = 24 * 1024;
+    /// Maximum total declared image bytes in one manifest.
+    ///
+    /// Derived from the existing count limit: [`MAX_ASSETS_PER_SITE`] assets ×
+    /// [`MAX_IMAGE_ASSET_BYTES`] each. It is expressed as a product so it cannot drift from either
+    /// component. The bridge's per-site quota (1 MiB by default, pages.md §8.3) bounds the stored
+    /// site separately.
+    pub const MAX_ASSET_TOTAL_BYTES: usize = MAX_ASSETS_PER_SITE * MAX_IMAGE_ASSET_BYTES;
     /// Target size of a page document; a packer warning threshold, not a hard cap.
     pub const PAGE_TARGET_BYTES: usize = 2_048;
     /// Target size of a manifest envelope; a packer warning threshold, not a hard cap.
@@ -131,6 +146,26 @@ pub mod limits {
 /// `application/openmesh-page` belong to the page store, never to a chat attachment bubble.
 pub fn is_page_mime(mime: &str) -> bool {
     mime.starts_with("application/openmesh-page")
+}
+
+/// Image MIME types allowed for a v0.9 OMPage `image` asset.
+///
+/// These are the formats the repository already handles: the bridge stores and serves
+/// `image/png`, `image/jpeg` and `image/webp` attachments, and the web client decodes AVIF
+/// (media-tiers.md §1.1). SVG is deliberately absent: it can script and is refused as inline
+/// content. The list is exact (after stripping MIME parameters/case), never "anything image/*":
+/// a manifest is signed data and a renderer must not be handed an arbitrary media type.
+pub const IMAGE_ASSET_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/avif"];
+
+/// True when `mime` is an image type allowed for an OMPage asset (pages.md §4.2/§5.2).
+pub fn is_image_asset_mime(mime: &str) -> bool {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    IMAGE_ASSET_MIMES.contains(&essence.as_str())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,49 +377,39 @@ impl Serialize for BlockId {
 
 impl<'de> Deserialize<'de> for BlockId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            struct HexVisitor;
-            impl Visitor<'_> for HexVisitor {
-                type Value = BlockId;
+        // Accept both canonical-CBOR byte strings and the JSON hex form regardless of the
+        // deserializer's `is_human_readable` hint. Internally tagged enums (such as [`Block`])
+        // buffer their fields through `serde`'s content deserializer, which reports itself as
+        // human-readable even when decoding CBOR; keying only on that hint would reject a valid
+        // image block's 32-byte digest.
+        struct BlockIdVisitor;
+        impl Visitor<'_> for BlockIdVisitor {
+            type Value = BlockId;
 
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("64 lowercase hex characters")
-                }
-
-                fn visit_str<E: de::Error>(
-                    self,
-                    value: &str,
-                ) -> core::result::Result<Self::Value, E> {
-                    BlockId::from_hex(value).map_err(E::custom)
-                }
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("64 lowercase hex characters or a 32-byte SHA-256 digest")
             }
-            deserializer.deserialize_str(HexVisitor)
-        } else {
-            struct BytesVisitor;
-            impl Visitor<'_> for BytesVisitor {
-                type Value = BlockId;
 
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a 32-byte SHA-256 digest")
-                }
-
-                fn visit_bytes<E: de::Error>(
-                    self,
-                    value: &[u8],
-                ) -> core::result::Result<Self::Value, E> {
-                    let digest: [u8; 32] = value.try_into().map_err(E::custom)?;
-                    Ok(BlockId(digest))
-                }
-
-                fn visit_byte_buf<E: de::Error>(
-                    self,
-                    value: Vec<u8>,
-                ) -> core::result::Result<Self::Value, E> {
-                    self.visit_bytes(&value)
-                }
+            fn visit_str<E: de::Error>(self, value: &str) -> core::result::Result<Self::Value, E> {
+                BlockId::from_hex(value).map_err(E::custom)
             }
-            deserializer.deserialize_bytes(BytesVisitor)
+
+            fn visit_bytes<E: de::Error>(
+                self,
+                value: &[u8],
+            ) -> core::result::Result<Self::Value, E> {
+                let digest: [u8; 32] = value.try_into().map_err(E::custom)?;
+                Ok(BlockId(digest))
+            }
+
+            fn visit_byte_buf<E: de::Error>(
+                self,
+                value: Vec<u8>,
+            ) -> core::result::Result<Self::Value, E> {
+                self.visit_bytes(&value)
+            }
         }
+        deserializer.deserialize_any(BlockIdVisitor)
     }
 }
 
@@ -792,7 +817,10 @@ pub enum Block {
         /// Rows, 1–16 entries with exactly one cell per column.
         rows: Vec<Vec<String>>,
     },
-    /// Image reference; v0.8 packers reject image blocks (pages.md §4.2).
+    /// Image reference.
+    ///
+    /// v0.9 packers accept an image block when its `block` is listed in the manifest `assets`
+    /// with a supported image MIME and a size within the profile cap (pages.md §4.2).
     Image {
         /// Block id of the image asset. The manifest lists the block.
         block: BlockId,
@@ -1195,36 +1223,64 @@ pub fn verify_block(bytes: &[u8], expected: &BlockId) -> Result<()> {
     Ok(())
 }
 
-/// Packer policy for v0.8 (pages.md §4.2): image blocks and non-empty asset lists are not part of
-/// a v0.8 bundle, so `pages pack` must reject them. The v1 schema keeps the types for forward
-/// compatibility.
-pub fn validate_v08_pack(page: &Page, manifest: &ManifestBody) -> Result<()> {
+/// Packer policy for v0.9 image tiers (pages.md §4.2/§6.2): image blocks are allowed when their
+/// block id is listed in the signed manifest `assets`, the asset MIME is one of
+/// [`IMAGE_ASSET_MIMES`], and every page/asset block fits `max_block_bytes` (the target profile's
+/// effective `util::max_attachment_bytes`).
+///
+/// v0.8 manifests with an empty asset list remain valid: this function adds no requirement that a
+/// site has images. `max_block_bytes` should be the requested profile cap; pass
+/// [`limits::MAX_IMAGE_ASSET_BYTES`] when validating an authoring directory without `--profile`.
+pub fn validate_pack(page: &Page, manifest: &ManifestBody, max_block_bytes: usize) -> Result<()> {
     page.validate()?;
     validate_page_against_manifest(page, manifest)?;
-    if page
-        .blocks
-        .iter()
-        .any(|block| matches!(block, Block::Image { .. }))
-    {
-        return Err(Error::Unimplemented(
-            "v0.8 page bundles reject image blocks (image tiers are a v0.9 deliverable)",
-        ));
+    validate_image_asset_limits(manifest, max_block_bytes)
+}
+
+/// Enforce the manifest asset size/count rules for one pack target.
+///
+/// The exact rule: at most [`limits::MAX_ASSETS_PER_SITE`] assets, each declared `size` at most the
+/// publisher's profile cap `max_block_bytes` and at most [`limits::MAX_IMAGE_ASSET_BYTES`], with a
+/// total declared asset size of at most [`limits::MAX_ASSET_TOTAL_BYTES`]. `ManifestBody::validate`
+/// applies the profile-independent part; this function adds the profile cap.
+pub fn validate_image_asset_limits(manifest: &ManifestBody, max_block_bytes: usize) -> Result<()> {
+    if manifest.assets.len() > limits::MAX_ASSETS_PER_SITE {
+        return Err(Error::Malformed("manifest has more than 16 assets"));
     }
-    if !manifest.assets.is_empty() {
-        return Err(Error::Unimplemented(
-            "v0.8 page manifests carry an empty asset list",
-        ));
+    let per_asset_max = max_block_bytes.min(limits::MAX_IMAGE_ASSET_BYTES);
+    let mut total = 0usize;
+    for asset in &manifest.assets {
+        let size = asset.size as usize;
+        if size > per_asset_max {
+            return Err(Error::PayloadTooLarge {
+                size,
+                max: per_asset_max,
+            });
+        }
+        total = total.saturating_add(size);
+        if total > limits::MAX_ASSET_TOTAL_BYTES {
+            return Err(Error::PayloadTooLarge {
+                size: total,
+                max: limits::MAX_ASSET_TOTAL_BYTES,
+            });
+        }
     }
     Ok(())
 }
 
-/// Check that every image block referenced by `page` is listed in the manifest's assets.
+/// Check that every image block referenced by `page` is listed in the manifest's assets with an
+/// image MIME type.
 pub fn validate_page_against_manifest(page: &Page, manifest: &ManifestBody) -> Result<()> {
     for block in &page.blocks {
         if let Block::Image { block, .. } = block {
-            if !manifest.allows_image_block(block) {
+            let Some(asset) = manifest.asset(block) else {
                 return Err(Error::Malformed(
                     "image block is not listed in the manifest assets",
+                ));
+            };
+            if !is_image_asset_mime(&asset.mime) {
+                return Err(Error::Malformed(
+                    "manifest asset for an image block is not a supported image MIME type",
                 ));
             }
         }
@@ -1249,12 +1305,13 @@ pub struct PageEntry {
     pub size: u32,
 }
 
-/// One asset entry in a site manifest (pages.md §5.2). Unused in v0.8.
+/// One asset entry in a site manifest (pages.md §5.2). v0.9 image assets list one supported image
+/// block each; v0.8 manifests carry an empty list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetEntry {
     /// Block id of the asset bytes.
     pub block: BlockId,
-    /// MIME type of the asset.
+    /// MIME type of the asset; must be one of [`IMAGE_ASSET_MIMES`].
     pub mime: String,
     /// Byte length of the asset.
     pub size: u32,
@@ -1326,6 +1383,32 @@ impl ManifestBody {
             return Err(Error::Malformed(
                 "manifest index page is missing from the page list",
             ));
+        }
+        let mut asset_blocks = HashSet::with_capacity(self.assets.len());
+        let mut asset_bytes = 0usize;
+        for asset in &self.assets {
+            if !asset_blocks.insert(asset.block) {
+                return Err(Error::Malformed("manifest has a duplicated asset block"));
+            }
+            if !is_image_asset_mime(&asset.mime) {
+                return Err(Error::Malformed(
+                    "manifest asset MIME is not a supported image type",
+                ));
+            }
+            if asset.size == 0 {
+                return Err(Error::Malformed("manifest asset has a zero byte size"));
+            }
+            if asset.size as usize > limits::MAX_IMAGE_ASSET_BYTES {
+                return Err(Error::Malformed(
+                    "manifest asset exceeds the 24 KiB per-asset image limit",
+                ));
+            }
+            asset_bytes = asset_bytes.saturating_add(asset.size as usize);
+            if asset_bytes > limits::MAX_ASSET_TOTAL_BYTES {
+                return Err(Error::Malformed(
+                    "manifest assets exceed the total asset size limit",
+                ));
+            }
         }
         Ok(())
     }
@@ -2383,24 +2466,130 @@ mod tests {
     }
 
     #[test]
-    fn image_blocks_must_be_listed_in_the_manifest_assets() {
+    fn image_assets_are_allowed_when_signed_and_bounded() {
         let identity = test_identity();
+        let image_bytes = b"deterministic test image bytes";
+        let image_block = block_id(image_bytes);
         let image_page = page_with(Block::Image {
-            block: block_id(b"image-bytes"),
+            block: image_block,
+            alt: "ridge".into(),
+            caption: Some("Ridge map".into()),
+        });
+        let mut body = sample_manifest(&identity);
+        body.assets = vec![AssetEntry {
+            block: image_block,
+            mime: "image/png".into(),
+            size: image_bytes.len() as u32,
+        }];
+
+        body.validate().expect("a listed image asset is valid");
+        validate_page_against_manifest(&image_page, &body).expect("image block is listed");
+        validate_pack(&image_page, &body, limits::MAX_IMAGE_ASSET_BYTES).expect("v0.9 image pack");
+        validate_pack(&image_page, &body, image_bytes.len()).expect("fits the profile cap");
+
+        // A v0.8 manifest with no assets still packs exactly as before.
+        validate_pack(
+            &sample_page(),
+            &sample_manifest(&identity),
+            limits::MAX_IMAGE_ASSET_BYTES,
+        )
+        .expect("v0.8 manifests without assets still verify and pack");
+    }
+
+    #[test]
+    fn image_assets_reject_unlisted_bad_mime_and_oversize_entries() {
+        let identity = test_identity();
+        let image_bytes = b"deterministic test image bytes";
+        let image_block = block_id(image_bytes);
+        let image_page = page_with(Block::Image {
+            block: image_block,
             alt: "ridge".into(),
             caption: None,
         });
-        let mut body = sample_manifest(&identity);
-        assert!(validate_page_against_manifest(&image_page, &body).is_err());
-
-        body.assets = vec![AssetEntry {
-            block: block_id(b"image-bytes"),
+        let asset = AssetEntry {
+            block: image_block,
             mime: "image/png".into(),
-            size: 11,
+            size: image_bytes.len() as u32,
+        };
+
+        // The page references a block the signed manifest does not list.
+        let mut unlisted = sample_manifest(&identity);
+        assert!(validate_page_against_manifest(&image_page, &unlisted).is_err());
+        unlisted.assets = vec![AssetEntry {
+            block: block_id(b"another image"),
+            ..asset.clone()
         }];
-        assert!(validate_page_against_manifest(&image_page, &body).is_ok());
-        // v0.8 packs reject image blocks and non-empty asset lists.
-        assert!(validate_v08_pack(&image_page, &body).is_err());
-        assert!(validate_v08_pack(&sample_page(), &sample_manifest(&identity)).is_ok());
+        assert!(validate_page_against_manifest(&image_page, &unlisted).is_err());
+
+        // Only the supported image MIME types are accepted (SVG is not one of them).
+        for mime in [
+            "image/svg+xml",
+            "text/html",
+            "application/octet-stream",
+            "image/gif",
+        ] {
+            let mut body = sample_manifest(&identity);
+            body.assets = vec![AssetEntry {
+                mime: mime.into(),
+                ..asset.clone()
+            }];
+            assert!(body.validate().is_err(), "{mime} must be rejected");
+            if let Some(asset) = body.asset(&image_block) {
+                assert!(!is_image_asset_mime(&asset.mime), "{mime}");
+            }
+        }
+
+        // The absolute per-asset limit is the largest profile cap from pages.md §6.2.
+        let mut oversized = sample_manifest(&identity);
+        oversized.assets = vec![AssetEntry {
+            size: (limits::MAX_IMAGE_ASSET_BYTES + 1) as u32,
+            ..asset.clone()
+        }];
+        assert!(oversized.validate().is_err());
+
+        // The packer additionally enforces the requested profile cap (LONG_SLOW is 1 080 B).
+        let mut fits_absolute = sample_manifest(&identity);
+        fits_absolute.assets = vec![AssetEntry {
+            size: 2_000,
+            ..asset.clone()
+        }];
+        fits_absolute
+            .validate()
+            .expect("2 KiB is below the 24 KiB absolute image ceiling");
+        let error = validate_pack(&image_page, &fits_absolute, 1_080)
+            .expect_err("the profile cap is enforced at pack time");
+        assert!(matches!(error, Error::PayloadTooLarge { max: 1_080, .. }));
+
+        // Count and structural rules.
+        let mut too_many = sample_manifest(&identity);
+        too_many.assets = (0..=limits::MAX_ASSETS_PER_SITE)
+            .map(|index| AssetEntry {
+                block: BlockId::from_bytes([index as u8; 32]),
+                mime: "image/png".into(),
+                size: 1,
+            })
+            .collect();
+        assert!(too_many.validate().is_err());
+
+        let mut duplicate = sample_manifest(&identity);
+        duplicate.assets = vec![asset.clone(), asset.clone()];
+        assert!(duplicate.validate().is_err());
+
+        let mut zero = sample_manifest(&identity);
+        zero.assets = vec![AssetEntry {
+            size: 0,
+            ..asset.clone()
+        }];
+        assert!(zero.validate().is_err());
+    }
+
+    #[test]
+    fn block_hash_verification_rejects_wrong_image_bytes() {
+        let image_bytes = b"deterministic test image bytes";
+        let image_block = block_id(image_bytes);
+        verify_block(image_bytes, &image_block).expect("matching bytes verify");
+        let error = verify_block(b"tampered image bytes", &image_block)
+            .expect_err("wrong bytes must not verify");
+        assert!(error.to_string().contains("hash"));
     }
 }

@@ -1,0 +1,24 @@
+{
+  "$comment": "TEST FIXTURE - deterministic key, never a real identity. Regenerate with the ignored regenerate_image_site_fixture test; see README.md.",
+  "assets": [
+    {
+      "block": "4d01524111816b3318a093b852f8da4b823b092462d290cc15e0ad401573cd9e",
+      "file": "assets/4d01524111816b3318a093b852f8da4b823b092462d290cc15e0ad401573cd9e.png",
+      "mime": "image/png"
+    }
+  ],
+  "index": "index",
+  "pages": [
+    {
+      "file": "pages/index.json",
+      "path": "index",
+      "title": "Ridge map"
+    }
+  ],
+  "test_key": {
+    "seed_hex": "4949494949494949494949494949494949494949494949494949494949494949",
+    "warning": "TEST ONLY: deterministic seed 0x49 repeated 32 times. Never use this key for a real site."
+  },
+  "updated_ms": 1767830400000,
+  "version": 1
+}

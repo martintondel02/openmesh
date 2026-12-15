@@ -104,7 +104,7 @@ site key (Ed25519 pub, 32 B)
    ├── manifest (signed)            block id = SHA-256(envelope bytes)
    │     v, site, version, updated_ms, index, channel?, pages[], assets[]
    │        pages[i] = { path, title, block: SHA-256(page bytes), size }
-   │        assets[j] = { block, mime, size }        (empty in v0.8)
+   │        assets[j] = { block, mime, size }        (image assets; empty in v0.8)
    │
    ├── page "index"   → block (CBOR OMPage document)
    ├── page "about"   → block
@@ -159,7 +159,7 @@ malicious page cannot exhaust memory or force a huge render.
 | `quote` | `text`, optional `attribution` | text ≤ 1 000; attribution ≤ 80 |
 | `code` | `text`, optional `lang` | text ≤ 2 000; `lang` ≤ 16 characters; rendered as plain monospace text, never executed or syntax-injected |
 | `table` | `columns[]`, `rows[][]` | 2–4 columns, 1–16 rows, cells ≤ 120 characters |
-| `image` | `block` (SHA-256 hex), `alt`, optional `caption` | `alt` ≤ 160 characters; the block is listed in the manifest. **v0.8 packers reject image blocks** (image tiers are a v0.9 deliverable); the schema defines the block so early pages stay forward-compatible |
+| `image` | `block` (SHA-256 hex), `alt`, optional `caption` | `alt` ≤ 160 characters; the block must be listed in the manifest `assets` with a supported image MIME (`image/png`, `image/jpeg`, `image/webp` or `image/avif`) and a declared size within the target profile cap. **v0.9 packers accept this block**; a v0.8 manifest still has an empty asset list and verifies unchanged. The renderer loads nothing until the user taps "load image" (§4.6) |
 | `link` | `text`, `to` | `text` ≤ 80; `to` is a same-site path or an `om://` address (§4.6) |
 | `divider` | — | — |
 | `callout` | `variant`: `info` \| `tip` \| `warning`; optional `title`; `text` | title ≤ 80, text ≤ 500 |
@@ -171,7 +171,7 @@ Document limits:
 | Blocks per page | ≤ 64 |
 | Page document size | target ≤ 2 KiB ([ROADMAP §4.3](../ROADMAP.md#43-targets-measured-not-promised)); hard limit is the target profile's `util::max_attachment_bytes` (§6.2) |
 | Pages per site | ≤ 8 (v1; ROADMAP targets 3–5 page sites) |
-| Assets per site | ≤ 16 (reserved; unused in v0.8) |
+| Assets per site | ≤ 16 image assets; each declared `size` ≤ min(target-profile cap, 24 KiB) and the total declared asset bytes ≤ 16 × 24 KiB. 24 KiB is the largest effective `max_attachment_bytes` in §6.2 (`SHORT_TURBO`/`SHORT_FAST`); `pages pack --profile` enforces the publisher's actual cap |
 | Manifest envelope | target ≤ 1 KiB, hard ≤ 2 KiB |
 
 ### 4.3 Text rules
@@ -239,7 +239,8 @@ Explicitly **not allowed** in v1, enforced by the packer *and* the renderer:
   [`attachments.rs:60-79`](../../crates/openmesh-bridge/src/attachments.rs));
 * `data:` URLs, `blob:` URLs, `javascript:` URLs, or any URL scheme other than `om:`;
 * automatic loading of anything: a link is opened only on an explicit user action; images (v0.9)
-  are fetched only after an explicit "load image (≈N s radio time)" action;
+  are fetched only after an explicit "load image (≈N s radio time)" action, through the bridge's
+  per-block route (`GET /api/pages/sites/:key/block/:id`, §6.3), never from a URL in the page;
 * forms, buttons, actions or any server-side state (v1.1 at the earliest, with its own ADR);
 * WASM or any executable bundle (v1.1 at the earliest, future ADR-0020 planned, see §9 and [ADR-0013](../adr/0013-openweb-pages.md#7-deferrals-and-owners)).
 
@@ -294,7 +295,7 @@ page-manifest-body = {
   index:      tstr,                       ; root page path, e.g. "index"
   channel?:   bstr .size 8,               ; home channel hint (optional)
   pages:      [* page-entry],             ; ≤ 8 in v1
-  assets:     [* asset-entry],            ; ≤ 16 in v1; empty in v0.8
+  assets:     [* asset-entry],            ; ≤ 16 image assets in v1; empty in v0.8
 }
 
 page-entry  = { path: tstr, title: tstr, block: bstr .size 32, size: uint }
@@ -303,9 +304,13 @@ asset-entry = { block: bstr .size 32, mime: tstr, size: uint }
 
 * `block` is `SHA-256(page document bytes)`; `size` is the byte length. Both let a client show an
   airtime estimate *before* transferring the page.
-* Duplicated `path` values or a missing `index` page make the manifest invalid. Every
-  page/asset `block` must be referenced at least once; one block MAY be referenced by several
-  paths (identical bytes are stored once).
+* Duplicated `path` values, a missing `index` page or a duplicated asset block make the manifest
+  invalid. Every page/asset `block` must be referenced at least once; one block MAY be referenced
+  by several paths (identical bytes are stored once).
+* An `assets` entry is an image asset: its `mime` MUST be one of the four image types above, its
+  `size` MUST be non-zero and within the limits in §4.2, and an `image` block may reference only
+  an entry with an image MIME. v0.8 manifests carry `assets: []` and need no migration; verifiers
+  keep accepting them.
 * The manifest envelope is the block that carries the site's version; its own transport id is
   `SHA-256(envelope bytes)`, but clients address it by site key ("root request", §6.3).
 
@@ -403,9 +408,12 @@ that function; `EU868` has a 10 % duty cap, [`util.rs:146-153`](../../crates/ope
 Rules:
 
 * Every block MUST be ≤ the effective cap of the **target profile** declared by the publisher;
-  `pages pack --profile` enforces it. The publisher records nothing about the profile in the
-  signature (a site can be re-packed for another profile), but SHOULD state it in the `.ompb`
-  metadata and the site's publish record.
+  `pages pack --profile` enforces it for page documents and image assets alike. The publisher
+  records nothing about the profile in the signature (a site can be re-packed for another profile),
+  but SHOULD state it in the `.ompb` metadata and the site's publish record.
+* Image assets use the same cap and the same resource transport as any other block. `pages pack`
+  resolves each `site.json` asset file, verifies its declared SHA-256, adds the exact bytes to the
+  bundle blocks map, and fails on a bad MIME, hash, size or profile cap instead of truncating.
 * On `LONG_SLOW` the 2 KiB index target is unreachable: the index MUST be ≤ 1 080 B, which means
   text-only sites and shorter pages. Clients say so plainly ("this link is too small for a
   long-slow radio; ask the site owner for a text-only page").
@@ -480,6 +488,16 @@ request (direct message, text body):
 **No auto-crawl.** A link block never triggers a fetch; opening a page is an explicit tap/Enter on
 a validated target. This follows the research note's "never follow links automatically"
 ([§6.1](../research/nomadnet-bridge.md#61-fetch-flow)).
+
+**D. Image-block read from the bridge (v0.9).**
+`GET /api/pages/sites/:key/block/:id` returns the exact bytes of one manifest-referenced block
+(image asset or page document) with its signed MIME. The route is token-authenticated, accepts only
+a 64-hex block id (never a URL or path), re-hashes the cached bytes before serving, and applies the
+same public/session-private visibility as the page route. `404` means unknown site, unreferenced
+block or block not cached; `400` means a malformed id. The web/Android renderer calls it only after
+the explicit "load image (≈N s radio time)" action and keeps the display guard (size/hash) on the
+client; the bridge remains the verifier. Text pages need no block read at all.
+
 
 ### 6.4 Airtime: computed estimates and the honest restatement
 
@@ -705,9 +723,9 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 | --- | --- | --- |
 | Repeater / room-server page cache (opt-in, quotas, LRU, wear levelling) | v0.9 | per-board-class quotas from flash-write data; opt-in per site; size telemetry |
 | Block-level deltas and version manifests (typical update 100–800 B) | v0.9 | delta encoding, request/version protocol, stale-block GC — contract: [pages-deltas.md](pages-deltas.md) (v0.9) |
-| Site catalog / announce and discovery (so an address is not the only entry point) | v0.9 | catalog block format, announce scope and rate, abuse policy |
+| Site catalog / announce and discovery (so an address is not the only entry point) | v0.9 | [catalog/announce contract](pages-catalog.md): core format + fixture landed; bridge store/REST/WS, CLI and web discovery UI follow in the same milestone; entries are unverified hints, the signed manifest stays the only provenance |
 | Android Compose renderer parity against the same fixtures | v0.9 | UniFFI surface for pages, fixture replay in the JVM suite |
-| Image tiers inside bundles and profile-aware "load images" | v0.9 | image block fetch UX, size/tier table reuse, per-image airtime labels |
+| Image tiers inside bundles and profile-aware "load images" | v0.9 (this slice) | image block fetch UX, size/tier table reuse, per-image airtime labels — implemented as the v0.9 image policy, `image-site` fixture and `/block/:id` read |
 | Backbone URL→OMPage mirroring, provenance labels, sanitisation, takedown | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); contract [pages-mirroring.md](pages-mirroring.md) |
 | Signed WASM app bundles with a capability sandbox | v1.1 | [ADR-0020 (planned)](../adr/0013-openweb-pages.md#7-deferrals-and-owners) (threat model before any code) |
 | Forms, declarative actions, feeds, NomadNet/Micron import | v1.1 | request payloads/permissions model; importer licence review |
@@ -766,10 +784,11 @@ is the OMP/1 byte contract.
 | `content/pages/fixtures/tamper/` | Bad signature, wrong site key, block-hash mismatch, version rollback, same-version equivocation, unknown format version |
 | `content/pages/fixtures/text-safety/` | Control characters, bidi overrides, oversized fields, link-target rejection |
 | `content/pages/fixtures/delta-site/` | v0.9 delta: v7→v8 with one changed page, embedded signed target manifest, one carried block, expected applied block set ([pages-deltas.md](pages-deltas.md)) |
+| `content/pages/fixtures/image-site/` | v0.9 image tier: one deterministic 2×2 PNG asset (86 B), its signed manifest asset entry, one page with an `image` block, and expected page/asset hashes |
 
-Fixtures are generated by a deterministic CLI subcommand and checked in; changing expected bytes
-is a schema change that needs an ADR amendment and a reviewed regeneration, like the protocol
-vector discipline but in its own directory.
+Fixtures are generated by reviewed, ignored regeneration tests (`OPENMESH_PAGES_REGENERATE=1`)
+and checked in; changing expected bytes is a schema change that needs an ADR amendment and a
+reviewed regeneration, like the protocol vector discipline but in its own directory.
 
 Gates for v0.8:
 
