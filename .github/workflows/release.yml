@@ -185,7 +185,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.uf2' -o -name '*.bin' -o -name '*.zip' -o -name '*.apk' -o -name '*.sha256' \) -exec cp {} release/ \;
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.uf2' -o -name '*.hex' -o -name '*.bin' -o -name '*.zip' -o -name '*.apk' -o -name '*.sha256' \) -exec cp {} release/ \;
           cp scripts/install.sh release/install.sh
           chmod +x release/install.sh
           (cd release && sha256sum * > SHA256SUMS.txt)

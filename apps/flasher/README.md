@@ -51,7 +51,7 @@ firmware workflows):
 
 | Board | File | Flash path |
 | --- | --- | --- |
-| T1000-E | `openmesh-t1000e.uf2` (+ `.sha256`, `-dfu.zip`, `.hex`) | UF2 copy |
+| T1000-E | `openmesh-t1000e.uf2` (+ `.sha256`, `-dfu.zip`) | UF2 copy |
 | RAK4631 solar | `openmesh-rak4631_solar.uf2` (+ sidecars) | UF2 copy |
 | Seeed Solar P1 | `openmesh-seeed_solar.uf2` (+ sidecars) | UF2 copy |
 | Heltec Wireless Tracker | `openmesh-heltec_tracker-full.bin` (+ `-bootloader.bin`, `-partitions.bin`, `-app.bin`, sidecars) | esp-web-tools manifest at offset 0 |
