@@ -21,7 +21,7 @@ uniffi::setup_scaffolding!();
 
 mod pages;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +43,8 @@ pub const SEED_LEN: usize = 32;
 /// Maximum OMP frame accepted by [`OpenMeshNode::ingest_frame`] (240 bytes).
 pub const MAX_FRAME_LEN: usize = openmesh_core::MTU;
 /// (filename, duration_ms) remembered from an attachment message until its resource completes.
+///
+/// Keyed by `(sender, msg_id)`: ids are only unique per sender (ADR-0015 §2.2).
 type IncomingAttachmentMeta = (Option<String>, Option<u64>);
 /// Chunk size advertised in outgoing attachment references (matches PROTOCOL.md §9).
 const ATTACHMENT_CHUNK_BYTES: u16 = 180;
@@ -426,10 +428,10 @@ pub struct OpenMeshNode {
     last_now_ms: AtomicU64,
     /// Outgoing resource id → message id, for `AttachmentSent`.
     outgoing_resources: Mutex<HashMap<u32, u32>>,
-    /// Received attachment message id → (filename, duration_ms), for `ResourceReceived`.
-    incoming_attachments: Mutex<HashMap<u32, IncomingAttachmentMeta>>,
-    /// Direct message id → sender, for read receipts (`markRead`).
-    received_from: Mutex<HashMap<u32, NodeId>>,
+    /// Received attachment `(sender, msg_id)` → (filename, duration_ms), for `ResourceReceived`.
+    incoming_attachments: Mutex<HashMap<(NodeId, u32), IncomingAttachmentMeta>>,
+    /// Received direct `(sender, msg_id)` pairs, for read receipts (`markRead`/`markReadFrom`).
+    received_from: Mutex<HashSet<(NodeId, u32)>>,
     /// Channel id → PSK, so channel invite URLs can be regenerated.
     channel_keys: Mutex<HashMap<NodeId, [u8; 32]>>,
     /// Events produced by synchronous calls that return a plain value (e.g. `cancelMessage`), delivered
@@ -477,7 +479,7 @@ impl OpenMeshNode {
             last_now_ms: AtomicU64::new(0),
             outgoing_resources: Mutex::new(HashMap::new()),
             incoming_attachments: Mutex::new(HashMap::new()),
-            received_from: Mutex::new(HashMap::new()),
+            received_from: Mutex::new(HashSet::new()),
             channel_keys: Mutex::new(HashMap::new()),
             pending_events: Mutex::new(Vec::new()),
         }))
@@ -656,6 +658,10 @@ impl OpenMeshNode {
 
     /// Cancel an outgoing message and/or its in-flight resource transfer.
     ///
+    /// Compatibility wrapper for the pre-ADR-0015 surface: it assumes the sender is the local node,
+    /// which is always true for outgoing messages. New clients should call
+    /// [`OpenMeshNode::cancel_message_from`] with the message's sender.
+    ///
     /// Stops chunk releases and retransmissions immediately and never sends a cancellation frame
     /// on air (wire-compatible: the peer cleans up on its own timeout). The message id stays used.
     /// Returns `true` when something was cancelled, `false` when the id is unknown or already
@@ -663,20 +669,21 @@ impl OpenMeshNode {
     /// that returns [`FfiProcessed`] (e.g. the next `tick`), so the Android event callback settles
     /// the UI.
     pub fn cancel_message(&self, msg_id: u32) -> bool {
-        let (cancelled, processed) = {
-            let mut engine = match self.engine.lock() {
-                Ok(engine) => engine,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            engine.cancel_message(msg_id)
-        };
-        if cancelled {
-            self.pending_events
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(processed.events);
-        }
-        cancelled
+        let local = self.local_node_id();
+        self.cancel_owned(local, msg_id)
+    }
+
+    /// Cancel a message/transfer addressed by its explicit sender and id (ADR-0015 §2.2).
+    ///
+    /// `src_hex` is the sender of the message being addressed. Outgoing messages and their
+    /// attachment transfers are originated by this node, so the only value that can match is
+    /// [`OpenMeshNode::node_id`]; a different sender returns `Ok(false)` and never touches a local
+    /// transfer with the same numeric id. Malformed hex is rejected rather than treated as "no
+    /// match". The deprecated `cancelMessage(msgId)` remains available and defaults to the local
+    /// node.
+    pub fn cancel_message_from(&self, src_hex: String, msg_id: u32) -> Result<bool, FfiError> {
+        let src = parse_node_id(&src_hex)?;
+        Ok(self.cancel_owned(src, msg_id))
     }
 
     /// Encode an RGBA8 buffer to AVIF using the bundled encoder.
@@ -899,49 +906,82 @@ impl OpenMeshNode {
     }
 
     /// Retransmit an unacknowledged outgoing message.
+    ///
+    /// Compatibility wrapper: outgoing messages are owned by the local node, so this is equivalent
+    /// to `retryMessageFrom(nodeId(), msgId, nowMs)`. New clients that already carry the sender
+    /// should call [`OpenMeshNode::retry_message_from`].
     pub fn retry_message(&self, msg_id: i64, now_ms: i64) -> Result<FfiProcessed, FfiError> {
         let msg_id = to_u32(msg_id, "msgId")?;
         let now_ms = to_u64(now_ms, "nowMs")?;
         self.note_now(now_ms);
-        let processed = {
-            let mut engine = self.lock_engine()?;
-            engine
-                .retry_message(msg_id, now_ms)
-                .map_err(map_core_error)?
-        };
-        self.map_processed(processed)
+        let local = self.local_node_id();
+        self.retry_owned(local, msg_id, now_ms)
+    }
+
+    /// Retransmit an unacknowledged message addressed by its explicit sender and id.
+    ///
+    /// `src_hex` is the sender of the message being retried (ADR-0015 §2.2). Only outgoing
+    /// messages owned by this node are retryable, so the only accepted value is
+    /// [`OpenMeshNode::node_id`]; a different sender yields an `InvalidArgument` error instead of
+    /// matching a local message that happens to share the numeric id. The deprecated
+    /// `retryMessage(msgId, nowMs)` remains available and defaults to the local node.
+    pub fn retry_message_from(
+        &self,
+        src_hex: String,
+        msg_id: i64,
+        now_ms: i64,
+    ) -> Result<FfiProcessed, FfiError> {
+        let src = parse_node_id(&src_hex)?;
+        let msg_id = to_u32(msg_id, "msgId")?;
+        let now_ms = to_u64(now_ms, "nowMs")?;
+        self.note_now(now_ms);
+        self.retry_owned(src, msg_id, now_ms)
     }
 
     /// Send a read receipt for a received direct message.
+    ///
+    /// Compatibility wrapper for the pre-ADR-0015 surface. Ids are not globally unique: when
+    /// exactly one sender is known for `msg_id` this behaves as before; when several senders used
+    /// the same id it fails with `InvalidArgument` listing them instead of acknowledging an
+    /// arbitrary peer (ADR-0015 §2.3). Unknown ids keep the historical `UnknownPeer` error. New
+    /// clients should call [`OpenMeshNode::mark_read_from`].
     pub fn mark_read(&self, msg_id: i64, now_ms: i64) -> Result<FfiProcessed, FfiError> {
         let msg_id = to_u32(msg_id, "msgId")?;
         let now_ms = to_u64(now_ms, "nowMs")?;
         self.note_now(now_ms);
-        let from = {
-            let received = self
-                .received_from
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            received.get(&msg_id).copied()
-        };
-        let Some(from) = from else {
-            return Err(FfiError::UnknownPeer {
+        let senders = self.received_senders(msg_id);
+        match senders.as_slice() {
+            [] => Err(FfiError::UnknownPeer {
                 msg: format!("no received message with id {msg_id}"),
-            });
-        };
-        let ack = Ack {
-            kind: AckKind::Read,
-            msg_id,
-            res_id: None,
-            next_expected: None,
-            bitmap: None,
-            timestamp_ms: now_ms,
-        };
-        let processed = {
-            let mut engine = self.lock_engine()?;
-            engine.send_ack(from, ack, now_ms).map_err(map_core_error)?
-        };
-        self.map_processed(processed)
+            }),
+            [from] => self.send_read_receipt(*from, msg_id, now_ms),
+            _ => Err(FfiError::invalid(format!(
+                "message id {msg_id} is ambiguous; call markReadFrom with one of: {}",
+                senders
+                    .iter()
+                    .map(|sender| sender.to_hex())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// Send a read receipt for a received direct message from an explicit sender.
+    ///
+    /// `src_hex` is the authenticated sender of the message being acknowledged (ADR-0015 §2.2).
+    /// The `(sender, msg_id)` pair must belong to a message this node received; the id alone is not
+    /// enough because ids are per-sender. Use this whenever the client knows the sender.
+    pub fn mark_read_from(
+        &self,
+        src_hex: String,
+        msg_id: i64,
+        now_ms: i64,
+    ) -> Result<FfiProcessed, FfiError> {
+        let from = parse_node_id(&src_hex)?;
+        let msg_id = to_u32(msg_id, "msgId")?;
+        let now_ms = to_u64(now_ms, "nowMs")?;
+        self.note_now(now_ms);
+        self.send_read_receipt(from, msg_id, now_ms)
     }
 
     /// Add a contact from a base64 72-byte public identity and a display name.
@@ -1112,6 +1152,97 @@ impl OpenMeshNode {
         self.last_now_ms.load(Ordering::Relaxed)
     }
 
+    fn local_node_id(&self) -> NodeId {
+        match self.engine.lock() {
+            Ok(engine) => engine.node_id(),
+            Err(poisoned) => poisoned.into_inner().node_id(),
+        }
+    }
+
+    /// Cancel `(src, msg_id)` and queue the resulting event for the next `FfiProcessed` call.
+    fn cancel_owned(&self, src: NodeId, msg_id: u32) -> bool {
+        let (cancelled, processed) = {
+            let mut engine = match self.engine.lock() {
+                Ok(engine) => engine,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            engine.cancel_message_from(src, msg_id)
+        };
+        if cancelled {
+            self.pending_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(processed.events);
+        }
+        cancelled
+    }
+
+    /// Retry a message owned by `src`, rejecting senders that cannot own an outgoing message.
+    fn retry_owned(&self, src: NodeId, msg_id: u32, now_ms: u64) -> Result<FfiProcessed, FfiError> {
+        if src != self.local_node_id() {
+            return Err(FfiError::invalid(format!(
+                "only an outgoing message owned by this node can be retried, not one from {}",
+                src.to_hex()
+            )));
+        }
+        let processed = {
+            let mut engine = self.lock_engine()?;
+            engine
+                .retry_message_from(src, msg_id, now_ms)
+                .map_err(map_core_error)?
+        };
+        self.map_processed(processed)
+    }
+
+    /// Senders of received direct messages that used `msg_id`, sorted for a deterministic error.
+    fn received_senders(&self, msg_id: u32) -> Vec<NodeId> {
+        let mut senders: Vec<NodeId> = self
+            .received_from
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, id)| *id == msg_id)
+            .map(|(sender, _)| *sender)
+            .collect();
+        senders.sort_unstable();
+        senders.dedup();
+        senders
+    }
+
+    fn send_read_receipt(
+        &self,
+        from: NodeId,
+        msg_id: u32,
+        now_ms: u64,
+    ) -> Result<FfiProcessed, FfiError> {
+        let known = self
+            .received_from
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(from, msg_id));
+        if !known {
+            return Err(FfiError::UnknownPeer {
+                msg: format!(
+                    "no received message with id {msg_id} from {}",
+                    from.to_hex()
+                ),
+            });
+        }
+        let ack = Ack {
+            kind: AckKind::Read,
+            msg_id,
+            res_id: None,
+            next_expected: None,
+            bitmap: None,
+            timestamp_ms: now_ms,
+        };
+        let processed = {
+            let mut engine = self.lock_engine()?;
+            engine.send_ack(from, ack, now_ms).map_err(map_core_error)?
+        };
+        self.map_processed(processed)
+    }
+
     fn next_res_id(&self) -> u32 {
         self.next_res_id_with(openmesh_core::fresh_random_resource_id)
     }
@@ -1212,6 +1343,7 @@ impl OpenMeshNode {
             Event::Message(received) => {
                 if let Some(attachment) = received.message.attachment.as_ref() {
                     self.remember_attachment(
+                        received.from,
                         received.message.id,
                         attachment.name.clone(),
                         attachment.duration_ms.map(u64::from),
@@ -1220,7 +1352,7 @@ impl OpenMeshNode {
                 self.received_from
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(received.message.id, received.from);
+                    .insert((received.from, received.message.id));
                 FfiEvent::Message {
                     from: received.from.to_hex(),
                     msg_id: i64::from(received.message.id),
@@ -1232,6 +1364,7 @@ impl OpenMeshNode {
             Event::GroupMessage(received) => {
                 if let Some(attachment) = received.message.attachment.as_ref() {
                     self.remember_attachment(
+                        received.sender,
                         received.message.id,
                         attachment.name.clone(),
                         attachment.duration_ms.map(u64::from),
@@ -1320,7 +1453,7 @@ impl OpenMeshNode {
                     .incoming_attachments
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&manifest.msg_id)
+                    .remove(&(peer, manifest.msg_id))
                     .unwrap_or((None, None));
                 FfiEvent::ResourceReceived {
                     peer: peer.to_hex(),
@@ -1351,11 +1484,17 @@ impl OpenMeshNode {
         }
     }
 
-    fn remember_attachment(&self, msg_id: u32, filename: Option<String>, duration_ms: Option<u64>) {
+    fn remember_attachment(
+        &self,
+        sender: NodeId,
+        msg_id: u32,
+        filename: Option<String>,
+        duration_ms: Option<u64>,
+    ) {
         self.incoming_attachments
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(msg_id, (filename, duration_ms));
+            .insert((sender, msg_id), (filename, duration_ms));
     }
 }
 
@@ -1897,6 +2036,18 @@ mod tests {
         }
     }
 
+    /// Feed every engine outbound frame into `target`, returning the resulting events.
+    fn ingest_core_frames(target: &OpenMeshNode, processed: Processed, now: i64) -> Vec<FfiEvent> {
+        let mut events = Vec::new();
+        for outbound in processed.outbound {
+            let delivered = target
+                .ingest_frame(outbound.frame.encode().expect("encode"), now)
+                .expect("ingest");
+            events.extend(delivered.events);
+        }
+        events
+    }
+
     /// Pump the two nodes until `predicate` matches or the frame budget is exhausted.
     fn pump(
         a: &OpenMeshNode,
@@ -2065,6 +2216,248 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sender_aware_retry_and_cancel_keep_the_legacy_surface() {
+        let a = node("alice", 61);
+        let b = node("bob", 62);
+        let a_id = a.node_id();
+        let b_id = b.node_id();
+        a.add_contact(b.public_identity_b64(), "bob".into())
+            .expect("contact b");
+        b.add_contact(a.public_identity_b64(), "alice".into())
+            .expect("contact a");
+        let sent = a
+            .send_text(
+                FfiTarget::Direct {
+                    node_id_hex: b_id.clone(),
+                },
+                "sender scoped".into(),
+                1_000,
+            )
+            .expect("send");
+        let msg_id = sent.msg_id.expect("msg id");
+        let msg_u32 = msg_id as u32;
+
+        // A foreign sender never owns a local outgoing message, even with the same numeric id.
+        assert!(
+            !a.cancel_message_from(b_id.clone(), msg_u32)
+                .expect("valid sender"),
+            "a foreign sender must not cancel a local message"
+        );
+        assert!(
+            a.retry_message_from(b_id, msg_id, 2_000).is_err(),
+            "a foreign sender must not retry a local message"
+        );
+
+        // The owning (local) sender can retry the pending message explicitly.
+        let retried = a
+            .retry_message_from(a_id.clone(), msg_id, 2_000)
+            .expect("local retry");
+        assert!(!retried.outbound.is_empty());
+
+        // The legacy no-sender methods keep working and default to the local node.
+        let compat = a.retry_message(msg_id, 3_000).expect("compat retry");
+        assert!(!compat.outbound.is_empty());
+        assert!(a.cancel_message(msg_u32), "compat cancel must succeed");
+        assert!(
+            !a.cancel_message_from(a_id, msg_u32).expect("valid sender"),
+            "cancel stays idempotent"
+        );
+        assert!(!a.cancel_message(msg_u32));
+        assert!(
+            a.retry_message(msg_id, 4_000).is_err(),
+            "a cancelled message is no longer pending"
+        );
+        assert!(a.cancel_message_from("not-hex".into(), msg_u32).is_err());
+    }
+
+    #[test]
+    fn mark_read_resolves_unique_ids_and_rejects_ambiguous_ones() {
+        let target = node("carol", 63);
+        let target_ident = PublicIdentity::from_bytes(
+            &b64_decode(&target.public_identity_b64()).expect("target identity"),
+        )
+        .expect("public identity");
+        let target_id = NodeId::from_hex(&target.node_id()).expect("target id");
+        let mut alice = openmesh_core::engine_from_seed(
+            &[64u8; 32],
+            openmesh_core::EngineConfig::client("alice"),
+        );
+        let mut bob = openmesh_core::engine_from_seed(
+            &[65u8; 32],
+            openmesh_core::EngineConfig::client("bob"),
+        );
+        alice.add_contact(target_ident, Some("carol".into()));
+        bob.add_contact(target_ident, Some("carol".into()));
+        let alice_id = alice.node_id();
+        let bob_id = bob.node_id();
+        target
+            .add_contact(b64(&alice.public_identity().to_bytes()), "alice".into())
+            .expect("add alice");
+        target
+            .add_contact(b64(&bob.public_identity().to_bytes()), "bob".into())
+            .expect("add bob");
+
+        let shared_id = 7_777u32;
+        let received = ingest_core_frames(
+            &target,
+            alice
+                .send_message(
+                    Target::Direct(target_id),
+                    AppMessage::text(shared_id, 1_000, "from alice"),
+                    1_000,
+                )
+                .expect("alice message"),
+            1_000,
+        );
+        assert!(received.iter().any(
+            |event| matches!(event, FfiEvent::Message { text, .. } if text.as_deref() == Some("from alice"))
+        ));
+        ingest_core_frames(
+            &target,
+            bob.send_message(
+                Target::Direct(target_id),
+                AppMessage::text(shared_id, 2_000, "from bob"),
+                2_000,
+            )
+            .expect("bob message"),
+            2_000,
+        );
+        assert_eq!(target.received_senders(shared_id).len(), 2);
+
+        // The compat method refuses to pick one arbitrarily.
+        let ambiguous = target.mark_read(i64::from(shared_id), 3_000);
+        assert!(
+            matches!(ambiguous, Err(FfiError::InvalidArgument { ref msg }) if msg.contains("ambiguous")),
+            "ambiguous ids must not acknowledge an arbitrary sender: {ambiguous:?}"
+        );
+
+        // Sender-aware read receipts work for both messages with the same id.
+        let alice_receipt = target
+            .mark_read_from(alice_id.to_hex(), i64::from(shared_id), 3_000)
+            .expect("alice read receipt");
+        let mut ack_events = Vec::new();
+        for out in alice_receipt.outbound {
+            ack_events.extend(alice.ingest(&out.frame, None, 3_000).events);
+        }
+        assert!(
+            ack_events
+                .iter()
+                .any(|event| matches!(event, Event::Ack { ack, .. } if ack.kind == AckKind::Read)),
+            "alice must receive the read receipt"
+        );
+        target
+            .mark_read_from(bob_id.to_hex(), i64::from(shared_id), 3_100)
+            .expect("bob read receipt");
+
+        // A unique id keeps the historical compat path working.
+        let unique_id = 7_778u32;
+        ingest_core_frames(
+            &target,
+            alice
+                .send_message(
+                    Target::Direct(target_id),
+                    AppMessage::text(unique_id, 4_000, "unique"),
+                    4_000,
+                )
+                .expect("unique message"),
+            4_000,
+        );
+        target
+            .mark_read(i64::from(unique_id), 4_100)
+            .expect("unique compat read");
+
+        // The sender must match the message, not just its numeric id.
+        assert!(matches!(
+            target.mark_read_from(bob_id.to_hex(), i64::from(unique_id), 4_200),
+            Err(FfiError::UnknownPeer { .. })
+        ));
+        assert!(matches!(
+            target.mark_read_from("not-hex".into(), i64::from(unique_id), 4_300),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn incoming_attachment_metadata_is_scoped_by_sender() {
+        let target = node("carol", 66);
+        let target_ident = PublicIdentity::from_bytes(
+            &b64_decode(&target.public_identity_b64()).expect("target identity"),
+        )
+        .expect("public identity");
+        let target_id = NodeId::from_hex(&target.node_id()).expect("target id");
+        let mut alice = openmesh_core::engine_from_seed(
+            &[67u8; 32],
+            openmesh_core::EngineConfig::client("alice"),
+        );
+        let mut bob = openmesh_core::engine_from_seed(
+            &[68u8; 32],
+            openmesh_core::EngineConfig::client("bob"),
+        );
+        alice.add_contact(target_ident, Some("carol".into()));
+        bob.add_contact(target_ident, Some("carol".into()));
+        target
+            .add_contact(b64(&alice.public_identity().to_bytes()), "alice".into())
+            .expect("add alice");
+        target
+            .add_contact(b64(&bob.public_identity().to_bytes()), "bob".into())
+            .expect("add bob");
+
+        let shared_id = 8_888u32;
+        let message = |res_id: u32, name: &str| {
+            let mut message = AppMessage::text(shared_id, 0, "");
+            message.kind = MessageKind::Attachment;
+            message.text = None;
+            message.attachment = Some(AttachmentRef {
+                res_id,
+                mime: "a".into(),
+                size: 1,
+                sha256: [9u8; 32],
+                chunk_bytes: 180,
+                chunk_count: 1,
+                duration_ms: None,
+                name: Some(name.into()),
+            });
+            message
+        };
+        for (sender, res_id, name) in [(&mut alice, 0x1111u32, "a"), (&mut bob, 0x2222u32, "b")] {
+            let sent = sender
+                .send_message(Target::Direct(target_id), message(res_id, name), 1_000)
+                .expect("attachment message");
+            let events = ingest_core_frames(&target, sent, 1_000);
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    FfiEvent::Message { msg_id, .. } if *msg_id == i64::from(shared_id)
+                )),
+                "attachment metadata must arrive as a message event"
+            );
+        }
+        let metadata = target
+            .incoming_attachments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            metadata.len(),
+            2,
+            "the same id from two senders must keep two metadata entries"
+        );
+        assert_eq!(
+            metadata
+                .get(&(alice.node_id(), shared_id))
+                .and_then(|(name, _)| name.clone())
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            metadata
+                .get(&(bob.node_id(), shared_id))
+                .and_then(|(name, _)| name.clone())
+                .as_deref(),
+            Some("b")
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@
 use std::collections::VecDeque;
 
 use openmesh_core::{
-    Ack, AckKind, Engine, EngineConfig, Event, Frame, FrameType, LinkInfo, NodeId, Position,
-    Processed, ResourceKind, Target, Telemetry, engine_from_seed,
+    Ack, AckKind, AppMessage, Engine, EngineConfig, Event, Frame, FrameType, LinkInfo, NodeId,
+    Position, Processed, ResourceKind, Target, Telemetry, engine_from_seed,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -754,6 +754,112 @@ fn app_layer_dedup_rejects_reencrypted_replay() {
     assert_eq!(count, 1);
     let _ = first;
     let _ = a;
+}
+
+#[test]
+fn application_dedup_is_scoped_to_the_sender() {
+    // `msg_id` is unique per sender, not globally (ADR-0015). Two peers that legitimately use the
+    // same id must both surface, and each sender's re-encrypted replay must be suppressed without
+    // suppressing the other sender.
+    let mut alice = client(31, "alice");
+    let mut bob = client(32, "bob");
+    let mut carol = client(33, "carol");
+    let alice_ident = alice.public_identity();
+    let bob_ident = bob.public_identity();
+    let carol_ident = carol.public_identity();
+    alice.add_contact(bob_ident, Some("bob".into()));
+    alice.add_contact(carol_ident, Some("carol".into()));
+    bob.add_contact(alice_ident, Some("alice".into()));
+    bob.add_contact(carol_ident, Some("carol".into()));
+    carol.add_contact(alice_ident, Some("alice".into()));
+    carol.add_contact(bob_ident, Some("bob".into()));
+    let connected = vec![
+        vec![false, true, true],
+        vec![true, false, true],
+        vec![true, true, false],
+    ];
+    let mut mesh = Mesh::new(vec![alice, bob, carol], connected);
+    let carol_id = mesh.engine(2).node_id();
+    let shared_id = 0x0BAD_F00Du32;
+
+    let from_alice = mesh
+        .engine_mut(0)
+        .send_message(
+            Target::Direct(carol_id),
+            AppMessage::text(shared_id, 0, "from alice"),
+            0,
+        )
+        .expect("alice message");
+    mesh.submit(0, from_alice);
+    mesh.pump();
+    let from_bob = mesh
+        .engine_mut(1)
+        .send_message(
+            Target::Direct(carol_id),
+            AppMessage::text(shared_id, 0, "from bob"),
+            0,
+        )
+        .expect("bob message");
+    mesh.submit(1, from_bob);
+    mesh.pump();
+
+    let messages = |mesh: &Mesh| -> Vec<(NodeId, Option<String>)> {
+        mesh.events_for(2)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Message(received) => Some((received.from, received.message.text.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let received = messages(&mesh);
+    assert_eq!(
+        received.len(),
+        2,
+        "the same id from two senders must surface twice"
+    );
+    assert!(
+        received
+            .iter()
+            .any(|(from, text)| *from == mesh.engine(0).node_id()
+                && text.as_deref() == Some("from alice"))
+    );
+    assert!(received.iter().any(
+        |(from, text)| *from == mesh.engine(1).node_id() && text.as_deref() == Some("from bob")
+    ));
+
+    // Re-encrypted replay with the same application id and a fresh frame sequence: frame dedup
+    // cannot catch it, so the engine's `(src, msg_id)` memory must.
+    let replay_alice = mesh
+        .engine_mut(0)
+        .send_message(
+            Target::Direct(carol_id),
+            AppMessage::text(shared_id, 10, "from alice"),
+            10,
+        )
+        .expect("alice replay");
+    mesh.submit(0, replay_alice);
+    mesh.pump();
+    let replay_bob = mesh
+        .engine_mut(1)
+        .send_message(
+            Target::Direct(carol_id),
+            AppMessage::text(shared_id, 10, "from bob"),
+            10,
+        )
+        .expect("bob replay");
+    mesh.submit(1, replay_bob);
+    mesh.pump();
+    assert_eq!(
+        messages(&mesh).len(),
+        2,
+        "replays are suppressed per sender, not globally"
+    );
+
+    // ACK routing is unaffected: Carol acknowledges both senders independently by the authenticated
+    // frame source, even though the application ids match.
+    assert!(mesh.ack_count(0) >= 1, "alice must receive Carol's ack");
+    assert!(mesh.ack_count(1) >= 1, "bob must receive Carol's ack");
 }
 
 // ---------------------------------------------------------------------------------------------

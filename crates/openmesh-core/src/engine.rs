@@ -174,6 +174,11 @@ pub type LinkId = u16;
 
 /// Key of the completed-resource cache.
 type ResourceKey = (NodeId, u32);
+/// Key of application-message bookkeeping: `(sender, msg_id)` (ADR-0015 §2.2).
+///
+/// `msg_id` is only unique per sender, so a bare id is ambiguous. Locally-originated messages use
+/// this node's id as the sender; inbound dedup uses the authenticated frame source.
+type MessageKey = (NodeId, u32);
 /// Cache entry: `(completed_at_ms, channel, manifest)`; channel distinguishes identical ids/manifests.
 type CompletedResource = (u64, Option<NodeId>, ResourceManifest);
 
@@ -614,7 +619,11 @@ pub struct Engine {
     heard_at: HashMap<NodeId, u64>,
     peer_knows_us: HashSet<NodeId>,
     ack_sent_at: HashMap<(NodeId, u32), u64>,
-    pending_msgs: HashMap<u32, PendingMessage>,
+    /// Outgoing messages awaiting a delivery ack, keyed by `(sender, msg_id)`.
+    ///
+    /// Outbound entries always use the local node id as the sender, so their ids stay local-only
+    /// and cannot be confused with an inbound message that happens to share the id (ADR-0015).
+    pending_msgs: HashMap<MessageKey, PendingMessage>,
     /// Original direct recipients retained briefly after delivery so read receipts can be bound.
     ack_recipients: HashMap<u32, (NodeId, u64)>,
     outgoing: HashMap<u32, OutgoingResource>,
@@ -690,6 +699,11 @@ impl TransferKey {
 
 #[derive(Debug)]
 struct OutgoingResource {
+    /// Node that originated the message/resource (always this engine for outgoing transfers).
+    ///
+    /// Kept explicitly so cancellation and attachment ownership are scoped to the addressed
+    /// sender instead of trusting a globally unique `msg_id` (ADR-0015 §2.2).
+    owner: NodeId,
     msg_id: u32,
     target: Target,
     key: TransferKey,
@@ -1394,11 +1408,22 @@ impl Engine {
         Ok(out)
     }
 
-    /// Retransmit an unacknowledged direct message immediately (UI "retry" action).
-    pub fn retry_message(&mut self, msg_id: u32, now_ms: u64) -> Result<Processed> {
+    /// Retransmit an unacknowledged direct message originated by `src`.
+    ///
+    /// `msg_id` is only unique per sender (ADR-0015 §2.2), so the lookup is scoped by the sender
+    /// of the message being addressed. Outgoing messages are originated by this node, so callers
+    /// pass [`Engine::node_id`]; a foreign sender never matches a local pending entry. See
+    /// [`Engine::retry_message`] for the compatibility wrapper that assumes the local node.
+    pub fn retry_message_from(
+        &mut self,
+        src: NodeId,
+        msg_id: u32,
+        now_ms: u64,
+    ) -> Result<Processed> {
         self.now_ms = now_ms;
+        let key = (src, msg_id);
         let Some((peer, plaintext, include_identity, attempts)) =
-            self.pending_msgs.get(&msg_id).map(|pending| {
+            self.pending_msgs.get(&key).map(|pending| {
                 (
                     pending.peer,
                     pending.plaintext.clone(),
@@ -1407,13 +1432,13 @@ impl Engine {
                 )
             })
         else {
-            return Err(Error::Malformed("message is not pending"));
+            return Err(Error::Malformed("message is not pending for that sender"));
         };
         if attempts >= MAX_MSG_RETRIES {
-            self.pending_msgs.remove(&msg_id);
+            self.pending_msgs.remove(&key);
             return Err(Error::Malformed("retry budget exhausted"));
         }
-        if let Some(pending) = self.pending_msgs.get_mut(&msg_id) {
+        if let Some(pending) = self.pending_msgs.get_mut(&key) {
             pending.attempts += 1;
             pending.last_tx_ms = now_ms;
         }
@@ -1432,12 +1457,26 @@ impl Engine {
         Ok(out)
     }
 
-    /// Cancel a locally-originated message and/or its in-flight resource transfer.
+    /// Compatibility wrapper for [`Engine::retry_message_from`] using the local node id.
     ///
-    /// Removes every outgoing resource owned by `msg_id` (so ticks can no longer release chunks or
-    /// retransmit manifests) and drops a pending direct message waiting for a delivery ack. No
-    /// frames are emitted; the peer learns about the cancellation only through message-level
-    /// timeout/cleanup (wire-compatible phase 1).
+    /// Kept so pre-ADR-0015 embedders (and the FFI's old mobile surface) keep working. New code
+    /// that already knows the sender should call [`Engine::retry_message_from`] explicitly.
+    pub fn retry_message(&mut self, msg_id: u32, now_ms: u64) -> Result<Processed> {
+        let src = self.node_id();
+        self.retry_message_from(src, msg_id, now_ms)
+    }
+
+    /// Cancel a message and/or its in-flight resource transfer originated by `src`.
+    ///
+    /// Removes every outgoing resource owned by `(src, msg_id)` (so ticks can no longer release
+    /// chunks or retransmit manifests) and drops a pending direct message waiting for a delivery
+    /// ack. No frames are emitted; the peer learns about the cancellation only through
+    /// message-level timeout/cleanup (wire-compatible phase 1).
+    ///
+    /// `src` scopes the cancellation to the sender that owns the message (ADR-0015 §2.2).
+    /// Outgoing messages are originated by this node, so embedders pass [`Engine::node_id`]; a
+    /// foreign sender never cancels a local transfer even when the numeric `msg_id` matches. See
+    /// [`Engine::cancel_message`] for the compatibility wrapper that assumes the local node.
     ///
     /// Returns `(cancelled, processed)`: `cancelled` is `false` when the id is unknown or already
     /// complete/delivered, so embedders can distinguish "nothing to cancel" from a real
@@ -1445,21 +1484,22 @@ impl Engine {
     ///
     /// Message ids stay used after cancellation; [`Engine::allocate_message_id`] never reissues
     /// them.
-    pub fn cancel_message(&mut self, msg_id: u32) -> (bool, Processed) {
+    pub fn cancel_message_from(&mut self, src: NodeId, msg_id: u32) -> (bool, Processed) {
         let mut out = Processed::default();
         let res_ids: Vec<u32> = self
             .outgoing
             .iter()
-            .filter(|(_, resource)| resource.msg_id == msg_id)
+            .filter(|(_, resource)| resource.owner == src && resource.msg_id == msg_id)
             .map(|(res_id, _)| *res_id)
             .collect();
         for res_id in &res_ids {
             self.outgoing.remove(res_id);
         }
-        let had_pending = self.pending_msgs.remove(&msg_id).is_some();
+        let had_pending = self.pending_msgs.remove(&(src, msg_id)).is_some();
         let cancelled = !res_ids.is_empty() || had_pending;
         if cancelled {
             tracing::debug!(
+                src = %src,
                 msg_id,
                 res_ids = ?res_ids,
                 had_pending,
@@ -1468,6 +1508,15 @@ impl Engine {
             out.events.push(Event::MessageCancelled { msg_id, res_ids });
         }
         (cancelled, out)
+    }
+
+    /// Compatibility wrapper for [`Engine::cancel_message_from`] using the local node id.
+    ///
+    /// Kept so pre-ADR-0015 embedders (and the FFI's old mobile surface) keep working. New code
+    /// that already knows the sender should call [`Engine::cancel_message_from`] explicitly.
+    pub fn cancel_message(&mut self, msg_id: u32) -> (bool, Processed) {
+        let src = self.node_id();
+        self.cancel_message_from(src, msg_id)
     }
 
     fn send_app_message(
@@ -1506,8 +1555,9 @@ impl Engine {
                         include_identity,
                     )?;
                     self.remember_ack_recipient(message.id, peer_id, now_ms);
+                    let owner = self.node_id();
                     self.pending_msgs.insert(
-                        message.id,
+                        (owner, message.id),
                         PendingMessage {
                             peer,
                             plaintext,
@@ -1735,7 +1785,9 @@ impl Engine {
         self.emit_frame(&mut out, manifest_frame, self.send_mode_for(target));
 
         let first = {
+            let owner = self.node_id();
             let mut resource = OutgoingResource {
+                owner,
                 msg_id,
                 target,
                 key,
@@ -2056,10 +2108,15 @@ impl Engine {
         self.seq = self.seq.max(floor);
     }
 
-    /// Whether a message id is still pending (direct ack) or carried by an in-flight resource.
+    /// Whether a locally-originated message id is still pending (direct ack) or carried by an
+    /// in-flight resource. Only local entries count: `msg_id` is unique per sender, not globally.
     fn msg_id_in_use(&self, id: u32) -> bool {
-        self.pending_msgs.contains_key(&id)
-            || self.outgoing.values().any(|resource| resource.msg_id == id)
+        let owner = self.node_id();
+        self.pending_msgs.contains_key(&(owner, id))
+            || self
+                .outgoing
+                .values()
+                .any(|resource| resource.owner == owner && resource.msg_id == id)
     }
 
     fn remember_ack_recipient(&mut self, msg_id: u32, peer: NodeId, now_ms: u64) {
@@ -2786,12 +2843,14 @@ impl Engine {
         }
         match ack.kind {
             AckKind::Delivered => {
+                let local = self.node_id();
+                let key = (local, ack.msg_id);
                 let expected = self
                     .pending_msgs
-                    .get(&ack.msg_id)
+                    .get(&key)
                     .is_some_and(|pending| pending.peer.node_id == from);
                 if expected {
-                    self.pending_msgs.remove(&ack.msg_id);
+                    self.pending_msgs.remove(&key);
                     out.events.push(Event::Ack { from, ack });
                 }
             }
@@ -2799,7 +2858,8 @@ impl Engine {
                 // Delivery clears the pending retry entry; the bounded recipient association
                 // retained after delivery still authenticates a later read receipt.
                 if self.ack_recipient_matches(ack.msg_id, from) {
-                    self.pending_msgs.remove(&ack.msg_id);
+                    let local = self.node_id();
+                    self.pending_msgs.remove(&(local, ack.msg_id));
                     out.events.push(Event::Ack { from, ack });
                 }
             }
@@ -3769,15 +3829,16 @@ impl Engine {
     }
 
     fn tick_pending_messages(&mut self, now_ms: u64, out: &mut Processed) {
-        let due: Vec<u32> = self
+        let due: Vec<MessageKey> = self
             .pending_msgs
             .iter()
             .filter(|(_, pending)| now_ms.saturating_sub(pending.last_tx_ms) >= ACK_TIMEOUT_MS)
-            .map(|(msg_id, _)| *msg_id)
+            .map(|(key, _)| *key)
             .collect();
-        for msg_id in due {
+        for (src, msg_id) in due {
+            let key = (src, msg_id);
             let Some((peer, plaintext, include_identity, attempts)) =
-                self.pending_msgs.get(&msg_id).map(|pending| {
+                self.pending_msgs.get(&key).map(|pending| {
                     (
                         pending.peer,
                         pending.plaintext.clone(),
@@ -3789,13 +3850,13 @@ impl Engine {
                 continue;
             };
             if attempts >= MAX_MSG_RETRIES {
-                self.pending_msgs.remove(&msg_id);
+                self.pending_msgs.remove(&key);
                 out.events.push(Event::Error(format!(
                     "message {msg_id} unacked after {MAX_MSG_RETRIES} retries"
                 )));
                 continue;
             }
-            if let Some(pending) = self.pending_msgs.get_mut(&msg_id) {
+            if let Some(pending) = self.pending_msgs.get_mut(&key) {
                 pending.attempts += 1;
                 pending.last_tx_ms = now_ms;
             }
@@ -3811,7 +3872,7 @@ impl Engine {
             ) {
                 Ok(frame) => self.emit_frame(out, frame, SendMode::Direct(peer.node_id)),
                 Err(_) => {
-                    self.pending_msgs.remove(&msg_id);
+                    self.pending_msgs.remove(&key);
                 }
             }
         }
@@ -4987,6 +5048,230 @@ mod tests {
         assert_ne!(next_id, 0);
     }
 
+    fn deliver_frames(
+        processed: Processed,
+        receiver: &mut Engine,
+        now: u64,
+        events: &mut Vec<Event>,
+    ) {
+        for out in processed.outbound {
+            events.extend(receiver.on_frame(out.frame, None, now).events);
+        }
+    }
+
+    #[test]
+    fn pending_lookup_retry_and_cancel_are_sender_scoped() {
+        let mut sender = engine(171);
+        let peer = engine(172);
+        let foreign = engine(173);
+        sender.add_contact(peer.public_identity(), Some("peer".into()));
+        let local = sender.node_id();
+        let sent = sender
+            .send_text(Target::Direct(peer.node_id()), "sender scoped", 0)
+            .expect("send");
+        let msg_id = sent
+            .outbound
+            .iter()
+            .find_map(outbound_msg_ref)
+            .expect("message id");
+        // Outbound bookkeeping is local-only: the same numeric id under a foreign sender is not a
+        // key for this message.
+        assert!(sender.pending_msgs.contains_key(&(local, msg_id)));
+        assert!(
+            !sender
+                .pending_msgs
+                .contains_key(&(foreign.node_id(), msg_id))
+        );
+
+        // A foreign sender cannot retry or cancel a local pending message, even with the same id.
+        assert!(
+            sender
+                .retry_message_from(foreign.node_id(), msg_id, 1)
+                .is_err(),
+            "a foreign sender must not match a local pending message"
+        );
+        assert_eq!(
+            sender
+                .pending_msgs
+                .get(&(local, msg_id))
+                .expect("pending entry")
+                .attempts,
+            0,
+            "a rejected retry must not consume the local retry budget"
+        );
+        let (cancelled, processed) = sender.cancel_message_from(foreign.node_id(), msg_id);
+        assert!(!cancelled);
+        assert!(processed.events.is_empty());
+        assert!(sender.pending_msgs.contains_key(&(local, msg_id)));
+
+        // The compatibility wrapper defaults to the local node and still works.
+        let retried = sender.retry_message(msg_id, 2).expect("compat retry");
+        assert_eq!(retried.outbound.len(), 1);
+        assert_eq!(outbound_msg_ref(&retried.outbound[0]), Some(msg_id));
+
+        let (cancelled, processed) = sender.cancel_message(msg_id);
+        assert!(cancelled);
+        assert!(matches!(
+            processed.events.as_slice(),
+            [Event::MessageCancelled { msg_id: id, res_ids }]
+                if *id == msg_id && res_ids.is_empty()
+        ));
+        assert!(!sender.pending_msgs.contains_key(&(local, msg_id)));
+        assert!(
+            !sender.cancel_message(msg_id).0,
+            "compat cancel stays idempotent"
+        );
+    }
+
+    #[test]
+    fn attachment_cancel_is_sender_scoped() {
+        let mut sender = engine(174);
+        let peer = engine(175);
+        let foreign = engine(176);
+        sender.add_contact(peer.public_identity(), Some("peer".into()));
+        let local = sender.node_id();
+        let msg_id = 0x5151_6161u32;
+        let res_id = 0x7171_8181u32;
+        sender
+            .send_resource(
+                Target::Direct(peer.node_id()),
+                msg_id,
+                res_id,
+                ResourceKind::Attachment,
+                "image/webp",
+                &vec![3u8; 1_200],
+                0,
+            )
+            .expect("send resource");
+        assert!(
+            sender
+                .outgoing
+                .get(&res_id)
+                .is_some_and(|resource| resource.owner == local),
+            "outgoing attachments are owned by the local sender"
+        );
+
+        // A foreign sender with the same numeric id cannot cancel the local attachment.
+        let (cancelled, processed) = sender.cancel_message_from(foreign.node_id(), msg_id);
+        assert!(!cancelled);
+        assert!(processed.events.is_empty());
+        assert!(
+            sender.outgoing.contains_key(&res_id),
+            "foreign sender must not cancel a local attachment"
+        );
+
+        // The owning sender removes it and reports the resource ids.
+        let (cancelled, processed) = sender.cancel_message_from(local, msg_id);
+        assert!(cancelled);
+        assert!(matches!(
+            processed.events.as_slice(),
+            [Event::MessageCancelled { msg_id: id, res_ids }]
+                if *id == msg_id && res_ids.contains(&res_id)
+        ));
+        assert!(!sender.outgoing.contains_key(&res_id));
+        assert!(!sender.cancel_message_from(foreign.node_id(), msg_id).0);
+    }
+
+    #[test]
+    fn app_message_dedup_is_scoped_to_the_sender() {
+        let mut receiver = engine(177);
+        let mut alice = engine(178);
+        let mut bob = engine(179);
+        receiver.add_contact(alice.public_identity(), Some("alice".into()));
+        receiver.add_contact(bob.public_identity(), Some("bob".into()));
+        alice.add_contact(receiver.public_identity(), Some("receiver".into()));
+        bob.add_contact(receiver.public_identity(), Some("receiver".into()));
+        let receiver_id = receiver.node_id();
+        let shared_id = 0x0102_0304u32;
+
+        let from_alice = alice
+            .send_message(
+                Target::Direct(receiver_id),
+                AppMessage::text(shared_id, 100, "from alice"),
+                100,
+            )
+            .expect("alice message");
+        let from_bob = bob
+            .send_message(
+                Target::Direct(receiver_id),
+                AppMessage::text(shared_id, 200, "from bob"),
+                200,
+            )
+            .expect("bob message");
+        let mut events = Vec::new();
+        deliver_frames(from_alice, &mut receiver, 100, &mut events);
+        deliver_frames(from_bob, &mut receiver, 200, &mut events);
+
+        let messages: Vec<(NodeId, Option<String>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Message(received) => Some((received.from, received.message.text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages.len(),
+            2,
+            "the same id from two senders must surface as two messages"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(from, text)| *from == alice.node_id()
+                    && text.as_deref() == Some("from alice"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(from, text)| *from == bob.node_id() && text.as_deref() == Some("from bob"))
+        );
+
+        // A local outgoing message may legitimately reuse the same numeric id; it lives in the
+        // local-only `(src, msg_id)` namespace and must not be confused with either inbound one.
+        receiver
+            .send_message(
+                Target::Direct(alice.node_id()),
+                AppMessage::text(shared_id, 300, "local reply"),
+                300,
+            )
+            .expect("local message");
+        assert!(
+            receiver
+                .pending_msgs
+                .contains_key(&(receiver_id, shared_id))
+        );
+        assert!(
+            !receiver
+                .pending_msgs
+                .contains_key(&(alice.node_id(), shared_id))
+        );
+
+        // Each sender's re-encrypted duplicate is suppressed independently...
+        let retry_alice = alice
+            .retry_message_from(alice.node_id(), shared_id, 400)
+            .expect("retry alice");
+        deliver_frames(retry_alice, &mut receiver, 400, &mut events);
+        let retry_bob = bob
+            .retry_message_from(bob.node_id(), shared_id, 500)
+            .expect("retry bob");
+        deliver_frames(retry_bob, &mut receiver, 500, &mut events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Message(_)))
+                .count(),
+            2,
+            "duplicate deliveries must stay suppressed per sender"
+        );
+        // ...without touching the unrelated local pending entry.
+        assert!(
+            receiver
+                .pending_msgs
+                .contains_key(&(receiver_id, shared_id))
+        );
+        assert!(receiver.cancel_message(shared_id).0);
+    }
+
     fn resource_chunk_index(out: &Outbound) -> Option<u16> {
         let frame = &out.frame;
         (frame.typ == FrameType::Resource && frame.body.len() >= 11)
@@ -5416,6 +5701,7 @@ mod tests {
             .send_text(Target::Direct(recipient.node_id()), "bind this ack", 0)
             .expect("send direct message");
         let msg_id = u32::from_be_bytes(sent.outbound[0].frame.body[1..5].try_into().unwrap());
+        let local = sender.node_id();
 
         let wrong_peer = deliver_test_ack(
             &mut third_party,
@@ -5423,7 +5709,7 @@ mod tests {
             test_ack(AckKind::Delivered, msg_id, None, 1),
         );
         assert_eq!(test_ack_count(&wrong_peer, AckKind::Delivered), 0);
-        assert!(sender.pending_msgs.contains_key(&msg_id));
+        assert!(sender.pending_msgs.contains_key(&(local, msg_id)));
 
         // msg_ref is outside the AEAD payload but is not part of its tag: corrupting it must not
         // let an otherwise valid ACK bind to a different clear-text reference.
@@ -5437,7 +5723,7 @@ mod tests {
         mismatched.outbound[0].frame.body[1..5].copy_from_slice(&(msg_id ^ 0x80).to_be_bytes());
         let mismatched = sender.on_frame(mismatched.outbound[0].frame.clone(), None, 2);
         assert_eq!(test_ack_count(&mismatched, AckKind::Delivered), 0);
-        assert!(sender.pending_msgs.contains_key(&msg_id));
+        assert!(sender.pending_msgs.contains_key(&(local, msg_id)));
 
         let delivered = deliver_test_ack(
             &mut recipient,
@@ -5445,7 +5731,7 @@ mod tests {
             test_ack(AckKind::Delivered, msg_id, None, 3),
         );
         assert_eq!(test_ack_count(&delivered, AckKind::Delivered), 1);
-        assert!(!sender.pending_msgs.contains_key(&msg_id));
+        assert!(!sender.pending_msgs.contains_key(&(local, msg_id)));
 
         let wrong_read = deliver_test_ack(
             &mut third_party,

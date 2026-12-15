@@ -2654,7 +2654,9 @@ impl CoreRuntime {
             return Ok(());
         }
         // Stop chunk release and retransmissions in the engine (no cancellation frame is sent).
-        let (cancelled, processed) = self.engine.cancel_message(data.msg_id);
+        // Outgoing messages are owned by this node; pass the resolved sender explicitly so the
+        // engine's `(src, msg_id)` lookup cannot address another sender's identical id (ADR-0015).
+        let (cancelled, processed) = self.engine.cancel_message_from(record.from, data.msg_id);
         if cancelled {
             self.process(processed, now).await;
         }

@@ -1,10 +1,11 @@
 # ADR 0015 — Composite storage keys and message-id ambiguity
 
-* **Status:** proposed — bridge step 1 implemented behind schema v2; owner acceptance + engine step
-  2 still pending. Scope: replace the msg_id-only bridge store with composite `(sender, msg_id)`
+* **Status:** proposed — bridge step 1 (schema v2) and engine step 2 implemented; owner acceptance
+  still pending. Scope: replace the msg_id-only bridge store with composite `(sender, msg_id)`
   keys plus a resumable migration and an explicit ambiguity policy for the msg_id-only REST/WS
   mutations.
-* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; bridge step 1 implemented 2026-12-15)
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; bridge step 1 and engine step 2 implemented
+  2026-12-15)
 * **Decision record:** implementation contract for the bridge store and the REST/WS message
   endpoints; referenced from [WEBSOCKET-API.md](../architecture/WEBSOCKET-API.md) and
   `docs/api/openapi.json`
@@ -100,7 +101,8 @@ and application payloads keep `msg_id` as-is. Vectors stay byte-identical.
 ## 6. Implementation note — bridge step 1 (2026-12-15)
 
 Implemented in `crates/openmesh-bridge` without an OMP/1 wire or golden-vector change. Step 2
-(engine lookup/dedup keyed by `(src, msg_id)`) is **not** part of this slice and remains open.
+(engine lookup/dedup keyed by `(src, msg_id)`) is **not** part of this slice; it was implemented
+separately in §7.
 
 * **Schema.** `messages_v2: (u64, u32) -> body` with the sender packed as the existing 8-byte
   big-endian `id_key`; `history_v2: (u8, u64, u64, u32, u64) -> body` adds the sender after
@@ -139,4 +141,58 @@ Implemented in `crates/openmesh-bridge` without an OMP/1 wire or golden-vector c
   `crates/openmesh-bridge/tests/composite_keys.rs` repeats the migration checks against real v1
   redb files; `crates/openmesh-bridge/tests/api.rs` covers the 409/unique fallback, `src`-scoped
   mark-read/retry/cancel/delete and the `src` field on REST/WS message payloads. No performance or
+  database-size numbers are claimed.
+
+## 7. Implementation note — engine step 2 (2026-12-15)
+
+Implemented in `crates/openmesh-core` (engine), `crates/openmesh-ffi` and the bridge runtime call
+sites, without an OMP/1 wire or golden-vector change. The bridge store/HTTP layer from step 1 is
+unchanged; `protocol/vectors/` stays byte-identical.
+
+* **Engine bookkeeping.** `Engine::pending_msgs` is now keyed by `(NodeId, u32)`; locally-originated
+  direct messages store `(local node id, msg_id)`, so an outgoing id lives in a local-only
+  namespace and cannot collide with an inbound message that shares the number. `retry_message_from`
+  and `cancel_message_from` look up by that explicit key. `retry_message`/`cancel_message` remain as
+  compatibility wrappers that pass `Engine::node_id()`; no caller is forced onto the new methods.
+* **Attachment/resource ownership.** `OutgoingResource` carries an explicit `owner` node id
+  (always the local node for outgoing transfers). Cancellation removes only resources whose
+  `(owner, msg_id)` matches the addressed sender, so a foreign sender with a colliding id cannot
+  stop a local attachment. `res_id` stays the transfer handle on the wire; attachment progress
+  events are unchanged (`ResourceProgress { peer, res_id, ... }` plus the local message id known to
+  the embedder).
+* **ACK routing.** Delivery/read handling looks up the pending entry under `(local node id,
+  ack.msg_id)` and still verifies that the authenticated ACK source (`frame.src`) is the original
+  direct recipient before clearing it. Read receipts keep the bounded recipient association and
+  the `(to, msg_id)` re-ack throttle unchanged. A peer's ACK for its own same-numbered message
+  cannot acknowledge a local message, and vice versa.
+* **Dedup.** Frame suppression remains `(src, seq)` in `DedupCache`; application-message suppression
+  remains `(src, msg_id)` (`seen_msgs`), now also used consistently by the sender-aware retry/cancel
+  lookups. Nothing on the wire encodes the extra key component.
+* **FFI compatibility path.** Existing methods keep their signatures and Android-visible names:
+  `cancelMessage(msgId)` and `retryMessage(msgId, nowMs)` default to the local node id (correct for
+  outgoing messages, which the local node always owns). `markRead(msgId, nowMs)` keeps the
+  historical unique-match behaviour: exactly one known sender for the id behaves as before, none
+  keeps the `UnknownPeer` error, and two or more return `InvalidArgument` listing the candidate
+  senders instead of silently acknowledging the last one (the ADR §2.3 policy). New sender-aware
+  methods `cancelMessageFrom(src, msgId)`, `retryMessageFrom(src, msgId, nowMs)` and
+  `markReadFrom(src, msgId, nowMs)` are additive. The FFI's internal `received_from`,
+  `incoming_attachments` and read-receipt correlation all use `(sender, msg_id)` keys, so two
+  senders' identical ids keep distinct read-receipt and attachment metadata. `send_attachment`
+  needs no sender argument: it always originates a local message/transfer.
+* **Bridge runtime.** The single engine message call site (`cmd_cancel_message`) now calls
+  `cancel_message_from(record.from, msg_id)`; the resolved sender is the local node for outgoing
+  records. HTTP/REST/WS and the composite store are already sender-qualified from step 1 and were
+  not modified.
+* **Owner-facing items still open.** ADR §5.3 is answered for this slice by keeping the compatibility
+  path indefinitely (not by forcing a client bump); the owner can still decide to require `src`.
+  The new FFI methods change generated UniFFI bindings on the next Android build — `apps/android`
+  was intentionally not edited or regenerated here. Old clients that hit an ambiguous `markRead`
+  id now get an error rather than an arbitrary acknowledgement; no wire or database migration is
+  involved.
+* **Validation.** Unit tests cover sender-scoped retry/cancel, attachment-cancel ownership,
+  per-sender application dedup and local-only outbound ids; the core integration suite covers two
+  senders sharing an id (both surface, each replay is suppressed independently, both receive ACKs
+  from the same receiver); FFI tests cover the legacy no-sender methods, ambiguous/unique
+  `markRead`, sender-aware read receipts and per-sender attachment metadata. ACK-routing tests
+  (`direct_acks_require_msg_ref_and_original_recipient`) stay green. No performance or
   database-size numbers are claimed.
