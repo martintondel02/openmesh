@@ -3,6 +3,9 @@
 Static, zero-build web page that flashes OpenMesh firmware to the four reference boards. No
 Node.js, no bundler: open `index.html` or serve the directory with any static file server.
 
+**User instructions:** [docs/guides/flashing.md](../../docs/guides/flashing.md) (browser, CLI and
+manual UF2 paths, first boot and recovery).
+
 ```
 cd apps/flasher
 python3 -m http.server 8000
@@ -36,23 +39,22 @@ assets/                    optional board images
 
 ## Updating releases
 
-`boards.json` drives every download link. On a new firmware release, update:
+`boards.json` drives every download link. It points at
+`https://github.com/martintondel02/openmesh/releases/latest/download`, so new firmware releases are
+picked up automatically as long as the per-board `uf2` / `manifest` names stay stable. For a fixed
+tag or a local directory, replace `release.tag` / `release.base_url` and keep
+`js/boards-data.js` in sync so the `file://` fallback links to valid files (`node --check` runs in
+review).
 
-```json
-"release": { "tag": "v0.1.1", "base_url": "https://github.com/<owner>/<repo>/releases/download/v0.1.1" }
-```
-
-and, if the artefact names changed, the per-board `uf2` / `manifest` fields. Keep
-`js/boards-data.js` in sync so the `file://` fallback still links to valid files.
-
-Expected artefacts (produced by `firmware/ci/build.yml`):
+Expected artefacts (produced by `firmware/ci/package_images.sh`, used by both the release and
+firmware workflows):
 
 | Board | File | Flash path |
 | --- | --- | --- |
-| T1000-E | `openmesh-t1000e.uf2` | UF2 copy |
-| RAK4631 solar | `openmesh-rak4631_solar.uf2` | UF2 copy |
-| Seeed Solar P1 | `openmesh-seeed_solar.uf2` | UF2 copy |
-| Heltec Wireless Tracker | `openmesh-heltec_tracker-full.bin` | esp-web-tools manifest at offset 0 |
+| T1000-E | `openmesh-t1000e.uf2` (+ `.sha256`, `-dfu.zip`, `.hex`) | UF2 copy |
+| RAK4631 solar | `openmesh-rak4631_solar.uf2` (+ sidecars) | UF2 copy |
+| Seeed Solar P1 | `openmesh-seeed_solar.uf2` (+ sidecars) | UF2 copy |
+| Heltec Wireless Tracker | `openmesh-heltec_tracker-full.bin` (+ `-bootloader.bin`, `-partitions.bin`, `-app.bin`, sidecars) | esp-web-tools manifest at offset 0 |
 
 For ESP32, build a merged image for the web flasher:
 

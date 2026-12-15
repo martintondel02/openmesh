@@ -37,14 +37,15 @@ jobs:
         run: pip install platformio adafruit-nrfutil==0.5.3.post16
       - name: Build firmware
         run: pio run -d firmware -e ${{ matrix.env }}
+      - name: Package flash images
+        # Exercise the same packaging path the release workflow uses (UF2 / merged ESP32 image
+        # plus .sha256 sidecars), so flashing artefacts cannot silently rot between releases.
+        run: bash firmware/ci/package_images.sh "${{ matrix.env }}" "firmware/.pio/build/${{ matrix.env }}" dist
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: openmesh-${{ matrix.env }}
-          path: |
-            firmware/.pio/build/${{ matrix.env }}/*.bin
-            firmware/.pio/build/${{ matrix.env }}/*.uf2
-            firmware/.pio/build/${{ matrix.env }}/*.zip
+          path: dist/*
           if-no-files-found: warn
 
   native-tests-sanitized:

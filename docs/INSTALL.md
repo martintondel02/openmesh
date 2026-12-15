@@ -254,8 +254,8 @@ to a radio over BLE or USB. No bridge is needed.
 4. Connect your radio:
    * **USB:** plug the radio in, allow USB access, choose it under *Radio → USB*.
    * **BLE:** power the radio, *Radio → Bluetooth*, pick the OpenMesh device.
-   The radio must be flashed with OpenMesh firmware supporting the companion link (see
-   [`docs/hardware/boards.md`](hardware/boards.md) and `firmware/README.md`).
+   The radio must be flashed with OpenMesh firmware supporting the companion link (see the
+   [flashing guide](guides/flashing.md) and [`docs/hardware/boards.md`](hardware/boards.md)).
 5. Invite someone: **Channels → share invite** (QR or copy), then send a message.
 
 ### Requirements

@@ -1,6 +1,6 @@
 # OpenMesh firmware
 
-**Firmware version:** 1.0.0 · legal-maximum region table, board PA caps and the warning-gated
+**Firmware version:** 1.0.1 · legal-maximum region table, board PA caps and the warning-gated
 regulatory override (see §3.1).
 
 One C++17 codebase for all four reference boards: Seeed SenseCAP T1000-E (nRF52840 + LR1110),
@@ -61,8 +61,10 @@ pio test -e native                   # host protocol tests
 ```
 
 **Flashing end users:** use the web flasher (`apps/flasher/`) or the Linux CLI
-(`tools/flash/openmesh-flash`). Board-by-board instructions, pins and power numbers are in
-`docs/hardware/boards.md`.
+(`tools/flash/openmesh-flash`); the step-by-step guide is `docs/guides/flashing.md`. Board-by-board
+instructions, pins and power numbers are in `docs/hardware/boards.md`. Release artefacts are
+packaged by `firmware/ci/package_images.sh` (UF2 via uf2conv, merged ESP32 image via esptool, plus
+`.sha256` sidecars), and both the Release and Firmware workflows run that path.
 
 The three nRF52 environments use the Meshtastic `platform-nordicnrf52` fork only for board
 definitions (`tracker-t1000-e`, `wiscore_rak4631`, `seeed_solar_node`) and the Adafruit nRF52
@@ -208,7 +210,7 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ## 3.2 Hardware status indicators
 
-> **Status:** shipped in **v1.0.0**. The firmware version string is `1.0.0`.
+> **Status:** shipped in **v1.0.1**. The firmware version string is `1.0.1`.
 
 The firmware drives the board's notification LED and (where fitted) a buzzer from a small
 non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the
@@ -289,7 +291,7 @@ the help topic [Lights, sounds and button feedback](../content/help/hardware-ind
 
 ## 3.3 Opt-in repeater / room-server page cache (v1.0.0)
 
-> **Status:** shipped in **v1.0.0**. The firmware version string is `1.0.0`; no wire/vector change.
+> **Status:** shipped in **v1.0.1**. The firmware version string is `1.0.1`; no wire/vector change.
 > Contract: [docs/design/pages-repeater-cache.md](../docs/design/pages-repeater-cache.md).
 
 A repeater or room server can cache public OMPage blocks and signed manifests, and answer flow-C

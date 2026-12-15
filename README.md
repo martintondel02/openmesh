@@ -14,7 +14,7 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v1.0.0** · next: **owner QA/review + Apps & interop** (v1.1) →
+> **Roadmap:** shipped through **v1.0.1** · next: **owner QA/review + Apps & interop** (v1.1) →
 > [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -37,7 +37,7 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v1.0.0):**
+**What you get today (v1.0.1):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
@@ -77,7 +77,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 
 ---
 
-## Feature status (v1.0.0)
+## Feature status (v1.0.1)
 
 | Area | Status |
 | --- | --- |
@@ -94,7 +94,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Android** — on-device Rust engine, BLE/USB, media, QR, notifications | ✅ APK in every release |
 | **Desktop/PWA** — React + MapLibre web client, Tauri 2 shell | ✅ web; Tauri needs system WebView deps |
 | **Firmware** — T1000-E, RAK4631 solar, SenseCAP Solar P1, Heltec Tracker | ✅ source + CI matrix, field QA pending |
-| **Flashers** — browser (WebSerial/UF2) + Linux CLI | ✅ |
+| **Flashers** — browser (WebSerial/UF2) + Linux CLI, per-release UF2/merged images + checksums | ✅ [flashing guide](docs/guides/flashing.md) |
 | **Pages at speed (v0.9)** — block deltas/version manifests, image tiers, public-mesh catalog, repeater cache, Android renderer parity | ✅ v0.9.0; mirroring awaits ADR-0019 sign-off |
 | **v1.0 engineering gates** — composite keys, OBB/2 behind a default-off flag, Android/firmware data safety, identity backup, Playwright e2e, release automation | ✅ v1.0.0; owner field QA / signed-APK keystore / external review pending |
 | **Later: Apps & interop (v1.1), OMP/2, NomadNet bridge** | 🗺️ [roadmap](docs/ROADMAP.md) |
@@ -152,17 +152,30 @@ compiler; `scripts/dev-env.sh` wires `zig` in as `cc` for Rust builds. On a norm
 gcc/clang you can ignore it. Rust 1.85+, Node 22+ and pnpm are required; Android needs the SDK/NDK
 (see [apps/android/README.md](apps/android/README.md)).
 
-### Flash a radio
+### Flash the firmware
+
+Every release carries ready-to-flash images for the four reference boards — you do not need to
+build anything. The full walkthrough (bootloader entry per board, browser vs CLI, first-boot
+checks, recovery and integrity) is the **[firmware flashing guide](docs/guides/flashing.md)**.
 
 ```bash
-# Browser: open apps/flasher/index.html (ESP32-S3 via WebSerial, nRF52 via UF2 download)
-# Linux/Fedora CLI:
+# easiest, from this checkout: serve the static browser flasher
+cd apps/flasher && python3 -m http.server 8000   # http://localhost:8000
+
+# or the Linux CLI (resolves the latest release, verifies SHA-256, flashes every board)
 tools/flash/openmesh-flash --list
-tools/flash/openmesh-flash --board t1000e --uf2 build/t1000e.uf2
+tools/flash/openmesh-flash --board t1000e
 tools/flash/openmesh-flash --board heltec_tracker --port /dev/ttyACM0
+
+# or build from source and package the same UF2 / merged ESP32 image
+python3 -m pip install -U platformio
+pio run -d firmware -e t1000e
+bash firmware/ci/package_images.sh t1000e firmware/.pio/build/t1000e dist
 ```
 
-Boards, pin maps, power budgets and build commands: [docs/hardware/boards.md](docs/hardware/boards.md).
+Board-by-board bootloader steps, artefact names, first-boot light patterns and the raw
+`nrfutil`/`esptool` commands: [flashing guide](docs/guides/flashing.md) and
+[hardware reference](docs/hardware/boards.md).
 
 ---
 
@@ -265,7 +278,7 @@ pipeline and secure presets as the web client.
 
 ```bash
 # use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v1.0.0-android-debug.apk
+adb install openmesh-v1.0.1-android-debug.apk
 # open the app → onboarding → pair your radio (BLE or USB) → send a message
 ```
 
@@ -311,8 +324,8 @@ openmesh-cli agent activity --limit 20               # what did the agent do?
 | Seeed SenseCAP Solar Node P1 | SX1262 | ✅ | solar repeater / gateway |
 | Heltec Wireless Tracker | SX1262 | ✅ | tracker / screen node / WiFi gateway |
 
-Pin maps, power budgets, flash instructions and board caveats:
-[docs/hardware/boards.md](docs/hardware/boards.md). Hardware field validation is the gate for
+Pin maps, power budgets and board caveats: [docs/hardware/boards.md](docs/hardware/boards.md).
+Step-by-step flashing (browser, Linux CLI, manual UF2, first boot): [flashing guide](docs/guides/flashing.md). Hardware field validation is the gate for
 calling a release "recommended for real use" — see the [roadmap](docs/ROADMAP.md).
 
 ---
@@ -323,7 +336,8 @@ calling a release "recommended for real use" — see the [roadmap](docs/ROADMAP.
 | --- | --- |
 | [Quick start (10 min)](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) | [Architecture](docs/architecture/ARCHITECTURE.md) · [OMP/1 protocol](docs/architecture/PROTOCOL.md) |
 | [Help corpus](content/help/) · [FAQ](docs/guides/faq.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Glossary](docs/glossary.md) | [WebSocket + REST API](docs/architecture/WEBSOCKET-API.md) · [OpenAPI 3.1](docs/api/openapi.json) |
-| [Hardware and flashing](docs/hardware/boards.md) | [Backbone (OBB/1)](docs/architecture/BACKBONE.md) · [deployment & sizing](docs/operations/backbone-deployment.md) |
+| [Firmware flashing guide](docs/guides/flashing.md) | [Hardware reference](docs/hardware/boards.md) · [status indicators](docs/design/indicators.md) |
+| [Backbone (OBB/1)](docs/architecture/BACKBONE.md) · [deployment & sizing](docs/operations/backbone-deployment.md) | [Media tiers](docs/design/media-tiers.md) · [remote operations](docs/design/remote-operations.md) · [regulatory design](docs/design/regulatory-and-regions.md) |
 | [AI agents (MCP)](docs/agents/mcp.md) · [agent prompts](docs/agents/prompts.md) | [Media tiers](docs/design/media-tiers.md) · [remote operations](docs/design/remote-operations.md) · [regulatory design](docs/design/regulatory-and-regions.md) |
 | [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) | [ADRs](docs/adr/) · [research](docs/research/) · [roadmap](docs/ROADMAP.md) · [changelog](CHANGELOG.md) |
 

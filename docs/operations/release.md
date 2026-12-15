@@ -298,12 +298,16 @@ If you discover a problem between the tag push and publication, see §9 before d
    sha256sum -c SHA256SUMS.txt
    ```
 
-   Expected assets:
+   Expected assets (`<version>` is the tag without the `v`, e.g. `1.0.1`):
 
-   * `openmesh-v1.0.0-linux-x86_64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x86_64.tar.gz`;
-   * `openmesh-web-v1.0.0.tar.gz`;
-   * `openmesh-v1.0.0-android-debug.apk` (and a release APK only when the keystore is configured);
-   * firmware `.bin`/`.uf2`/`.zip` only if the best-effort matrix succeeded;
+   * `openmesh-v<version>-linux-x86_64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x86_64.tar.gz`;
+   * `openmesh-web-v<version>.tar.gz`;
+   * `openmesh-v<version>-android-debug.apk` (and a release APK only when the keystore is
+     configured);
+   * firmware flash images when the best-effort matrix succeeded:
+     `openmesh-t1000e.uf2`, `openmesh-rak4631_solar.uf2`, `openmesh-seeed_solar.uf2`,
+     `openmesh-heltec_tracker-full.bin`, their `.sha256` sidecars and the nrfutil `-dfu.zip`
+     files, all produced by `firmware/ci/package_images.sh`;
    * `install.sh`, `SHA256SUMS.txt`.
 
 4. Smoke-test the binaries from the release, not just the workspace build. The binaries report
@@ -316,7 +320,21 @@ If you discover a problem between the tag push and publication, see §9 before d
    `GET /api/openapi.json`. Do not use real radios or the owner's data directories for this smoke
    test.
 
-6. If the signed APK or firmware assets are missing, state that in the release notes. A green
+6. **Flash artefacts are user-facing.** Confirm the three `.uf2` files and
+   `openmesh-heltec_tracker-full.bin` are attached with their `.sha256` sidecars (the Firmware
+   workflow runs the same packaging script on every build). Then dry-run the user path against the
+   published assets:
+
+   ```bash
+   tools/flash/openmesh-flash --board t1000e --release v<version> --dry-run
+   tools/flash/openmesh-flash --board heltec_tracker --release v<version> --dry-run
+   ```
+
+   and check the browser flasher's **latest** URLs resolve (it follows
+   `releases/latest/download`, so no edit is needed per release). If any of this fails, fix and ship
+   a patch release — a flashing link that 404s is a release defect.
+
+7. If the signed APK or firmware assets are missing, state that in the release notes. A green
    `publish-release` job does not satisfy the owner-only field-QA, keystore or external-review gates
    in §2.
 

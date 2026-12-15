@@ -4,10 +4,10 @@
 window.OPENMESH_BOARDS = {
   schema: 1,
   release: {
-    tag: "v0.1.0",
-    base_url: "https://github.com/martintondel02/openmesh/releases/download/v0.1.0",
+    tag: "latest",
+    base_url: "https://github.com/martintondel02/openmesh/releases/latest/download",
     notes:
-      "Firmware artefacts are produced by the firmware CI matrix (firmware/ci/build.yml) and attached to GitHub releases. Point base_url at your own release or a local directory when testing."
+      "Firmware artefacts are produced by the firmware CI matrix and attached to every release. This page and the Linux CLI follow the GitHub 'latest' release, so no edit is needed after a new firmware release; point base_url at a fixed tag or a local directory when testing."
   },
   boards: [
     {

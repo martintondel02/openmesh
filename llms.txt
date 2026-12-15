@@ -5,13 +5,14 @@
 > a local bridge daemon with WebSocket/REST/MCP APIs, a React web/PWA client, LoRa firmware, a
 > self-hosted backbone mode for linking distant meshes, and an AI-native agent surface.
 
-OpenMesh v1.0.0. AI-assisted, human-directed and human-QA'd; see AI-POLICY.md. Normative contracts live in `docs/architecture/`; user-facing help topics live in
+OpenMesh v1.0.1. AI-assisted, human-directed and human-QA'd; see AI-POLICY.md. Normative contracts live in `docs/architecture/`; user-facing help topics live in
 `content/help/` and are served by the bridge and web UI. Repository: https://github.com/martintondel02/openmesh
 
 ## Start here
 
 - [README](https://github.com/martintondel02/openmesh/blob/main/README.md): project overview, feature status, quick start, hardware.
 - [Quick start: zero to secure mesh in 10 minutes](https://github.com/martintondel02/openmesh/blob/main/docs/QUICKSTART.md): beginner path with demo and real-radio options.
+- [Firmware flashing guide](https://github.com/martintondel02/openmesh/blob/main/docs/guides/flashing.md): browser/WebSerial, Linux CLI, manual UF2, first boot and recovery for the four reference boards.
 - [Install guide](https://github.com/martintondel02/openmesh/blob/main/docs/INSTALL.md): one-line installer, manual install, services, update/uninstall, troubleshooting.
 - [Glossary](https://github.com/martintondel02/openmesh/blob/main/docs/glossary.md): every protocol and UX term in one place.
 - [FAQ](https://github.com/martintondel02/openmesh/blob/main/docs/guides/faq.md): product, identity, mesh-behaviour and agent questions.

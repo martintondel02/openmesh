@@ -2,7 +2,8 @@
 
 `openmesh-flash` flashes OpenMesh firmware to the four reference boards from Linux. It is a
 single Python 3 script using only the standard library (no `pip install` required for nRF52
-boards; ESP32 boards need `esptool`).
+boards; ESP32 boards need `esptool`). User-level walkthrough:
+[docs/guides/flashing.md](../../docs/guides/flashing.md).
 
 ```
 tools/flash/openmesh-flash --list

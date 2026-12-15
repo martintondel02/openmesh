@@ -9,7 +9,8 @@ working message — first on a simulated mesh, then (optionally) on real radios.
 * A computer running Linux, macOS or Windows (this guide shows Linux/macOS commands; Windows notes
   are called out).
 * No account, no cloud service, no hardware for the first half.
-* Optional for step 7: one or two supported LoRa radios (see [hardware](../docs/hardware/boards.md)).
+* Optional for step 7: one or two supported LoRa radios (see [hardware](hardware/boards.md) and the
+  [firmware flashing guide](guides/flashing.md)).
 
 > Prefer the in-app version? The same path exists in the web client's **Get started** checklist and
 > the in-app Help Center (`/help`). This document is the printable/long-form version.

@@ -1,6 +1,6 @@
 # OpenWeb pages: author, publish and operate sites
 
-Operator and author guide for the **v0.9 Pages MVP** (released in v0.9.0 and carried into v1.0.0).
+Operator and author guide for the **v0.9 Pages MVP** (released in v0.9.0 and carried into v1.0.x).
 It covers the OMPage v1 authoring format, the `openmesh-cli pages` commands, the airtime and size
 budget, the bridge page store and its quotas, explicit flow-C pulls, private-page policy and the
 known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path, and

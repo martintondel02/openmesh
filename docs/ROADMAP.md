@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v1.0.0** · last updated **2026-12-15**
+**Status:** living document · current release **v1.0.1** · last updated **2026-12-15**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -49,8 +49,9 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.9.0](https://github.com/martintondel02/openmesh/releases/tag/v0.9.0) | 2026-12-15 | **Pages at speed** | Block-level deltas + version manifests, image tiers in bundles, public-mesh site catalog with bridge/CLI/web discovery, opt-in repeater page cache, Android renderer parity with Rust-core-verified provenance, `pages serve`, Playwright e2e |
 | [v1.0.0](https://github.com/martintondel02/openmesh/releases/tag/v1.0.0) | 2026-12-15 | **v1.0 engineering gates (owner QA/review pending)** | Composite `(sender,msg_id)` keys end to end, opt-in OBB/2 mutual-auth backbone flag, Android + firmware data-safety hardening, identity backup/restore, Playwright e2e in CI, Vite 8, release automation |
 
-**Today:** v1.0.0 is the current tagged release, shipped from `main`. It is the **v1.0
-engineering-complete** release, not yet a "recommended for real use" field release: all
+**Today:** v1.0.1 is the current tagged release, shipped from `main` — a patch on the **v1.0
+engineering-complete** release that publishes the per-board flash artefacts and adds the flashing
+guide. That engineering release is not yet a "recommended for real use" field release: all
 agent-implementable v1.0 gates are in, while the owner-only gates are explicitly outstanding. On
 top of v0.9 "Pages at speed" (deltas, image tiers, catalog/discovery, repeater cache, Android
 renderer parity, `pages serve`, Playwright), v1.0 adds composite `(sender, msg_id)` keys end to end
@@ -167,7 +168,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
     [mirroring contract](design/pages-mirroring.md) are proposed; implementation waits for owner
     sign-off, so v0.9.0 ships without it and documents the gap.
 
-#### v1.0 — Field-ready *(engineering shipped in v1.0.0, 2026-12-15; owner QA/review outstanding)*
+#### v1.0 — Field-ready *(engineering shipped in v1.0.x, 2026-12-15; owner QA/review outstanding)*
 
 - Real-radio field validation: range/profile/duty, text + ack, media round-trip, store-forward via
   repeater, backbone + Openflare, power budget — the honest gate before "recommended for real use".
@@ -190,7 +191,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   review. Release automation landed: `scripts/check_versions.py` fails CI on version drift,
   `scripts/release.py` is a dry-run-first bump tool (never runs git) and
   [`docs/operations/release.md`](operations/release.md) is the owner runbook.
-- Engineering status in v1.0.0:
+- Engineering status in v1.0.x:
   - [x] composite `(sender, msg_id)` storage keys and migrations (bridge schema v2 + engine/FFI
     step 2, compatibility layer for old FFI callers).
   - [x] OBB/2 handshake/session module, `protocol` config + CLI flag and live listener/link wiring,

@@ -71,14 +71,12 @@ jobs:
         run: pip install platformio adafruit-nrfutil==0.5.3.post16
       - name: Build
         run: pio run -d firmware -e ${{ matrix.env }}
-      - name: Package images
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          cp firmware/.pio/build/${{ matrix.env }}/*.bin out/ 2>/dev/null || true
-          cp firmware/.pio/build/${{ matrix.env }}/*.uf2 out/ 2>/dev/null || true
-          cp firmware/.pio/build/${{ matrix.env }}/*.zip out/ 2>/dev/null || true
-          (cd out && sha256sum * > SHA256SUMS.txt 2>/dev/null || true)
+      - name: Package flash images
+        # Produces the exact artefact names consumed by apps/flasher and tools/flash:
+        # openmesh-<board>.uf2 (UF2 via the Adafruit framework uf2conv), the nrfutil DFU zip,
+        # and openmesh-heltec_tracker-full.bin (esptool merge at offset 0), each with a
+        # .sha256 sidecar. See firmware/ci/package_images.sh.
+        run: bash firmware/ci/package_images.sh "${{ matrix.env }}" "firmware/.pio/build/${{ matrix.env }}" out
       - uses: actions/upload-artifact@v4
         with:
           name: openmesh-firmware-${{ matrix.env }}
@@ -187,7 +185,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.uf2' -o -name '*.bin' -o -name '*.zip' -o -name '*.apk' \) -exec cp {} release/ \;
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.uf2' -o -name '*.bin' -o -name '*.zip' -o -name '*.apk' -o -name '*.sha256' \) -exec cp {} release/ \;
           cp scripts/install.sh release/install.sh
           chmod +x release/install.sh
           (cd release && sha256sum * > SHA256SUMS.txt)

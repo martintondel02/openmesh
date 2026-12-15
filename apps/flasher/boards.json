@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "release": {
-    "tag": "v0.1.0",
-    "base_url": "https://github.com/martintondel02/openmesh/releases/download/v0.1.0",
-    "notes": "Firmware artefacts are produced by the firmware CI matrix (firmware/ci/build.yml) and attached to GitHub releases. Point base_url at your own release or a local directory when testing."
+    "tag": "latest",
+    "base_url": "https://github.com/martintondel02/openmesh/releases/latest/download",
+    "notes": "Firmware artefacts are produced by the firmware CI matrix and attached to every release. This page and the Linux CLI follow the GitHub 'latest' release, so no edit is needed after a new firmware release; point base_url at a fixed tag or a local directory when testing."
   },
   "boards": [
     {
@@ -21,7 +21,11 @@
       "flash": "uf2",
       "uf2": "openmesh-t1000e.uf2",
       "sha256": "",
-      "features": ["GNSS position sharing", "BLE + USB companion", "IP65, no screen"],
+      "features": [
+        "GNSS position sharing",
+        "BLE + USB companion",
+        "IP65, no screen"
+      ],
       "notes": "Double-tap the side button to enter the Adafruit UF2 bootloader; the drive appears as T1000E."
     },
     {
@@ -39,7 +43,11 @@
       "flash": "uf2",
       "uf2": "openmesh-rak4631_solar.uf2",
       "sha256": "",
-      "features": ["Managed flood relay", "Store-and-forward queue", "Solar enclosure"],
+      "features": [
+        "Managed flood relay",
+        "Store-and-forward queue",
+        "Solar enclosure"
+      ],
       "notes": "Flash with the Adafruit UF2 bootloader (double reset). For a bare RAK4631 without a UF2 bootloader use nrfutil or a J-Link — see docs/hardware/boards.md."
     },
     {
@@ -57,7 +65,11 @@
       "flash": "uf2",
       "uf2": "openmesh-seeed_solar.uf2",
       "sha256": "",
-      "features": ["Solar + GNSS", "Store-and-forward", "IP66 enclosure"],
+      "features": [
+        "Solar + GNSS",
+        "Store-and-forward",
+        "IP66 enclosure"
+      ],
       "notes": "Double reset to enter UF2 bootloader (drive SEEEDSOLAR)."
     },
     {
@@ -75,7 +87,11 @@
       "flash": "web-serial",
       "manifest": "manifests/heltec_tracker.json",
       "chip_family": "ESP32-S3",
-      "features": ["WebSerial flashing", "0.96\" TFT", "WiFi + BLE"],
+      "features": [
+        "WebSerial flashing",
+        "0.96\" TFT",
+        "WiFi + BLE"
+      ],
       "notes": "Flashing replaces the Heltec factory firmware. Hold BOOT while plugging in if the page cannot connect."
     }
   ]

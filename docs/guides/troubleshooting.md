@@ -51,6 +51,11 @@ terminal output / `journalctl` (see §6) before changing any radio setting.
 
 ## 3. Radio and link problems
 
+**Is the firmware current?** A board that boots but behaves oddly may be running old or no OpenMesh
+firmware. Reflash it with the [flashing guide](flashing.md) (browser flasher, `tools/flash/openmesh-flash`
+or a manual UF2 copy), then re-check the light pattern (boot/ready) and the region setting before
+debugging the link.
+
 | Symptom | Check | Fix |
 | --- | --- | --- |
 | No radio listed | Cable, power, permissions (`dialout`), serial feature, port path | Re-seat cable; add user to `dialout`; use a `--features real-serial` build; `--serial /dev/ttyACM0`. |

@@ -5,6 +5,33 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [1.0.1] - 2026-12-15
+
+Patch release: the per-board firmware flash images that the browser flasher and Linux CLI expect
+are now actually published (UF2 / merged ESP32 image + sha256 sidecars, packaged by
+`firmware/ci/package_images.sh`), both clients follow the latest release instead of the stale
+`v0.1.0` tag, and the new [firmware flashing guide](docs/guides/flashing.md) documents every path
+from box to first mesh packet. No protocol, wire, API or data change; the v1.0 owner-only gates
+(field QA, signed-APK keystore, external review, ADR acceptances, hardware QA) remain outstanding.
+
+
+### Fixed
+- Release/firmware: per-board flash images are now actually published. `firmware/ci/package_images.sh`
+  converts the nRF52 `firmware.hex` to `openmesh-<board>.uf2` with the Adafruit framework's
+  `uf2conv.py` (family `0xADA52840`), merges the ESP32-S3 image with `esptool` into
+  `openmesh-heltec_tracker-full.bin` at offset `0x0`, copies the nrfutil DFU zip, and writes a
+  `.sha256` sidecar for every file. The Release workflow publishes them and the Firmware workflow
+  exercises the same packaging path on every build. The web flasher (`apps/flasher/boards.json` and
+  its `file://` fallback) and the Linux CLI now follow the GitHub `latest` release instead of the
+  stale `v0.1.0` tag, and the CLI's offline fallback tag is current.
+
+### Added
+- Docs: a user-facing **[firmware flashing guide](docs/guides/flashing.md)** covering the four
+  boards end to end — browser flasher (WebSerial/UF2), Linux CLI, manual UF2 drag-and-drop, building
+  and packaging from source, first-boot light/serial checks and companion pairing, firmware updates,
+  unbrick/recovery, checksum trust and a troubleshooting table. Linked from the README quick start,
+  hardware reference, install/quick-start guides, flasher/CLI READMEs and the release runbook.
+
 ## [1.0.0] - 2026-12-15
 
 OpenMesh 1.0.0 — **engineering-complete, owner QA/review still outstanding**. This release closes

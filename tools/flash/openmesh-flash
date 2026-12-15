@@ -41,7 +41,7 @@ VERSION = "0.1.0"
 USER_AGENT = f"openmesh-flash/{VERSION} (+https://github.com/martintondel02/openmesh)"
 
 DEFAULT_REPO = "martintondel02/openmesh"
-DEFAULT_RELEASE_TAG = "v0.1.0"
+DEFAULT_RELEASE_TAG = "v1.0.1"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "openmesh-flash"
 
 
@@ -642,7 +642,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--release",
         default="latest",
-        help="GitHub release tag to download from (default: latest, falls back to v0.1.0)",
+        help="GitHub release tag to download from (default: latest; offline fallback v1.0.1)",
     )
     parser.add_argument(
         "--base-url",

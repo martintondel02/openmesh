@@ -1,6 +1,6 @@
 # OpenMesh hardware support
 
-**Status:** v1.0.0 · normative for the four reference boards
+**Status:** v1.0.1 · normative for the four reference boards
 **Firmware:** `firmware/` (PlatformIO, C++17) · **Flashers:** `apps/flasher/` (web), `tools/flash/` (CLI)
 
 OpenMesh v0.1 supports four reference boards. All four run the same firmware codebase; the board
@@ -237,7 +237,7 @@ Source: Heltec schematic and vendor variant definitions.
 
 Source: `firmware/boards/board.h` (the shared capability table the board files copy) and the
 per-board pins above. **Status of this behaviour:** unreleased working-tree change on top of
-v1.0.0 (released). The normative pattern model is
+v1.0.1 (released). The normative pattern model is
 [indicators.md §3](../design/indicators.md).
 
 | Board | Notification LED | Colour | Other LED | Buzzer | Charge-done sense | Indicator defaults |
@@ -279,6 +279,10 @@ press gives `ButtonPress` feedback; the existing 3 s press forces an announce an
 ---
 
 ## 3. Flashing
+
+Step-by-step instructions, artefact names, first-boot checks and recovery:
+**[flashing guide](../guides/flashing.md)**. The sections below are the board-specific reference
+for the same operations.
 
 ### 3.1 Web flasher (easiest, ESP32-S3 only)
 
