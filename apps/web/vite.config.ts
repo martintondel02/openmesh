@@ -24,11 +24,22 @@ export default defineConfig({
     target: 'es2022',
     sourcemap: false,
     chunkSizeWarningLimit: 1400,
-    rollupOptions: {
+    // Vite 8 builds with Rolldown, whose code splitting replaces Rollup's
+    // manualChunks object form. Keep the same two groups: MapLibre (and its
+    // dependencies) and React/React DOM (and its dependencies).
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          maplibre: ['maplibre-gl'],
-          react: ['react', 'react-dom'],
+        codeSplitting: {
+          groups: [
+            {
+              name: 'maplibre',
+              test: /node_modules[\\/]maplibre-gl[\\/]/,
+            },
+            {
+              name: 'react',
+              test: /node_modules[\\/](?:react|react-dom)[\\/]/,
+            },
+          ],
         },
       },
     },
