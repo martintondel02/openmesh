@@ -193,6 +193,10 @@ impl HttpClient {
         let mut request = format!(
             "{method} {prefix}{path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nX-OpenMesh-Agent: {agent}\r\nX-OpenMesh-Client: mcp\r\nConnection: close\r\n",
             agent = self.agent_name,
+            method = method,
+            prefix = prefix,
+            path = path,
+            token = token,
         );
         if !payload.is_empty() {
             request.push_str("Content-Type: application/json\r\n");

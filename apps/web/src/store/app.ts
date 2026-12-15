@@ -2089,7 +2089,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       if (channel) transport?.send('get_messages', { channel_id: channel.channel_id, limit: 20 });
     };
 
-    let outcome: CancelOutcome = 'unavailable';
+    let outcome: CancelOutcome;
     try {
       const commandId = transport.send('cancel_message', { msg_id: msgId });
       const data = await registerCommand<CancelResultData>(commandId, 8000);

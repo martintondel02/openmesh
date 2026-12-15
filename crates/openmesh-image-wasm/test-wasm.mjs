@@ -4,6 +4,8 @@
 //
 //   node crates/openmesh-image-wasm/test-wasm.mjs <openmesh_image.wasm> <input.rgba> <width> <height>
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const [, , wasmPath, rgbaPath, widthArg = '512', heightArg = '512', qualityArg, speedArg] = process.argv;
 const bytes = fs.readFileSync(wasmPath);
@@ -41,4 +43,7 @@ const first = encode(quality, speed);
 const second = encode(quality, speed);
 const tier = first.bytes.length === second.bytes.length ? second : first;
 console.log(`wasm ${width}x${height} quality=${quality} speed=${speed} bytes=${tier.bytes.length} time_ms=${Math.min(first.ms, second.ms).toFixed(1)} magic=${Buffer.from(tier.bytes.slice(4, 12)).toString()} deterministic=${Buffer.from(first.bytes).equals(Buffer.from(second.bytes))}`);
-fs.writeFileSync('/tmp/openmesh-image-wasm-test.avif', tier.bytes);
+const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openmesh-image-wasm-'));
+const outPath = path.join(outDir, 'test.avif');
+fs.writeFileSync(outPath, tier.bytes);
+console.log(`wrote ${outPath}`);

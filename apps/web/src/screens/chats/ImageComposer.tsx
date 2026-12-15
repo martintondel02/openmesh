@@ -167,6 +167,16 @@ export function ImageComposerModal({ open, file, thread, onClose }: ImageCompose
   const overCap = effectiveBytes > cap;
   const originalBlocked = tier === 'original' && (!policy.originalAllowed || !originalConfirmed);
   const canSend = Boolean(compressed) && !busy && !error && !overCap && !originalBlocked;
+  // Only blob: object URLs created locally by the encoder are ever rendered.
+  const previewUrl = useMemo(() => {
+    if (!compressed) return null;
+    try {
+      const parsed = new URL(compressed.objectUrl, window.location.href);
+      return parsed.protocol === 'blob:' ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }, [compressed]);
   const suggestedTier = suggestion?.suggested ?? null;
   const capKiB = Math.round(cap / 1024);
 
@@ -298,10 +308,11 @@ export function ImageComposerModal({ open, file, thread, onClose }: ImageCompose
 
         <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
           <div className="relative overflow-hidden rounded-xl border border-white/[0.07] bg-ink-950/70">
-            {compressed ? (
+            {compressed && previewUrl ? (
               <img
-                src={compressed.objectUrl}
+                src={previewUrl}
                 alt="Tier preview"
+                referrerPolicy="no-referrer"
                 className={cn('max-h-56 w-full object-contain transition-opacity', busy && 'opacity-40')}
               />
             ) : (

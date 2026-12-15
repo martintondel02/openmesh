@@ -6441,6 +6441,8 @@ fn render_preview_page(
         site = escape_html(site_title),
         styles = preview_styles(),
         index = escape_html(index),
+        version = version,
+        page_count = page_count,
     )
 }
 
@@ -6478,6 +6480,7 @@ fn render_preview_index(
         pages.len(),
         site = escape_html(site_title),
         styles = preview_styles(),
+        version = version,
     )
 }
 

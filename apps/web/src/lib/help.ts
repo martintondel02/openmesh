@@ -153,7 +153,8 @@ export function relatedTopics(index: HelpIndex, topic: HelpTopicMeta, limit = 3)
 export function slugifyHeading(text: string): string {
   return text
     .toLowerCase()
-    .replace(/<[^>]+>/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[<>]/g, '')
     .replace(/[^\p{L}\p{N}\s-]/gu, '')
     .trim()
     .replace(/\s+/g, '-')

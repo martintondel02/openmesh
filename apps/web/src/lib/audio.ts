@@ -51,11 +51,10 @@ export function speechEnvelope(durationMs: number, seed = 7): number[] {
   const rand = mulberry32(seed);
   const steps = Math.max(1, Math.round(durationMs / 80));
   const envelope: number[] = [];
-  let energy = 0.2;
   for (let i = 0; i < steps; i += 1) {
     // Occasional pauses, mostly sustained syllables.
     const pause = rand() < 0.12;
-    energy = pause ? 0.05 : 0.35 + rand() * 0.6;
+    const energy = pause ? 0.05 : 0.35 + rand() * 0.6;
     envelope.push(Math.min(1, energy));
   }
   // Light smoothing so bars look organic rather than spiky.

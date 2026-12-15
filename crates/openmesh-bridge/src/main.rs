@@ -769,7 +769,8 @@ async fn install_service(args: Args, install: InstallServiceArgs) -> anyhow::Res
             Err(e) => {
                 println!(
                     "Could not write {path} ({e}); run as root or use:",
-                    path = path.display()
+                    path = path.display(),
+                    e = e
                 );
                 println!();
                 println!("sudo tee {path} >/dev/null <<'EOF'", path = path.display());

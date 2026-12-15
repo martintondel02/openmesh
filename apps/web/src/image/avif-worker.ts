@@ -63,10 +63,23 @@ const WASM_IMPORTS = {
 
 let wasmPromise: Promise<ImageWasmExports> | null = null;
 
+/** Resolve the encoder URL and refuse anything that is not a same-origin http(s) asset. */
+function sameOriginWasmUrl(raw: string): string {
+  const resolved = new URL(raw, self.location.href);
+  if (resolved.origin !== self.location.origin) {
+    throw new WorkerEncoderError('fetch', 'The AVIF encoder URL must be same-origin.');
+  }
+  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+    throw new WorkerEncoderError('fetch', 'The AVIF encoder URL must use http(s).');
+  }
+  return resolved.href;
+}
+
 async function instantiate(url: string): Promise<ImageWasmExports> {
+  const safeUrl = sameOriginWasmUrl(url);
   let response: Response;
   try {
-    response = await fetch(url, { credentials: 'same-origin' });
+    response = await fetch(safeUrl, { credentials: 'same-origin' });
   } catch (cause) {
     throw new WorkerEncoderError(
       'fetch',
@@ -187,6 +200,9 @@ async function handle(request: AvifEncodeRequest): Promise<AvifEncodedResponse> 
 }
 
 scope.onmessage = (event: MessageEvent<AvifEncodeRequest>) => {
+  // Dedicated workers only receive messages from their creating context, but require the expected
+  // origin anyway so a mis-scoped worker cannot be driven by a different one.
+  if (event.origin && event.origin !== self.location.origin) return;
   const request = event.data;
   if (!request || request.type !== 'encode') return;
   handle(request)

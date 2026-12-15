@@ -47,7 +47,7 @@ test.describe('pages', () => {
     await expect(alert.getByRole('button', { name: 'How addresses work' })).toBeVisible();
 
     // The browser document never navigates to the rejected URL.
-    await expect(page).toHaveURL(/\/pages/);
+    await expect(page).toHaveURL(/\/pages(?:\?|$)/);
     await expect(page).not.toHaveURL(/example\.com/);
   });
 
