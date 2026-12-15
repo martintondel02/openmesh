@@ -300,6 +300,14 @@
           "message": {
             "type": "string"
           },
+          "candidates": {
+            "type": "array",
+            "description": "Candidate sender node ids for `ambiguous_msg_id`; the bridge never picks one arbitrarily.",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$"
+            }
+          },
           "help_topic": {
             "type": "string",
             "description": "Help Center topic slug for recovery guidance."
@@ -949,6 +957,7 @@
         "type": "object",
         "required": [
           "msg_id",
+          "src",
           "peer",
           "from",
           "to",
@@ -963,6 +972,10 @@
           "msg_id": {
             "type": "integer",
             "format": "int64"
+          },
+          "src": {
+            "type": "string",
+            "description": "Authenticated sender node id (ADR-0015); identical to `from`, used to qualify id-addressed commands."
           },
           "peer": {
             "type": "string"
@@ -1044,6 +1057,7 @@
         },
         "example": {
           "msg_id": 42,
+          "src": "aabbccdd00112233",
           "peer": "6b1f4a02c9de8810",
           "from": "6b1f4a02c9de8810",
           "to": "aabbccdd00112233",
@@ -1065,6 +1079,7 @@
         "type": "object",
         "required": [
           "msg_id",
+          "src",
           "channel_id",
           "channel_name",
           "from",
@@ -1077,6 +1092,10 @@
         "properties": {
           "msg_id": {
             "type": "integer"
+          },
+          "src": {
+            "type": "string",
+            "description": "Authenticated sender node id (ADR-0015); identical to `from`."
           },
           "channel_id": {
             "type": "string"
@@ -1138,6 +1157,7 @@
         },
         "example": {
           "msg_id": 43,
+          "src": "6b1f4a02c9de8810",
           "channel_id": "11223344aabbccdd",
           "channel_name": "family",
           "from": "6b1f4a02c9de8810",
@@ -1170,6 +1190,7 @@
           "messages": [
             {
               "msg_id": 42,
+              "src": "6b1f4a02c9de8810",
               "peer": "6b1f4a02c9de8810",
               "from": "6b1f4a02c9de8810",
               "to": "aabbccdd00112233",
@@ -1205,6 +1226,7 @@
           "messages": [
             {
               "msg_id": 43,
+              "src": "6b1f4a02c9de8810",
               "channel_id": "11223344aabbccdd",
               "channel_name": "family",
               "from": "6b1f4a02c9de8810",
@@ -1657,6 +1679,16 @@
           },
           "stats_push_s": {
             "type": "integer"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "v1",
+              "v2",
+              "auto"
+            ],
+            "default": "v1",
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
           }
         },
         "example": {
@@ -1737,6 +1769,16 @@
           },
           "restarted": {
             "type": "boolean"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "v1",
+              "v2",
+              "auto"
+            ],
+            "default": "v1",
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
           }
         },
         "example": {
@@ -1962,6 +2004,16 @@
           },
           "panel_url": {
             "type": "string"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "v1",
+              "v2",
+              "auto"
+            ],
+            "default": "v1",
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
           }
         },
         "example": {
@@ -5195,6 +5247,7 @@
                   "messages": [
                     {
                       "msg_id": 42,
+                      "src": "6b1f4a02c9de8810",
                       "peer": "6b1f4a02c9de8810",
                       "from": "6b1f4a02c9de8810",
                       "to": "aabbccdd00112233",
@@ -5338,6 +5391,7 @@
                   "messages": [
                     {
                       "msg_id": 43,
+                      "src": "6b1f4a02c9de8810",
                       "channel_id": "11223344aabbccdd",
                       "channel_name": "family",
                       "from": "6b1f4a02c9de8810",
@@ -5397,7 +5451,28 @@
           "messages"
         ],
         "summary": "Mark a message read",
-        "description": "Sends a read receipt when the message is inbound and unread; emits `message_update`.",
+        "description": "Sends a read receipt when the message is inbound and unread; emits `message_update`. Ids are per-sender; pass `src` when several senders use the same id.",
+        "parameters": [
+          {
+            "name": "message_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Sender node id (16 hex characters). Required only when several senders use the same message id; without it an ambiguous id returns `409 ambiguous_msg_id`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{16}$"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Marked read",
@@ -5409,6 +5484,26 @@
                 "example": {
                   "ok": true,
                   "msg_id": 42
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message id is used by more than one sender",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "ambiguous_msg_id",
+                  "code": "ambiguous_msg_id",
+                  "message": "message id 42 is used by 2 senders; retry with ?src=<sender node id>",
+                  "candidates": [
+                    "6b1f4a02c9de8810",
+                    "aabbccdd00112233"
+                  ],
+                  "help_topic": "troubleshooting"
                 }
               }
             }
@@ -5454,6 +5549,28 @@
           "messages"
         ],
         "summary": "Retry delivery of an outgoing message",
+        "description": "Re-sends an unacked outgoing message. Ids are per-sender; pass `src` when several senders use the same id.",
+        "parameters": [
+          {
+            "name": "message_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Sender node id (16 hex characters). Required only when several senders use the same message id; without it an ambiguous id returns `409 ambiguous_msg_id`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{16}$"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Retry queued",
@@ -5466,6 +5583,26 @@
                   "ok": true,
                   "retried": true,
                   "msg_id": 42
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message id is used by more than one sender",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "ambiguous_msg_id",
+                  "code": "ambiguous_msg_id",
+                  "message": "message id 42 is used by 2 senders; retry with ?src=<sender node id>",
+                  "candidates": [
+                    "6b1f4a02c9de8810",
+                    "aabbccdd00112233"
+                  ],
+                  "help_topic": "troubleshooting"
                 }
               }
             }
@@ -7572,6 +7709,16 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Sender node id (16 hex characters). Required only when several senders use the same message id; without it an ambiguous id returns `409 ambiguous_msg_id`.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{16}$"
+            }
           }
         ],
         "responses": {
@@ -7586,6 +7733,26 @@
                   "ok": true,
                   "cancelled": true,
                   "msg_id": 42
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The message id is used by more than one sender",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "ambiguous_msg_id",
+                  "code": "ambiguous_msg_id",
+                  "message": "message id 42 is used by 2 senders; retry with ?src=<sender node id>",
+                  "candidates": [
+                    "6b1f4a02c9de8810",
+                    "aabbccdd00112233"
+                  ],
+                  "help_topic": "troubleshooting"
                 }
               }
             }

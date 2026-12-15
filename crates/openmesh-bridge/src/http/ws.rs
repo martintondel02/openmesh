@@ -18,6 +18,7 @@ use crate::activity;
 use crate::http::{HttpRequest, HttpState, authorized};
 use crate::json::*;
 use crate::runtime::{self, ClientCommand, CommandKind, EngineInput, broadcast_event};
+use crate::store::MessageLookup;
 
 /// Complete the WebSocket handshake and run one client session.
 pub async fn upgrade(
@@ -256,18 +257,50 @@ async fn dispatch(
                 Ok(data) => data,
                 Err(e) => return vec![error_json(id, "bad_request", &e.to_string())],
             };
-            return match state.shared.store.delete_message(data.msg_id) {
-                Ok(true) => {
-                    broadcast_event(
-                        &state.shared.events,
-                        event_json(
-                            "message_update",
-                            Some(serde_json::json!({ "msg_id": data.msg_id, "deleted": true })),
-                        ),
-                    );
-                    Vec::new()
+            let src = match data.src.as_deref() {
+                None => None,
+                Some(raw) => match parse_node_id(raw) {
+                    Some(node) => Some(node),
+                    None => {
+                        return vec![error_json(
+                            id,
+                            "bad_request",
+                            "src must be a 16-character hexadecimal node id",
+                        )];
+                    }
+                },
+            };
+            return match state.shared.store.lookup_message(data.msg_id, src) {
+                Ok(MessageLookup::Found(record)) => {
+                    match state
+                        .shared
+                        .store
+                        .delete_message(record.from, record.msg_id)
+                    {
+                        Ok(true) => {
+                            broadcast_event(
+                                &state.shared.events,
+                                event_json(
+                                    "message_update",
+                                    Some(serde_json::json!({
+                                        "msg_id": data.msg_id,
+                                        "src": record.from.to_hex(),
+                                        "deleted": true
+                                    })),
+                                ),
+                            );
+                            Vec::new()
+                        }
+                        Ok(false) => vec![error_json(id, "not_found", "unknown message id")],
+                        Err(e) => vec![error_json(id, "internal", &e.to_string())],
+                    }
                 }
-                Ok(false) => vec![error_json(id, "not_found", "unknown message id")],
+                Ok(MessageLookup::Ambiguous { senders, .. }) => {
+                    vec![runtime::ambiguous_msg_error_json(id, data.msg_id, &senders)]
+                }
+                Ok(MessageLookup::NotFound) => {
+                    vec![error_json(id, "not_found", "unknown message id")]
+                }
                 Err(e) => vec![error_json(id, "internal", &e.to_string())],
             };
         }

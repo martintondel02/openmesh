@@ -1470,13 +1470,16 @@ async fn cancel_message_rest_and_ws_set_terminal_cancelled_state() {
     // Simulate in-flight/queued sends (demo seeds are delivered): mark both as not delivered so
     // the bridge's terminal-state guard allows cancellation.
     for id in [rest_id, ws_id] {
-        let mut record = test
+        let mut record = match test
             .bridge
             .shared
             .store
-            .get_message(id)
+            .lookup_message(id, None)
             .expect("store read")
-            .expect("seeded message");
+        {
+            openmesh_bridge::store::MessageLookup::Found(record) => record,
+            other => panic!("seeded message {id} missing: {other:?}"),
+        };
         record.delivered = false;
         record.cancelled = false;
         test.bridge
@@ -1626,13 +1629,16 @@ async fn cancel_message_rest_and_ws_set_terminal_cancelled_state() {
             }),
             "a cancelled retry must not re-emit the message: {retry_frames:?}"
         );
-        let record = test
+        let record = match test
             .bridge
             .shared
             .store
-            .get_message(id)
+            .lookup_message(id, None)
             .expect("store read")
-            .expect("cancelled row");
+        {
+            openmesh_bridge::store::MessageLookup::Found(record) => record,
+            other => panic!("cancelled row {id} missing: {other:?}"),
+        };
         assert!(record.cancelled, "row {id} must stay cancelled");
         assert!(
             !record.delivered,
@@ -1954,5 +1960,477 @@ async fn admin_reset_with_new_identity_rotates_seed_and_pushes_fresh_hello() {
     .json();
     assert_eq!(channels["channels"].as_array().unwrap().len(), 1);
     assert_eq!(channels["channels"][0]["channel_id"], public.id_hex);
+    test.bridge.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ADR-0015: composite (sender, msg_id) keys and the sender-qualified API policy
+// ---------------------------------------------------------------------------------------------
+
+/// Build one stored direct message for the duplicate-id scenarios below.
+fn duplicate_id_message(
+    id: u32,
+    from: openmesh_core::NodeId,
+    peer: openmesh_core::NodeId,
+    sent_at_ms: u64,
+    outgoing: bool,
+    text: &str,
+) -> openmesh_bridge::store::StoredMessage {
+    openmesh_bridge::store::StoredMessage {
+        msg_id: id,
+        peer: Some(peer),
+        channel_id: None,
+        channel_name: None,
+        from,
+        to: if outgoing { peer } else { from },
+        from_name: Some(if outgoing { "you" } else { "peer" }.to_string()),
+        kind: openmesh_core::MessageKind::Text,
+        text: Some(text.to_string()),
+        sent_at_ms,
+        received_at_ms: sent_at_ms,
+        outgoing,
+        delivered: !outgoing,
+        read: false,
+        cancelled: false,
+        reply_to: None,
+        thread: None,
+        attachment: None,
+        position: None,
+        signature_valid: false,
+        sender_key: None,
+        via_store: false,
+    }
+}
+
+async fn wait_for_store(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn duplicate_ids_are_sender_qualified_across_rest_and_ws() {
+    let test = start_bridge().await;
+    let mut ws = ws_connect(test.addr, TEST_TOKEN).await;
+    let hello = next_json(&mut ws, Duration::from_secs(5))
+        .await
+        .expect("hello");
+    let local = openmesh_core::NodeId::from_hex(
+        hello["data"]["node"]["node_id"].as_str().expect("node id"),
+    )
+    .expect("local node id");
+
+    // Two real demo contacts so retry/cancel can reach the engine; both use the same message id.
+    let contacts = raw_http(
+        test.addr,
+        "GET",
+        "/api/contacts",
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await
+    .json();
+    let contact_ids: Vec<openmesh_core::NodeId> = contacts["contacts"]
+        .as_array()
+        .expect("contacts")
+        .iter()
+        .filter_map(|contact| contact["node_id"].as_str())
+        .filter_map(|id| openmesh_core::NodeId::from_hex(id).ok())
+        .take(2)
+        .collect();
+    assert_eq!(contact_ids.len(), 2, "demo seeds at least two contacts");
+    let (alice, bob) = (contact_ids[0], contact_ids[1]);
+    let duplicate_id = 424_242u32;
+
+    let rows = [
+        duplicate_id_message(duplicate_id, alice, alice, 1_000, false, "from alice"),
+        duplicate_id_message(duplicate_id, bob, bob, 2_000, false, "from bob"),
+        duplicate_id_message(duplicate_id, local, alice, 3_000, true, "from me"),
+    ];
+    for row in &rows {
+        test.bridge.shared.store.put_message(row).expect("seed row");
+    }
+
+    // 1. Message objects carry `src`, and the two senders stay distinct in the sync stream.
+    ws.send(Message::Text(
+        json!({"v":1,"type":"sync","id":"dup-sync","data":{"since_ms":0}}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "sync_done" && value["id"] == "dup-sync"
+    })
+    .await;
+    let seeded: Vec<Value> = frames
+        .iter()
+        .filter(|value| {
+            value["type"] == "message" && value["data"]["msg_id"] == json!(duplicate_id)
+        })
+        .cloned()
+        .collect();
+    assert_eq!(seeded.len(), 3, "all three senders are synced: {frames:?}");
+    for message in &seeded {
+        assert_eq!(
+            message["data"]["src"], message["data"]["from"],
+            "message.src mirrors the authenticated sender: {message}"
+        );
+    }
+    let senders: std::collections::HashSet<&str> = seeded
+        .iter()
+        .filter_map(|message| message["data"]["src"].as_str())
+        .collect();
+    assert_eq!(senders.len(), 3, "three distinct senders: {seeded:?}");
+
+    // 2. REST id-only mark-read is a 409 with candidates, never a guess.
+    let ambiguous = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{duplicate_id}/read"),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(ambiguous.status, 409, "{}", ambiguous.json());
+    let payload = ambiguous.json();
+    assert_eq!(payload["code"], "ambiguous_msg_id");
+    let candidates: Vec<&str> = payload["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(candidates.len(), 3, "{payload}");
+    assert!(candidates.contains(&alice.to_hex().as_str()));
+    assert!(candidates.contains(&bob.to_hex().as_str()));
+    assert!(candidates.contains(&local.to_hex().as_str()));
+    assert!(
+        payload["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("src"),
+        "the error hints at the sender qualifier: {payload}"
+    );
+
+    // Sender-qualified read marks exactly one sender's row.
+    let read = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{duplicate_id}/read?src={}", alice.to_hex()),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(read.status, 200, "{}", read.json());
+    assert!(
+        wait_for_store(
+            || matches!(
+                test.bridge.shared.store.get_message(alice, duplicate_id),
+                Ok(Some(ref row)) if row.read
+            ),
+            Duration::from_secs(2),
+        )
+        .await,
+        "the alice row must become read"
+    );
+    let bob_row = test
+        .bridge
+        .shared
+        .store
+        .get_message(bob, duplicate_id)
+        .unwrap()
+        .expect("bob row");
+    assert!(
+        !bob_row.read,
+        "mark-read with src must not touch other senders"
+    );
+    let local_row = test
+        .bridge
+        .shared
+        .store
+        .get_message(local, duplicate_id)
+        .unwrap()
+        .expect("local row");
+    assert!(!local_row.read);
+
+    // The same command over WS is sender-qualified too; without `src` it is ambiguous.
+    ws.send(Message::Text(
+        json!({"v":1,"type":"mark_read","id":"amb-read","data":{"msg_id":duplicate_id}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "error" && value["id"] == "amb-read"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|value| value["type"] == "error" && value["id"] == "amb-read")
+        .expect("ambiguous WS mark_read must error");
+    assert_eq!(error["data"]["code"], "ambiguous_msg_id", "{error}");
+    assert_eq!(error["data"]["candidates"].as_array().unwrap().len(), 3);
+
+    ws.send(Message::Text(
+        json!({"v":1,"type":"mark_read","id":"bob-read","data":{"msg_id":duplicate_id,"src":bob.to_hex()}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        wait_for_store(
+            || matches!(
+                test.bridge.shared.store.get_message(bob, duplicate_id),
+                Ok(Some(ref row)) if row.read
+            ),
+            Duration::from_secs(2),
+        )
+        .await,
+        "the WS read must mark only bob"
+    );
+    assert!(
+        !test
+            .bridge
+            .shared
+            .store
+            .get_message(local, duplicate_id)
+            .unwrap()
+            .expect("local row")
+            .read,
+        "bob's read must not touch the local outgoing row"
+    );
+
+    // 3. Retry: id-only is ambiguous; `src` selects the outgoing row (local sender).
+    ws.send(Message::Text(
+        json!({"v":1,"type":"retry","id":"amb-retry","data":{"msg_id":duplicate_id}}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "error" && value["id"] == "amb-retry"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|value| value["type"] == "error" && value["id"] == "amb-retry")
+        .expect("ambiguous retry must error");
+    assert_eq!(error["data"]["code"], "ambiguous_msg_id", "{error}");
+
+    let retried = ws_roundtrip(
+        &mut ws,
+        "retry",
+        json!({"msg_id": duplicate_id, "src": local.to_hex()}),
+        "retry-local",
+        "send_result",
+    )
+    .await;
+    assert_eq!(
+        retried["data"]["msg_id"].as_u64(),
+        Some(u64::from(duplicate_id))
+    );
+
+    ws.send(Message::Text(
+        json!({"v":1,"type":"retry","id":"retry-inbound","data":{"msg_id":duplicate_id,"src":alice.to_hex()}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "error" && value["id"] == "retry-inbound"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|value| value["type"] == "error" && value["id"] == "retry-inbound")
+        .expect("inbound retry must be refused");
+    assert_eq!(error["data"]["code"], "bad_request", "{error}");
+
+    // 4. Cancel: 409 id-only (REST), 400 for an inbound candidate, 200 for the local sender.
+    let ambiguous = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{duplicate_id}/cancel"),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(ambiguous.status, 409, "{}", ambiguous.json());
+    assert_eq!(ambiguous.json()["code"], "ambiguous_msg_id");
+    let inbound = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{duplicate_id}/cancel?src={}", bob.to_hex()),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(inbound.status, 400, "{}", inbound.json());
+    let cancelled = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{duplicate_id}/cancel?src={}", local.to_hex()),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    // The demo peer may have acknowledged the retried local message by now, in which case cancel
+    // correctly refuses it ("already delivered"). Either way it must never settle another sender.
+    match cancelled.status {
+        200 => {
+            assert_eq!(cancelled.json()["cancelled"], true, "{}", cancelled.json());
+            assert!(
+                test.bridge
+                    .shared
+                    .store
+                    .get_message(local, duplicate_id)
+                    .unwrap()
+                    .expect("local row")
+                    .cancelled,
+                "cancel with src settles only the local outgoing row"
+            );
+        }
+        400 => assert!(
+            cancelled.json()["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("already delivered"),
+            "{}",
+            cancelled.json()
+        ),
+        other => panic!("unexpected cancel status {other}: {}", cancelled.json()),
+    }
+    for sender in [alice, bob] {
+        assert!(
+            !test
+                .bridge
+                .shared
+                .store
+                .get_message(sender, duplicate_id)
+                .unwrap()
+                .expect("seeded row")
+                .cancelled,
+            "cancel with src must not settle another sender"
+        );
+    }
+
+    // 5. delete_message is sender-qualified as well.
+    ws.send(Message::Text(
+        json!({"v":1,"type":"delete_message","id":"amb-delete","data":{"msg_id":duplicate_id}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "error" && value["id"] == "amb-delete"
+    })
+    .await;
+    let error = frames
+        .iter()
+        .find(|value| value["type"] == "error" && value["id"] == "amb-delete")
+        .expect("ambiguous delete must error");
+    assert_eq!(error["data"]["code"], "ambiguous_msg_id", "{error}");
+
+    ws.send(Message::Text(
+        json!({"v":1,"type":"delete_message","id":"delete-bob","data":{"msg_id":duplicate_id,"src":bob.to_hex()}})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = read_until(&mut ws, Duration::from_secs(5), |value| {
+        value["type"] == "message_update"
+            && value["data"]["msg_id"] == json!(duplicate_id)
+            && value["data"]["deleted"] == true
+    })
+    .await;
+    let deleted = frames
+        .iter()
+        .find(|value| value["type"] == "message_update" && value["data"]["deleted"] == true)
+        .expect("delete pushes a message_update");
+    assert_eq!(deleted["data"]["src"], bob.to_hex());
+    assert!(matches!(
+        test.bridge
+            .shared
+            .store
+            .lookup_message(duplicate_id, Some(bob)),
+        Ok(openmesh_bridge::store::MessageLookup::NotFound)
+    ));
+    assert!(matches!(
+        test.bridge
+            .shared
+            .store
+            .lookup_message(duplicate_id, Some(alice)),
+        Ok(openmesh_bridge::store::MessageLookup::Found(_))
+    ));
+
+    // 6. History exposes `src` on every row for the conversation.
+    let history = raw_http(
+        test.addr,
+        "GET",
+        &format!("/api/messages?peer={}", alice.to_hex()),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(history.status, 200, "{}", history.json());
+    let rows = history.json()["messages"]
+        .as_array()
+        .expect("messages")
+        .clone();
+    assert!(
+        rows.iter()
+            .any(|row| row["msg_id"] == json!(duplicate_id) && row["src"] == alice.to_hex()),
+        "alice's message keeps its src in history: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["msg_id"] == json!(duplicate_id) && row["src"] == local.to_hex()),
+        "the local outgoing message keeps its src in history: {rows:?}"
+    );
+    assert!(rows.iter().all(|row| row.get("src").is_some()));
+
+    // 7. A unique id keeps the backwards-compatible id-only path (no `src` required).
+    let unique_id = 424_243u32;
+    test.bridge
+        .shared
+        .store
+        .put_message(&duplicate_id_message(
+            unique_id, alice, alice, 4_000, false, "unique",
+        ))
+        .expect("seed unique row");
+    let read = raw_http(
+        test.addr,
+        "POST",
+        &format!("/api/messages/{unique_id}/read"),
+        Some(TEST_TOKEN),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(read.status, 200, "{}", read.json());
+    assert!(
+        wait_for_store(
+            || matches!(
+                test.bridge.shared.store.get_message(alice, unique_id),
+                Ok(Some(ref row)) if row.read
+            ),
+            Duration::from_secs(2),
+        )
+        .await,
+        "a unique id still resolves without src"
+    );
+
     test.bridge.shutdown().await;
 }

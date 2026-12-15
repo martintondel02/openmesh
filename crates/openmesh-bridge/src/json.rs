@@ -118,6 +118,10 @@ pub struct SendPositionData {
 #[derive(Clone, Debug, Deserialize)]
 pub struct MsgIdData {
     pub msg_id: u32,
+    /// Optional sender node id (hex). Required to disambiguate an id used by several senders
+    /// (ADR-0015 §2.3).
+    #[serde(default)]
+    pub src: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -453,6 +457,8 @@ pub struct AttachmentJson {
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageJson {
     pub msg_id: u32,
+    /// Sender node id (ADR-0015 §2.3); equal to `from`, exposed for sender-qualified commands.
+    pub src: String,
     pub peer: String,
     pub from: String,
     pub to: String,
@@ -476,6 +482,8 @@ pub struct MessageJson {
 #[derive(Clone, Debug, Serialize)]
 pub struct GroupMessageJson {
     pub msg_id: u32,
+    /// Sender node id (ADR-0015 §2.3); equal to `from`.
+    pub src: String,
     pub channel_id: String,
     pub channel_name: String,
     pub from: String,
@@ -497,6 +505,9 @@ pub struct GroupMessageJson {
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageUpdateJson {
     pub msg_id: u32,
+    /// Authenticated sender node id (ADR-0015 §2.3); lets clients route an update when two
+    /// senders share a message id.
+    pub src: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

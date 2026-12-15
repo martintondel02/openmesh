@@ -147,6 +147,7 @@ A direct message, incoming or an echo of a locally-sent one (echoes carry `outgo
 ```json
 { "v":1, "type":"message", "data": {
   "msg_id": 123456789,
+  "src": "ab12…",                   // authenticated sender (same as `from`)
   "peer": "ab12…",                  // conversation partner (the other node)
   "from": "ab12…", "to": "cd34…",
   "kind": "text",                   // text | position | attachment | telemetry
@@ -173,21 +174,26 @@ A direct message, incoming or an echo of a locally-sent one (echoes carry `outgo
 * `cancelled` is `true` once the user cancelled an outgoing message/resource transfer. It is a
   terminal state: no further chunks or retransmissions are emitted for that message, and retry is
   refused. A cancelled message keeps its id (ids are never reissued).
-* `message_update` carries **only changed fields plus `msg_id`**; clients merge it into the
+* `src` is the authenticated sender node id (identical to `from`). Message ids are per-sender:
+  two peers may legitimately use the same `msg_id` (ADR-0015). Use `src` + `msg_id` as the
+  client-side identity and pass `src` to id-addressed commands when the id is not unique.
+* `message_update` carries **only changed fields plus `msg_id` and `src`**; clients merge it into the
   existing message. A failed send stays failed until a `delivered`/`read` ack arrives or the
   client retries; a cancel emits `message_update` with `cancelled: true` (and `delivered: false`).
+  A local delete emits `message_update` with `deleted: true` **and** `src`, so the deleted row is
+  unambiguous when two senders share an id.
 * Channel read state (`mark_group_read`) is client-side only in v1: there is no per-member read
   receipt for groups, because group frames are broadcast and ack-free.
 
 ### 3.5 `message_update`
 
-Same shape as `message`; only changed fields are present plus `msg_id`.
+Same shape as `message`; only changed fields are present plus `msg_id` and `src`.
 
 ### 3.6 `group_message`
 
 ```json
 { "v":1, "type":"group_message", "data": {
-  "msg_id": 123456790, "channel_id": "ff00…", "channel_name": "family",
+  "msg_id": 123456790, "src": "ab12…", "channel_id": "ff00…", "channel_name": "family",
   "from": "ab12…", "from_name": "martin", "sender_key": "…base64…",
   "kind": "text", "text": "on my way", "sent_at_ms": 1760000000000,
   "outgoing": false, "cancelled": false, "signature_valid": true,
@@ -381,10 +387,16 @@ The server replies with a sequence of `node`, `message`, `group_message`, `confi
 | `send_message` | `{ "to": "<node_id>", "text": "...", "reply_to": null, "attachment_id": null }` | Encrypt and send. Returns `{"msg_id": n}` via `send_result`. |
 | `send_group_message` | `{ "channel_id": "...", "text": "...", "attachment_id": null }` | Channel message. |
 | `send_position` | `{ "to": "<node_id>" }` or `{ "channel_id": "..." }` | Uses the bridge's configured position (or `{"position": {...}}` to override once). |
-| `mark_read` | `{ "msg_id": n }` | Sends a `read` ack when possible. |
-| `retry` | `{ "msg_id": n }` | Re-send an unacked message. |
-| `cancel_message` | `{ "msg_id": n }` | Cancel an outgoing message/in-flight resource transfer; stops chunks and retransmissions immediately, persists `cancelled: true`, emits `message_update` and replies `cancel_result` with `{ok, cancelled, msg_id}` (idempotent: `already_cancelled: true` once cancelled). No cancellation frame is sent on air. |
-| `delete_message` | `{ "msg_id": n }` | Local-only delete. |
+| `mark_read` | `{ "msg_id": n, "src": "<node_id>"? }` | Sends a `read` ack when possible. |
+| `retry` | `{ "msg_id": n, "src": "<node_id>"? }` | Re-send an unacked message. |
+| `cancel_message` | `{ "msg_id": n, "src": "<node_id>"? }` | Cancel an outgoing message/in-flight resource transfer; stops chunks and retransmissions immediately, persists `cancelled: true`, emits `message_update` and replies `cancel_result` with `{ok, cancelled, msg_id}` (idempotent: `already_cancelled: true` once cancelled). No cancellation frame is sent on air. |
+| `delete_message` | `{ "msg_id": n, "src": "<node_id>"? }` | Local-only delete; the `message_update` carries `src` and `deleted: true`. |
+
+Message ids are per-sender (ADR-0015). These four commands accept an optional `src` sender node
+id. Without it, exactly one matching stored message behaves as before; if more than one sender
+uses the id the bridge answers `error` with `code: "ambiguous_msg_id"` and
+`data.candidates: ["<node_id>", …]` and changes nothing. It never picks a candidate arbitrarily.
+`src` must be 16 hex characters (`400` otherwise).
 
 `send_*` commands get a response:
 
@@ -475,7 +487,7 @@ address, and is not returned by the API.
 | GET | `/api/messages?peer=<id>&limit=100&before_ms=` | Direct message history. |
 | GET | `/api/channels` | Channels (no PSKs); includes the built-in Public Mesh channel with `public: true`. |
 | GET | `/api/messages/channel/:id?limit=100` | Group history. |
-| POST | `/api/messages/:id/cancel` | Cancel an outgoing message/in-flight media transfer; returns `{ "ok": true, "cancelled": true, "msg_id": n }`, `404` for unknown ids, `400` for incoming/already-delivered messages, `already_cancelled: true` on repeat. |
+| POST | `/api/messages/:id/cancel?src=<node-id>` | Cancel an outgoing message/in-flight media transfer; returns `{ "ok": true, "cancelled": true, "msg_id": n }`, `404` for unknown ids, `400` for incoming/already-delivered messages, `409 ambiguous_msg_id` (with `candidates`) when several senders use the id and `src` is omitted, `already_cancelled: true` on repeat. The sibling `read`/`retry` routes accept the same optional `src` query parameter. |
 | GET | `/api/contacts` | Contacts. |
 | GET | `/api/attachments/:id` | Raw bytes with `Content-Type` from the stored metadata. |
 | POST | `/api/attachments` | Raw body upload (`Content-Type` required, `X-OpenMesh-Filename` optional). Returns `{ "id": "att_…", "size": n, "sha256": "…" }`. Max 32 MiB. |

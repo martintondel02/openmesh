@@ -33,7 +33,8 @@ use crate::pages::{
     is_manifest_mime, is_page_resource, parse_page_request, root_request_text,
 };
 use crate::store::{
-    ChannelRecord, ContactRecord, Store, StoredAttachment, StoredMessage, identity_b64,
+    ChannelRecord, ContactRecord, MessageLookup, Store, StoredAttachment, StoredMessage,
+    identity_b64,
 };
 use crate::transport::backbone::BackboneManager;
 use crate::transport::{Inbound, RadioState, TransportFrame, TransportHandle};
@@ -277,6 +278,9 @@ pub enum EngineInput {
 pub struct CommandError {
     pub code: String,
     pub message: String,
+    /// Candidate senders for `ambiguous_msg_id` (ADR-0015 §2.3); absent for every other code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<String>>,
 }
 
 impl CommandError {
@@ -284,6 +288,7 @@ impl CommandError {
         Self {
             code: code.into(),
             message: message.into(),
+            candidates: None,
         }
     }
 }
@@ -345,14 +350,24 @@ pub async fn run_command(
             .get("data")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        return Err(CommandError::new(
+        let mut error = CommandError::new(
             data.get("code")
                 .and_then(|v| v.as_str())
                 .unwrap_or("internal"),
             data.get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("command failed"),
-        ));
+        );
+        error.candidates = data
+            .get("candidates")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect()
+            });
+        return Err(error);
     }
     Ok(value.get("data").cloned().unwrap_or(serde_json::json!({})))
 }
@@ -368,6 +383,65 @@ pub async fn queue_command(shared: &Shared, kind: CommandKind) -> Result<(), Com
         })
         .await
         .map_err(|_| CommandError::new("unavailable", "bridge engine is not available"))
+}
+
+/// Error envelope for an id used by more than one sender (ADR-0015 §2.3).
+///
+/// Lists every candidate sender and tells the client to retry with `src`; the bridge never picks
+/// one arbitrarily.
+pub fn ambiguous_msg_error_json(id: Option<&str>, msg_id: u32, senders: &[NodeId]) -> String {
+    let candidates: Vec<String> = senders.iter().map(NodeId::to_hex).collect();
+    let message = format!(
+        "message id {msg_id} is used by {} senders; retry with src=<sender node id>",
+        candidates.len()
+    );
+    response_json(
+        "error",
+        id,
+        Some(json!({
+            "code": "ambiguous_msg_id",
+            "message": message,
+            "candidates": candidates,
+        })),
+    )
+}
+
+/// Resolve an id-addressed command against the store, replying with the documented error when the
+/// id is unknown, ambiguous or the supplied `src` is malformed (ADR-0015 §2.3).
+///
+/// Returns `Ok(None)` after sending an error reply; callers just return `Ok(())`.
+fn resolve_message(
+    store: &Store,
+    id: Option<&str>,
+    data: &MsgIdData,
+    reply: &mpsc::UnboundedSender<Arc<str>>,
+) -> Result<Option<StoredMessage>> {
+    let src = match data.src.as_deref() {
+        None => None,
+        Some(raw) => match crate::json::parse_node_id(raw) {
+            Some(node) => Some(node),
+            None => {
+                reply_error(
+                    reply,
+                    id,
+                    "bad_request",
+                    "src must be a 16-character hexadecimal node id",
+                );
+                return Ok(None);
+            }
+        },
+    };
+    match store.lookup_message(data.msg_id, src)? {
+        MessageLookup::Found(record) => Ok(Some(*record)),
+        MessageLookup::NotFound => {
+            reply_error(reply, id, "not_found", "unknown message id");
+            Ok(None)
+        }
+        MessageLookup::Ambiguous { msg_id, senders } => {
+            let _ = reply.send(Arc::from(ambiguous_msg_error_json(id, msg_id, &senders)));
+            Ok(None)
+        }
+    }
 }
 
 /// Signing capability for OpenWeb page manifests (ADR-0013 §9 item 6).
@@ -451,7 +525,7 @@ pub struct CoreRuntime {
     /// `res_id -> (peer, msg_id)` for resources we are receiving (set when the manifest arrives).
     pub incoming_resources: HashMap<u32, (NodeId, u32)>,
     /// Resource bytes that arrived before their manifest message.
-    pub pending_resources: HashMap<u32, (ResourceManifest, Vec<u8>)>,
+    pub pending_resources: HashMap<(NodeId, u32), (ResourceManifest, Vec<u8>)>,
     pub backbone: Arc<BackboneManager>,
     pub backbone_envelopes: Arc<AtomicUsize>,
     pub gateways: Arc<GatewayManager>,
@@ -710,9 +784,10 @@ impl CoreRuntime {
         }
 
         if let Some(res_id) = pending_res_id {
-            if let Some((manifest, data)) = self.pending_resources.remove(&msg.id) {
+            if let Some((manifest, data)) = self.pending_resources.remove(&(peer, msg.id)) {
                 let _ = res_id;
-                self.complete_incoming_resource(manifest, data, now).await?;
+                self.complete_incoming_resource(peer, manifest, data, now)
+                    .await?;
             }
         }
         Ok(())
@@ -811,7 +886,7 @@ impl CoreRuntime {
             AckKind::ResourceWindow => "resource_window",
             AckKind::ResourceComplete => "resource_complete",
         };
-        if let Some(mut record) = self.store.get_message(ack.msg_id)? {
+        if let Some(mut record) = self.store.get_message(self.node(), ack.msg_id)? {
             let Some(changed) = apply_ack_to_record(&mut record, from, ack.kind) else {
                 tracing::debug!(msg_id = ack.msg_id, %from, "ignoring ACK for non-matching stored message");
                 return Ok(());
@@ -824,6 +899,7 @@ impl CoreRuntime {
                         MessageUpdateJson {
                             cancelled: None,
                             msg_id: record.msg_id,
+                            src: record.from.to_hex(),
                             delivered: Some(record.delivered),
                             read: Some(record.read),
                             attachment: Some(att.to_json()),
@@ -853,14 +929,15 @@ impl CoreRuntime {
         _now: u64,
     ) -> Result<()> {
         tracing::debug!(%peer, res_id, received, total, "resource progress event");
-        let (direction, msg_id) = if let Some((_, msg_id)) = self.outgoing_resources.get(&res_id) {
-            ("out", *msg_id)
-        } else if let Some((_, msg_id)) = self.incoming_resources.get(&res_id) {
-            ("in", *msg_id)
-        } else {
-            tracing::debug!(res_id, "resource progress for unknown resource");
-            return Ok(());
-        };
+        let (direction, msg_id, sender) =
+            if let Some((_, msg_id)) = self.outgoing_resources.get(&res_id) {
+                ("out", *msg_id, self.node())
+            } else if let Some((_, msg_id)) = self.incoming_resources.get(&res_id) {
+                ("in", *msg_id, peer)
+            } else {
+                tracing::debug!(res_id, "resource progress for unknown resource");
+                return Ok(());
+            };
         self.emit(
             "resource_progress",
             ResourceProgressJson {
@@ -873,7 +950,7 @@ impl CoreRuntime {
             },
         );
         if total > 0 {
-            if let Some(mut record) = self.store.get_message(msg_id)? {
+            if let Some(mut record) = self.store.get_message(sender, msg_id)? {
                 if let Some(att) = record.attachment.as_mut() {
                     att.progress = (received as f32 / total as f32).clamp(0.0, 1.0);
                     let att_json = att.to_json();
@@ -883,6 +960,7 @@ impl CoreRuntime {
                         MessageUpdateJson {
                             cancelled: None,
                             msg_id: record.msg_id,
+                            src: record.from.to_hex(),
                             delivered: None,
                             read: None,
                             attachment: Some(att_json),
@@ -896,7 +974,7 @@ impl CoreRuntime {
 
     fn on_resource_sent(&mut self, res_id: u32) -> Result<()> {
         if let Some((_, msg_id)) = self.outgoing_resources.remove(&res_id) {
-            if let Some(mut record) = self.store.get_message(msg_id)? {
+            if let Some(mut record) = self.store.get_message(self.node(), msg_id)? {
                 if let Some(att) = record.attachment.as_mut() {
                     att.progress = 1.0;
                     record.delivered = true;
@@ -908,6 +986,7 @@ impl CoreRuntime {
                         MessageUpdateJson {
                             cancelled: None,
                             msg_id: record.msg_id,
+                            src: record.from.to_hex(),
                             delivered: Some(record.delivered),
                             read: None,
                             attachment: Some(att.to_json()),
@@ -924,7 +1003,7 @@ impl CoreRuntime {
             self.outgoing_resources.remove(&res_id);
         }
         self.outgoing_resources.retain(|_, (_, id)| *id != msg_id);
-        if let Some(mut record) = self.store.get_message(msg_id)? {
+        if let Some(mut record) = self.store.get_message(self.node(), msg_id)? {
             record.cancelled = true;
             record.delivered = false;
             self.store.put_message(&record)?;
@@ -932,6 +1011,7 @@ impl CoreRuntime {
                 "message_update",
                 MessageUpdateJson {
                     msg_id: record.msg_id,
+                    src: record.from.to_hex(),
                     delivered: Some(false),
                     read: None,
                     cancelled: Some(true),
@@ -986,7 +1066,7 @@ impl CoreRuntime {
         }
         // The engine has already verified the sealed blob digest. If the application message
         // carried an AttachmentRef (plaintext sha256), cross-check the bytes against it as well.
-        if let Ok(Some(record)) = self.store.get_message(manifest.msg_id) {
+        if let Ok(Some(record)) = self.store.get_message(peer, manifest.msg_id) {
             if let Some(att) = record.attachment.as_ref() {
                 if let Ok(expected) = hex::decode(&att.sha256) {
                     if expected.len() == 32 && sha256_bytes(&data).as_slice() != expected.as_slice()
@@ -1002,22 +1082,25 @@ impl CoreRuntime {
             }
         }
         let msg_id = manifest.msg_id;
-        if self.store.get_message(msg_id)?.is_some() {
-            self.complete_incoming_resource(manifest, data, now).await?;
+        if self.store.get_message(peer, msg_id)?.is_some() {
+            self.complete_incoming_resource(peer, manifest, data, now)
+                .await?;
         } else {
             tracing::debug!(msg_id, "resource arrived before its manifest message");
-            self.pending_resources.insert(msg_id, (manifest, data));
+            self.pending_resources
+                .insert((peer, msg_id), (manifest, data));
         }
         Ok(())
     }
 
     async fn complete_incoming_resource(
         &mut self,
+        sender: NodeId,
         manifest: ResourceManifest,
         data: Vec<u8>,
         _now: u64,
     ) -> Result<()> {
-        let Some(mut record) = self.store.get_message(manifest.msg_id)? else {
+        let Some(mut record) = self.store.get_message(sender, manifest.msg_id)? else {
             return Ok(());
         };
         let name = record.attachment.as_ref().and_then(|a| a.name.clone());
@@ -1043,6 +1126,7 @@ impl CoreRuntime {
             MessageUpdateJson {
                 cancelled: None,
                 msg_id: record.msg_id,
+                src: record.from.to_hex(),
                 delivered: Some(record.delivered),
                 read: None,
                 attachment: record.attachment.as_ref().map(StoredAttachment::to_json),
@@ -1748,7 +1832,7 @@ impl CoreRuntime {
             if id == 0 {
                 continue;
             }
-            match self.store.get_message(id) {
+            match self.store.get_message(self.node(), id) {
                 Ok(None) => return id,
                 Ok(Some(_)) => continue,
                 Err(_) => return id,
@@ -2293,8 +2377,7 @@ impl CoreRuntime {
         reply: &mpsc::UnboundedSender<Arc<str>>,
         now: u64,
     ) -> Result<()> {
-        let Some(mut record) = self.store.get_message(data.msg_id)? else {
-            reply_error(reply, id, "not_found", "unknown message id");
+        let Some(mut record) = resolve_message(&self.store, id, &data, reply)? else {
             return Ok(());
         };
         if !record.outgoing && !record.read {
@@ -2317,6 +2400,7 @@ impl CoreRuntime {
             MessageUpdateJson {
                 cancelled: None,
                 msg_id: record.msg_id,
+                src: record.from.to_hex(),
                 delivered: Some(record.delivered),
                 read: Some(true),
                 attachment: None,
@@ -2333,8 +2417,7 @@ impl CoreRuntime {
         reply: &mpsc::UnboundedSender<Arc<str>>,
         now: u64,
     ) -> Result<()> {
-        let Some(record) = self.store.get_message(data.msg_id)? else {
-            reply_error(reply, id, "not_found", "unknown message id");
+        let Some(record) = resolve_message(&self.store, id, &data, reply)? else {
             return Ok(());
         };
         if !record.outgoing {
@@ -2469,8 +2552,7 @@ impl CoreRuntime {
         reply: &mpsc::UnboundedSender<Arc<str>>,
         now: u64,
     ) -> Result<()> {
-        let Some(record) = self.store.get_message(data.msg_id)? else {
-            reply_error(reply, id, "not_found", "unknown message id");
+        let Some(record) = resolve_message(&self.store, id, &data, reply)? else {
             return Ok(());
         };
         if !record.outgoing {
@@ -2509,7 +2591,7 @@ impl CoreRuntime {
         // client cannot retry a cancelled message and the UI leaves the pending state.
         self.outgoing_resources
             .retain(|_, (_, msg_id)| *msg_id != data.msg_id);
-        if let Some(mut record) = self.store.get_message(data.msg_id)? {
+        if let Some(mut record) = self.store.get_message(record.from, record.msg_id)? {
             if !record.cancelled {
                 record.cancelled = true;
                 self.store.put_message(&record)?;
@@ -2517,6 +2599,7 @@ impl CoreRuntime {
                     "message_update",
                     MessageUpdateJson {
                         msg_id: record.msg_id,
+                        src: record.from.to_hex(),
                         delivered: Some(false),
                         read: None,
                         cancelled: Some(true),

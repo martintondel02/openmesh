@@ -1,9 +1,10 @@
 # ADR 0015 — Composite storage keys and message-id ambiguity
 
-* **Status:** proposed — deferred (not implemented in v0.7.2; no code work started). Scope: replace
-  the msg_id-only bridge store with composite `(sender, msg_id)` keys plus a resumable migration and
-  an explicit ambiguity policy for the msg_id-only REST/WS mutations.
-* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13)
+* **Status:** proposed — bridge step 1 implemented behind schema v2; owner acceptance + engine step
+  2 still pending. Scope: replace the msg_id-only bridge store with composite `(sender, msg_id)`
+  keys plus a resumable migration and an explicit ambiguity policy for the msg_id-only REST/WS
+  mutations.
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; bridge step 1 implemented 2026-12-15)
 * **Decision record:** implementation contract for the bridge store and the REST/WS message
   endpoints; referenced from [WEBSOCKET-API.md](../architecture/WEBSOCKET-API.md) and
   `docs/api/openapi.json`
@@ -95,3 +96,47 @@ and application payloads keep `msg_id` as-is. Vectors stay byte-identical.
 2. Is keeping a `.pre-v2.bak` acceptable, and for how long (disk usage vs rollback)?
 3. Should the engine keep a compatibility path for `msg_id`-only FFI calls used by old mobile
    releases, or force a coordinated client bump?
+
+## 6. Implementation note — bridge step 1 (2026-12-15)
+
+Implemented in `crates/openmesh-bridge` without an OMP/1 wire or golden-vector change. Step 2
+(engine lookup/dedup keyed by `(src, msg_id)`) is **not** part of this slice and remains open.
+
+* **Schema.** `messages_v2: (u64, u32) -> body` with the sender packed as the existing 8-byte
+  big-endian `id_key`; `history_v2: (u8, u64, u64, u32, u64) -> body` adds the sender after
+  `(scope, peer/channel, sent_at, msg_id)`. `meta.schema_version` is stored as a big-endian `u64`
+  and is written as `2` only in the transaction that drops the legacy tables. A fresh database
+  writes version 2 directly and never creates the v1 tables.
+* **Migration.** On open, a v1 database is validated read-only first: every legacy history row
+  must parse as a `StoredMessage`, match its key, carry a non-zero `from` sender and have a
+  `messages` row; every `messages` row must match its derived history entry. Any mismatch aborts
+  the open with a "refusing to migrate" error before a byte is changed. The migration then copies
+  the database to `<db>.pre-v2.bak` (mode `0600` on Unix; an existing copy is kept), rewrites the
+  rows in write transactions of at most 256 rows, verifies that every legacy history row and
+  every distinct `(sender, msg_id)` reached v2, and atomically drops `messages`/`history` while
+  writing `schema_version = 2`. It is idempotent: a restart mid-way rewrites already-copied rows
+  and finishes; the `.bak` is removed only after verification commits. Colliding ids from two
+  senders both survive because the legacy *history* rows carry the full record; the old
+  `messages` table (which kept only the last body) is not the migration source. v1 persisted the
+  decoded `StoredMessage` JSON rather than raw envelopes, so the sender is recovered from its
+  `from` field (the authenticated OMP header source captured at receive time); no core, wire or
+  golden-vector helper change is required.
+* **API policy.** `message` and `group_message` payloads gain `src` (the authenticated sender,
+  identical to `from`). `mark_read`, `retry`, `cancel_message` and `delete_message` accept an
+  optional `src` (WS/JSON) or `?src=<node id>` (REST). Without `src`: exactly one match behaves as
+  before; more than one match returns `409 ambiguous_msg_id` (REST) or an `error` envelope
+  (`code: "ambiguous_msg_id"`) for WS with `candidates` listing every sender; no match keeps the
+  existing 404 (mark-read keeps its historical 200 no-op for unknown ids). Malformed `src` is a
+  400. The bridge never selects a candidate arbitrarily. A local delete's `message_update` also
+  carries `src` so clients can route it. There is no `GET /api/messages/{id}` route in the current
+  bridge, so the policy applies to the id-addressed mutations that exist.
+* **Store API.** Bridge-internal lookups now take the sender explicitly
+  (`get_message(sender, msg_id)`), resolve id-only commands through `lookup_message(msg_id, src)`,
+  and the runtime uses the local node id for outbound/ack/resource-cancel paths and the event peer
+  for inbound attachments. Application-message dedup in `openmesh-core` is unchanged (step 2).
+* **Validation.** Unit tests cover the v1 → v2 fixture with two senders sharing an id, ordering,
+  interrupted-batch resumption, inconsistency refusal, fresh-database v2 and retry duplicates;
+  `crates/openmesh-bridge/tests/composite_keys.rs` repeats the migration checks against real v1
+  redb files; `crates/openmesh-bridge/tests/api.rs` covers the 409/unique fallback, `src`-scoped
+  mark-read/retry/cancel/delete and the `src` field on REST/WS message payloads. No performance or
+  database-size numbers are claimed.

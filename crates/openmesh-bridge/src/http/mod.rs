@@ -28,7 +28,7 @@ use crate::pages::{
     BlockContent, BlockRead, MAX_DELTA_BODY_BYTES, MAX_PUBLISH_BODY_BYTES, PageError, PageRead,
 };
 use crate::runtime::{self, CommandError, CommandKind, Shared};
-use crate::store::Store;
+use crate::store::{MessageLookup, Store};
 use crate::transport::backbone::BackboneManager;
 use openmesh_core::pages::{BlockId, ManifestBody, PagePath, SiteKey, limits};
 use openmesh_core::services::cbor_from_bytes;
@@ -884,9 +884,23 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
             let Some(msg_id) = id.parse::<u32>().ok() else {
                 return bad_request("invalid message id");
             };
+            let src = match message_src(request) {
+                Ok(src) => src,
+                Err(response) => return response,
+            };
+            // mark_read is queued without waiting for a reply, so resolve the id here to surface
+            // the documented ambiguity (409) instead of silently dropping a handler error.
+            let src = match state.shared.store.lookup_message(msg_id, src) {
+                Ok(MessageLookup::Found(record)) => Some(record.from.to_hex()),
+                Ok(MessageLookup::Ambiguous { senders, .. }) => {
+                    return ambiguous_message_response(msg_id, &senders);
+                }
+                Ok(MessageLookup::NotFound) => src.map(|node| node.to_hex()),
+                Err(e) => return internal_error(e),
+            };
             match runtime::queue_command(
                 &state.shared,
-                CommandKind::MarkRead(crate::json::MsgIdData { msg_id }),
+                CommandKind::MarkRead(crate::json::MsgIdData { msg_id, src }),
             )
             .await
             {
@@ -901,16 +915,34 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
             let Some(msg_id) = id.parse::<u32>().ok() else {
                 return bad_request("invalid message id");
             };
-            command_response(state, CommandKind::Retry(crate::json::MsgIdData { msg_id })).await
+            let src = match message_src(request) {
+                Ok(src) => src,
+                Err(response) => return response,
+            };
+            command_response(
+                state,
+                CommandKind::Retry(crate::json::MsgIdData {
+                    msg_id,
+                    src: src.map(|node| node.to_hex()),
+                }),
+            )
+            .await
         }
         ("POST", _) if path.starts_with("/api/messages/") && path.ends_with("/cancel") => {
             let id = &path["/api/messages/".len()..path.len() - "/cancel".len()];
             let Some(msg_id) = id.parse::<u32>().ok() else {
                 return bad_request("invalid message id");
             };
+            let src = match message_src(request) {
+                Ok(src) => src,
+                Err(response) => return response,
+            };
             command_response(
                 state,
-                CommandKind::CancelMessage(crate::json::MsgIdData { msg_id }),
+                CommandKind::CancelMessage(crate::json::MsgIdData {
+                    msg_id,
+                    src: src.map(|node| node.to_hex()),
+                }),
             )
             .await
         }
@@ -951,6 +983,38 @@ fn parse_json_body(request: &HttpRequest) -> Result<Value, HttpResponse> {
     })
 }
 
+/// Optional `?src=<node id>` sender qualifier for id-addressed message commands (ADR-0015 §2.3).
+fn message_src(request: &HttpRequest) -> Result<Option<openmesh_core::NodeId>, HttpResponse> {
+    match request.query_param("src") {
+        None => Ok(None),
+        Some(raw) => match parse_node_id(raw) {
+            Some(node) => Ok(Some(node)),
+            None => Err(bad_request(
+                "src must be a 16-character hexadecimal node id",
+            )),
+        },
+    }
+}
+
+/// 409 for an id used by several senders; lists every candidate instead of picking one.
+fn ambiguous_message_response(msg_id: u32, senders: &[openmesh_core::NodeId]) -> HttpResponse {
+    let candidates: Vec<String> = senders.iter().map(openmesh_core::NodeId::to_hex).collect();
+    let message = format!(
+        "message id {msg_id} is used by {} senders; retry with ?src=<sender node id>",
+        candidates.len()
+    );
+    HttpResponse::json(
+        409,
+        serde_json::json!({
+            "error": "ambiguous_msg_id",
+            "code": "ambiguous_msg_id",
+            "message": message,
+            "candidates": candidates,
+            "help_topic": help_topic_for_code("ambiguous_msg_id"),
+        }),
+    )
+}
+
 fn bad_request(message: &str) -> HttpResponse {
     HttpResponse::json(
         400,
@@ -969,7 +1033,7 @@ fn command_error_response(error: CommandError) -> HttpResponse {
     let status = match error.code.as_str() {
         "bad_request" => 400,
         "not_found" | "unknown_peer" => 404,
-        "radio_busy" | "fetch_in_progress" => 409,
+        "radio_busy" | "fetch_in_progress" | "ambiguous_msg_id" => 409,
         "too_many_requests" => 429,
         "unavailable" | "timeout" => 503,
         // Regulatory gating and profile/region legality are validation failures (contract §2.3).
@@ -985,6 +1049,9 @@ fn command_error_response(error: CommandError) -> HttpResponse {
     if regulatory {
         body["warning"] = serde_json::json!(openmesh_core::OVERRIDE_WARNING);
     }
+    if let Some(candidates) = error.candidates {
+        body["candidates"] = serde_json::json!(candidates);
+    }
     HttpResponse::json(status, body)
 }
 
@@ -995,6 +1062,7 @@ fn help_topic_for_code(code: &str) -> &'static str {
         "radio_busy" | "radio_unavailable" => "radio-and-region",
         "timeout" | "unavailable" | "internal" => "troubleshooting",
         "confirm_required" => "agents",
+        "ambiguous_msg_id" => "troubleshooting",
         "profile_not_allowed_in_region" => "radio-and-region",
         code if code.starts_with("regulatory_override_") => "regulatory-and-emergency",
         _ => "getting-started",
