@@ -153,8 +153,7 @@ export function relatedTopics(index: HelpIndex, topic: HelpTopicMeta, limit = 3)
 export function slugifyHeading(text: string): string {
   return text
     .toLowerCase()
-    .replace(/<[^>]*>/g, '')
-    .replace(/[<>]/g, '')
+    // Only letters/numbers/spaces/hyphens survive, so HTML tags and angle brackets cannot.
     .replace(/[^\p{L}\p{N}\s-]/gu, '')
     .trim()
     .replace(/\s+/g, '-')

@@ -12,8 +12,6 @@ export const AVIF_MIME = 'image/avif';
 export interface AvifEncodeRequest {
   type: 'encode';
   id: number;
-  /** Absolute URL of openmesh_image.wasm (resolved against the app base). */
-  wasmUrl: string;
   rgba: ArrayBuffer;
   width: number;
   height: number;

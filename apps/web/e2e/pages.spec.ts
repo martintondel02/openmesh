@@ -47,8 +47,8 @@ test.describe('pages', () => {
     await expect(alert.getByRole('button', { name: 'How addresses work' })).toBeVisible();
 
     // The browser document never navigates to the rejected URL.
-    await expect(page).toHaveURL(/\/pages(?:\?|$)/);
-    await expect(page).not.toHaveURL(/example\.com/);
+    await expect.poll(() => new URL(page.url()).pathname).toBe('/pages');
+    expect(page.url()).not.toContain('example.com');
   });
 
   test('rejects a short site key and offers a recovery path', async ({ page }) => {

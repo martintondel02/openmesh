@@ -66,19 +66,6 @@ export function avifEncoderUnavailableReason(): string | null {
 }
 
 /** Absolute URL of the generated WASM module (respects Vite/Tauri base URLs). */
-export function avifWasmUrl(): string {
-  const base = import.meta.env.BASE_URL || '/';
-  const relative = `${base}image/openmesh_image.wasm`;
-  if (typeof document !== 'undefined' && document.baseURI) {
-    try {
-      return new URL(relative, document.baseURI).toString();
-    } catch {
-      return relative;
-    }
-  }
-  return relative;
-}
-
 function failAll(error: Error): void {
   for (const entry of pending.values()) {
     clearTimeout(entry.timer);
@@ -176,7 +163,6 @@ export async function encodeAvifRgba(
   const request: AvifEncodeRequest = {
     type: 'encode',
     id: requestId,
-    wasmUrl: avifWasmUrl(),
     rgba: buffer,
     width,
     height,

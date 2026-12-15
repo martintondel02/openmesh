@@ -63,23 +63,15 @@ const WASM_IMPORTS = {
 
 let wasmPromise: Promise<ImageWasmExports> | null = null;
 
-/** Resolve the encoder URL and refuse anything that is not a same-origin http(s) asset. */
-function sameOriginWasmUrl(raw: string): string {
-  const resolved = new URL(raw, self.location.href);
-  if (resolved.origin !== self.location.origin) {
-    throw new WorkerEncoderError('fetch', 'The AVIF encoder URL must be same-origin.');
-  }
-  if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
-    throw new WorkerEncoderError('fetch', 'The AVIF encoder URL must use http(s).');
-  }
-  return resolved.href;
-}
-
-async function instantiate(url: string): Promise<ImageWasmExports> {
-  const safeUrl = sameOriginWasmUrl(url);
+async function instantiate(): Promise<ImageWasmExports> {
+  // Fixed build-time asset path; no URL is accepted across the message boundary. Resolving it
+  // against this worker's origin keeps the fetch same-origin in dev, subpath deployments and
+  // packaged builds.
+  const wasmPath = `${import.meta.env.BASE_URL || '/'}image/openmesh_image.wasm`;
+  const url = new URL(wasmPath, self.location.origin).toString();
   let response: Response;
   try {
-    response = await fetch(safeUrl, { credentials: 'same-origin' });
+    response = await fetch(url, { credentials: 'same-origin' });
   } catch (cause) {
     throw new WorkerEncoderError(
       'fetch',
@@ -120,9 +112,9 @@ async function instantiate(url: string): Promise<ImageWasmExports> {
   return exports as ImageWasmExports;
 }
 
-function loadWasm(url: string): Promise<ImageWasmExports> {
+function loadWasm(): Promise<ImageWasmExports> {
   if (!wasmPromise) {
-    wasmPromise = instantiate(url).catch((error) => {
+    wasmPromise = instantiate().catch((error) => {
       wasmPromise = null; // allow a retry on the next image if the network hiccups
       throw error;
     });
@@ -188,7 +180,7 @@ function encode(wasm: ImageWasmExports, request: AvifEncodeRequest): AvifEncoded
 
 async function handle(request: AvifEncodeRequest): Promise<AvifEncodedResponse> {
   try {
-    const wasm = await loadWasm(request.wasmUrl);
+    const wasm = await loadWasm();
     return encode(wasm, request);
   } catch (cause) {
     if (cause instanceof WorkerEncoderError) throw cause;
