@@ -37,9 +37,11 @@
 //! openmesh-cli gateways remove <id>
 //! ```
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -47,16 +49,19 @@ use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use openmesh_core::crypto::Identity;
 use openmesh_core::pages::{
-    AssetEntry, Block, BlockId, ChannelHint, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR, ManifestBody,
-    ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey,
+    AssetEntry, Block, BlockId, ChannelHint, LinkTarget, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR,
+    ManifestBody, ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey,
     VerifiedManifest, block_id, is_image_asset_mime, limits, parse_link_target, validate_pack,
     verify_block, verify_manifest,
+};
+use openmesh_core::pages_catalog::{
+    CatalogDocument, CatalogEntry, MIME_PAGE_CATALOG_CBOR, catalog_limits,
 };
 use openmesh_core::pages_delta::{
     DeltaBlock, MIME_PAGE_DELTA_CBOR, PageDelta, TYPICAL_DELTA_PAYLOAD_MAX_BYTES,
@@ -272,6 +277,14 @@ enum PagesCommand {
         /// Packed .ompb base version a page delta applies to (required for a delta).
         #[arg(long, value_name = "PATH")]
         base: Option<PathBuf>,
+        /// Cross-check a packed .ompb bundle or site directory against a canonical-CBOR
+        /// catalog hint file (v0.9, pages-catalog.md).
+        ///
+        /// The catalog is only an untrusted hint list: this checks that it names the site key,
+        /// then reports version/page/byte/expiry differences. A missing hint is an error; a
+        /// stale, expired or mismatched hint is a warning, never a signature check.
+        #[arg(long, value_name = "CATALOG_CBOR")]
+        catalog: Option<PathBuf>,
     },
     /// Pack a site directory into a deterministic .ompb bundle (canonical CBOR + signed manifest).
     ///
@@ -328,6 +341,100 @@ enum PagesCommand {
     Cache {
         #[command(subcommand)]
         command: Option<PagesCacheCommand>,
+    },
+    /// List, export, import, announce and clear v0.9 public site catalog hints.
+    ///
+    /// A catalog is an unsigned, canonical-CBOR hint list (pages-catalog.md §4). The signed site
+    /// manifest is still the only provenance: every displayed field is unverified publisher
+    /// metadata. Reads need the bridge bearer token; announce and clear ask for confirmation
+    /// unless --yes is given.
+    Catalog {
+        #[command(subcommand)]
+        command: PagesCatalogCommand,
+    },
+    /// Serve an authoring site directory over loopback HTTP for browser preview (no bridge).
+    ///
+    /// Builds the pages locally (site.json + page JSON, no signing and no seed), binds
+    /// 127.0.0.1:<port> (default 4321) and serves plain HTTP only on this machine. Routes:
+    /// `/` lists pages, `/<page-path>` renders a page as safe HTML, `/<page-path>.json` returns
+    /// the canonical page JSON, `/site.json` returns a sanitized descriptor (never a signing key
+    /// or seed) and `/manifest.json` returns the unsigned manifest body. HTML escapes all text
+    /// and uses no scripts, stylesheets or remote assets. Ctrl-C stops the server cleanly.
+    Serve {
+        /// Site directory with site.json and its authoring pages.
+        site_dir: PathBuf,
+        /// Loopback TCP port (0 picks an ephemeral port for tests).
+        #[arg(long, default_value_t = 4321, value_name = "PORT")]
+        port: u16,
+        /// Radio profile whose attachment cap every page must fit (preview only).
+        #[arg(long, default_value = "MEDIUM_FAST", value_name = "PROFILE")]
+        profile: String,
+        /// Region used with --profile for the effective attachment cap.
+        #[arg(long, default_value = "EU868", value_name = "REGION")]
+        region: String,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum PagesCatalogCommand {
+    /// List public site hints tracked by the bridge (unverified; never authority).
+    ///
+    /// Reads `GET /api/pages/catalog?limit=50` with the bearer token and prints the site key
+    /// short form, version, title, page count, byte hint, freshness and source. With --json the
+    /// endpoint body is printed unchanged. An empty catalog is a normal, non-destructive result;
+    /// a missing bridge or missing catalog endpoint is a clear error and changes nothing.
+    List {
+        /// Ask the bridge for fresh hints only (`fresh=1`).
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Export the bridge's catalog hints as one canonical-CBOR catalog document.
+    ///
+    /// The bridge GET returns a hint listing, not a CatalogDocument, so this command rebuilds a
+    /// v1 catalog from the returned entries (the fields a catalog document carries), sorts by
+    /// site key, validates it with the core limits and writes its canonical CBOR. The file is
+    /// unsigned hint metadata: it contains no signature and proves nothing; opening a site still
+    /// verifies its signed manifest. The format is printed as a header comment when the file is
+    /// written. At most 8 hints fit in one v1 document; a larger bridge list is refused rather
+    /// than silently truncated. An existing output file is never overwritten.
+    Export {
+        /// Destination for the canonical-CBOR catalog document (.cbor).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Validate and announce a canonical-CBOR catalog document on the Public Mesh.
+    ///
+    /// Reads a catalog written by `pages catalog export` or another v1 implementation, decodes it
+    /// with the core limits (size, entries, text safety, site-key order) and reports freshness
+    /// against the local 7-day window. It then POSTs
+    /// `/api/pages/catalog/announce` with `{confirm:true,catalog:<base64 canonical bytes>}`.
+    /// Announcing is a public write and asks for confirmation unless --yes is given. Freshness
+    /// and expiry are hints: stale entries are warned about, not silently rewritten. Catalogs are
+    /// unsigned and never carry private sites or private channel ids; a receiver cannot verify a
+    /// private site from one, so publish public hints only.
+    Import {
+        /// Canonical-CBOR catalog document.
+        path: PathBuf,
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Alias for `pages catalog import` (announce a canonical-CBOR catalog).
+    Announce {
+        /// Canonical-CBOR catalog document.
+        cbor: PathBuf,
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete every catalog hint tracked by the bridge (sites and cached pages are untouched).
+    ///
+    /// Sends `DELETE /api/pages/catalog` with the bearer token and a confirm flag. This clears
+    /// only the local hint list; it never deletes a site, a page block or a cached manifest.
+    Clear {
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2373,7 +2480,14 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
             profile,
             region,
             base,
-        } => pages_validate(path, profile.as_deref(), region, base.as_deref()),
+            catalog,
+        } => pages_validate_with_catalog(
+            path,
+            profile.as_deref(),
+            region,
+            base.as_deref(),
+            catalog.as_deref(),
+        ),
         PagesCommand::Pack {
             site_dir,
             out,
@@ -2391,6 +2505,23 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
             None => pages_cache_stats(cli).await,
             Some(PagesCacheCommand::Clear { yes }) => pages_cache_clear(cli, *yes).await,
         },
+        PagesCommand::Catalog { command } => match command {
+            PagesCatalogCommand::List { fresh } => pages_catalog_list(cli, *fresh).await,
+            PagesCatalogCommand::Export { out } => pages_catalog_export(cli, out).await,
+            PagesCatalogCommand::Import { path, yes } => {
+                pages_catalog_import(cli, path, *yes).await
+            }
+            PagesCatalogCommand::Announce { cbor, yes } => {
+                pages_catalog_import(cli, cbor, *yes).await
+            }
+            PagesCatalogCommand::Clear { yes } => pages_catalog_clear(cli, *yes).await,
+        },
+        PagesCommand::Serve {
+            site_dir,
+            port,
+            profile,
+            region,
+        } => pages_serve(site_dir, *port, profile, region).await,
     }
 }
 
@@ -2497,6 +2628,305 @@ fn pages_validate(
             path.display()
         )
     }
+}
+
+/// Run the normal offline validation and then cross-check the site against a catalog hint.
+///
+/// The catalog is deliberately consulted *after* the bundle/directory has been validated on its
+/// own. It can never make an invalid site valid, and its metadata is reported only as a hint:
+/// a stale/expired/mismatched entry is a warning, while a missing site key is an error because
+/// the user asked to cross-check a site the catalog does not mention.
+fn pages_validate_with_catalog(
+    path: &Path,
+    profile: Option<&str>,
+    region: &str,
+    base: Option<&Path>,
+    catalog: Option<&Path>,
+) -> Result<u8> {
+    if catalog.is_some() && base.is_some() {
+        bail!(
+            "--catalog cross-checks a site bundle or directory, not a page delta; --base is only \
+             for a page delta"
+        );
+    }
+    let code = pages_validate(path, profile, region, base)?;
+    let Some(catalog_path) = catalog else {
+        return Ok(code);
+    };
+    let check = load_site_check(path)?;
+    cross_check_catalog(catalog_path, &check)?;
+    Ok(code)
+}
+
+/// Site identity/scale facts a catalog hint can be compared against.
+#[derive(Debug)]
+struct SiteCheck {
+    site: SiteKey,
+    version: u64,
+    pages: usize,
+    bytes: usize,
+    updated_ms: u64,
+    manifest_hash: BlockId,
+    label: String,
+}
+
+/// Read the site key, manifest version, page count and page-byte total from a bundle or directory.
+///
+/// Only a packed `.ompb` bundle, a manifest envelope or a site directory carries these facts; a
+/// standalone page or a `.ompd` delta has no site identity to compare and is refused with a clear
+/// message instead of inventing one.
+fn load_site_check(path: &Path) -> Result<SiteCheck> {
+    let check =
+        |site: SiteKey, body: &ManifestBody, manifest_hash: BlockId, label: String| -> SiteCheck {
+            SiteCheck {
+                site,
+                version: body.version,
+                pages: body.pages.len(),
+                bytes: body.pages.iter().map(|page| page.size as usize).sum(),
+                updated_ms: body.updated_ms,
+                manifest_hash,
+                label,
+            }
+        };
+
+    if path.is_dir() {
+        let envelope_path = path.join("manifest-envelope.cbor");
+        if envelope_path.is_file() {
+            let bytes = std::fs::read(&envelope_path)
+                .with_context(|| format!("reading {}", envelope_path.display()))?;
+            let envelope = ManifestEnvelope::from_bytes(&bytes)
+                .with_context(|| format!("{}: not a manifest envelope", envelope_path.display()))?;
+            let body: ManifestBody = cbor_from_bytes(&envelope.body).with_context(|| {
+                format!(
+                    "{}: manifest body is not valid CBOR",
+                    envelope_path.display()
+                )
+            })?;
+            let verified = verify_manifest(&bytes, &body.site).with_context(|| {
+                format!(
+                    "{}: manifest signature/body check failed",
+                    envelope_path.display()
+                )
+            })?;
+            return Ok(check(
+                verified.body.site,
+                &verified.body,
+                verified.body_hash,
+                envelope_path.display().to_string(),
+            ));
+        }
+        let descriptor_path = path.join("site.json");
+        if descriptor_path.is_file() {
+            let built = build_site_from_descriptor(path, None, None, limits::MAX_IMAGE_ASSET_BYTES)
+                .with_context(|| {
+                    format!("{}: cannot rebuild the site", descriptor_path.display())
+                })?;
+            if built.manifest.site.as_bytes().iter().all(|byte| *byte == 0) {
+                bail!(
+                    "{}: this authoring site has no TEST-ONLY test_key and no packed \
+                     manifest-envelope.cbor, so its site key is unknown locally; the bridge \
+                     authoring key is not exposed here. Pack the site through the bridge (or \
+                     pass the packed bundle with --catalog) to cross-check the real key",
+                    descriptor_path.display()
+                );
+            }
+            let body_bytes = built.manifest.canonical_bytes();
+            return Ok(check(
+                built.manifest.site,
+                &built.manifest,
+                block_id(&body_bytes),
+                descriptor_path.display().to_string(),
+            ));
+        }
+        bail!(
+            "{}: --catalog needs a site.json authoring descriptor or a packed \
+             manifest-envelope.cbor + blocks/ directory",
+            path.display()
+        );
+    }
+
+    if !path.is_file() {
+        bail!("{}: no such file or directory", path.display());
+    }
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading page file {}", path.display()))?;
+    if PageDelta::decode(&bytes).is_ok() || is_delta_path(path) {
+        bail!(
+            "{}: --catalog cross-checks a packed .ompb bundle or site directory, not a page \
+             delta (.ompd); a delta has no independent site identity to check",
+            path.display()
+        );
+    }
+    if let Some(value) = try_parse_bundle_value(&bytes) {
+        let bundle = validate_bundle_value(&value, None)
+            .with_context(|| format!("{}: invalid .ompb bundle", path.display()))?;
+        let body_bytes = bundle.body.canonical_bytes();
+        return Ok(check(
+            bundle.body.site,
+            &bundle.body,
+            block_id(&body_bytes),
+            path.display().to_string(),
+        ));
+    }
+    if ManifestEnvelope::from_bytes(&bytes).is_ok() {
+        let body: ManifestBody = {
+            let envelope = ManifestEnvelope::from_bytes(&bytes)?;
+            cbor_from_bytes(&envelope.body).context("manifest body is not valid CBOR")?
+        };
+        let verified = verify_manifest(&bytes, &body.site)
+            .with_context(|| format!("{}: manifest signature check failed", path.display()))?;
+        return Ok(check(
+            verified.body.site,
+            &verified.body,
+            verified.body_hash,
+            path.display().to_string(),
+        ));
+    }
+    bail!(
+        "{}: --catalog needs a packed .ompb bundle, a manifest envelope or a site directory; a \
+         standalone authoring page has no site key/version to cross-check",
+        path.display()
+    )
+}
+
+/// Compare the catalog hint for this site with the bundle facts and return human warnings.
+///
+/// This is a consistency check, not an authority check: the catalog has no signature and no
+/// manifest hash, so a matching hint proves nothing. A missing entry is an error because the
+/// requested cross-check cannot be answered.
+fn catalog_hint_warnings(
+    document: &CatalogDocument,
+    check: &SiteCheck,
+    now_ms: u64,
+) -> Result<Vec<String>> {
+    let entry = document.entry(&check.site).ok_or_else(|| {
+        anyhow::anyhow!(
+            "catalog has no hint for site {} ({}); a hint list is not a directory and cannot \
+             authorize a site",
+            check.site.to_hex(),
+            check.site.short_hex()
+        )
+    })?;
+    let mut warnings = Vec::new();
+    if entry.is_stale_against(check.version) {
+        warnings.push(format!(
+            "hint is stale: catalog v{} is older than this site's v{}; the bundle version wins",
+            entry.version, check.version
+        ));
+    } else if entry.version > check.version {
+        warnings.push(format!(
+            "hint claims a newer version (catalog v{} > this site's v{}); verify the newer \
+             manifest before treating it as current",
+            entry.version, check.version
+        ));
+    }
+    if entry.updated_ms != check.updated_ms {
+        let relation = if entry.updated_ms < check.updated_ms {
+            "older than"
+        } else {
+            "newer than"
+        };
+        warnings.push(format!(
+            "hint updated_ms {} is {relation} this site's updated_ms {} (both are author claims)",
+            entry.updated_ms, check.updated_ms
+        ));
+    }
+    if entry.pages as usize != check.pages {
+        warnings.push(format!(
+            "hint page count {} differs from this site's {} page(s)",
+            entry.pages, check.pages
+        ));
+    }
+    if entry.bytes as usize != check.bytes {
+        warnings.push(format!(
+            "hint page bytes {} differ from this site's {} B total (hints are not a measurement)",
+            entry.bytes, check.bytes
+        ));
+    }
+    if entry.is_expired(now_ms) {
+        warnings.push(format!(
+            "hint expired at {} ms (expiry is a display hint; it never invalidates a signed \
+             manifest)",
+            entry.expires_ms.unwrap_or_default()
+        ));
+    } else if !entry.is_fresh(now_ms, catalog_limits::DEFAULT_MAX_AGE_MS) {
+        warnings.push(format!(
+            "hint is older than the {}-day freshness window; recipients may hide it",
+            catalog_limits::DEFAULT_MAX_AGE_MS / (24 * 60 * 60 * 1_000)
+        ));
+    }
+    Ok(warnings)
+}
+
+fn cross_check_catalog(catalog_path: &Path, check: &SiteCheck) -> Result<()> {
+    let bytes = std::fs::read(catalog_path)
+        .with_context(|| format!("reading catalog {}", catalog_path.display()))?;
+    let document = CatalogDocument::decode(&bytes).with_context(|| {
+        format!(
+            "{}: not a valid v1 canonical-CBOR catalog (max {} B, {} entries, unique site keys, \
+             safe text)",
+            catalog_path.display(),
+            catalog_limits::MAX_CATALOG_BYTES,
+            catalog_limits::MAX_CATALOG_ENTRIES
+        )
+    })?;
+    let canonical = document.canonical_bytes()?;
+    let now = now_ms();
+    let warnings = catalog_hint_warnings(&document, check, now)
+        .with_context(|| format!("{}", catalog_path.display()))?;
+    let entry = document
+        .entry(&check.site)
+        .ok_or_else(|| anyhow::anyhow!("catalog entry disappeared during the cross-check"))?;
+    let id = document.id()?;
+    println!(
+        "catalog: {} (v1, {} hint(s), {}, id {}; content address, not a signature and not a \
+         manifest hash)",
+        catalog_path.display(),
+        document.entries.len(),
+        util::format_bytes(bytes.len()),
+        id.to_hex()
+    );
+    println!(
+        "site:    {} v{}, {} page(s), {} page bytes, manifest body {}",
+        check.site.to_hex(),
+        check.version,
+        check.pages,
+        check.bytes,
+        check.manifest_hash.to_hex()
+    );
+    if canonical != bytes {
+        println!(
+            "note:    the catalog file is valid but not canonical; re-encoding would change its \
+             bytes"
+        );
+    }
+    println!(
+        "hint:    v{}, {} page(s), {} bytes, updated_ms {}, {}",
+        entry.version,
+        entry.pages,
+        entry.bytes,
+        entry.updated_ms,
+        entry
+            .expires_ms
+            .map(|expires| format!("expires_ms {expires}"))
+            .unwrap_or_else(|| "no expiry".to_string())
+    );
+    println!("         checked: {}", check.label);
+    if warnings.is_empty() {
+        println!(
+            "catalog cross-check: the hint matches this site's key, version, page count and byte \
+             total; this is a consistency check, not a signature check"
+        );
+    } else {
+        for warning in warnings {
+            println!("warning: {warning}");
+        }
+        println!(
+            "catalog cross-check: hints are not authority; the signed manifest remains the only \
+             provenance"
+        );
+    }
+    Ok(())
 }
 
 fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
@@ -5314,6 +5744,1071 @@ async fn pages_cache_clear(cli: &Cli, yes: bool) -> Result<u8> {
         }
         if let Some(bytes) = value.get("bytes_removed").and_then(Value::as_u64) {
             println!("freed {}", util::format_bytes(bytes as usize));
+        }
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.9 site catalog hints (bridge REST) — pages-catalog.md §10.1/§10.2.
+//
+// A catalog is an unsigned hint list. The bridge GET returns entries (not a CatalogDocument), so
+// export rebuilds one from the fields a catalog document carries. Nothing here treats a hint as
+// authority; opening a site still verifies its signed manifest.
+// ---------------------------------------------------------------------------------------------
+
+/// Read the bridge catalog. `fresh` adds the endpoint's `fresh=1` filter; `limit=50` is the
+/// documented bounded listing.
+async fn catalog_get(cli: &Cli, fresh: bool) -> Result<HttpResponse> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let path = if fresh {
+        "/api/pages/catalog?fresh=1&limit=50"
+    } else {
+        "/api/pages/catalog?limit=50"
+    };
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let response = http_request("GET", &base, path, &token, None, &headers, &[])
+        .await
+        .with_context(|| {
+            format!(
+                "cannot read the bridge catalog at {base}; is the bridge running? The bridge is \
+                 only read and nothing there is changed"
+            )
+        })?;
+    catalog_status_ok("read", &response, &token)?;
+    Ok(response)
+}
+
+/// Map a non-2xx catalog REST response to an actionable, token-free error.
+fn catalog_status_error(action: &str, response: &HttpResponse, token: &str) -> anyhow::Error {
+    let detail = redact_secret(&bridge_error_detail(response), token);
+    let hint = match response.status {
+        400 => "the bridge rejected the catalog request as malformed",
+        401 => {
+            "authentication failed; pass --token/--token-file or set OPENMESH_TOKEN (the token \
+             is never printed)"
+        }
+        404 | 405 => {
+            "this bridge has no v0.9 catalog REST endpoint; upgrade the bridge. Nothing was \
+             changed"
+        }
+        409 => {
+            "the bridge tracks a higher or conflicting version for one of the sites; bump the \
+             site version and rebuild the catalog"
+        }
+        413 => "the catalog is larger than the bridge's catalog or request limit",
+        429 => {
+            "the bridge's per-site announce rate limit is active; wait a few minutes before \
+             announcing this catalog again"
+        }
+        503 => "the bridge engine is not running; start the bridge (not --api-only) to announce",
+        _ => "the bridge returned an unexpected error",
+    };
+    if detail.is_empty() {
+        anyhow::anyhow!(
+            "catalog {action} failed with HTTP {}: {hint}",
+            response.status
+        )
+    } else {
+        anyhow::anyhow!(
+            "catalog {action} failed with HTTP {}: {hint}\nbridge said: {detail}",
+            response.status
+        )
+    }
+}
+
+fn catalog_status_ok(action: &str, response: &HttpResponse, token: &str) -> Result<()> {
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err(catalog_status_error(action, response, token))
+    }
+}
+
+/// The `entries` array from a catalog GET body, with a clear message when the shape is missing.
+fn catalog_entries(value: &Value) -> Result<Vec<Value>> {
+    value
+        .get("entries")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the bridge catalog response has no entries array; the v0.9 catalog endpoint \
+                 may not be deployed — nothing was changed"
+            )
+        })
+}
+
+/// Replace terminal control characters and bound a hint title before printing it.
+///
+/// Catalog text is untrusted publisher input. The core rejects control/bidi characters in a
+/// canonical document, but a bridge response is still treated as untrusted at the terminal edge.
+fn safe_terminal_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index >= max_chars {
+            out.push('…');
+            break;
+        }
+        if character.is_control() {
+            out.push('?');
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn render_catalog_list(entries: &[Value]) -> Result<String> {
+    if entries.is_empty() {
+        return Ok(
+            "no public site hints in the bridge catalog\n\
+             \x20 Publish an unsigned hint list with: openmesh-cli pages catalog import \
+             <catalog.cbor> --yes\n\
+             \x20 You can still open a site with: openmesh-cli pages browse om://<site-key>/<page>\n"
+                .to_string(),
+        );
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<10}  {:>7}  {:<40}  {:>5}  {:>10}  {:<5}  {}\n",
+        "site key", "version", "title", "pages", "bytes", "fresh", "source"
+    ));
+    for (index, entry) in entries.iter().enumerate() {
+        let site = entry
+            .get("site_key")
+            .or_else(|| entry.get("site"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "catalog entry {index} has no site_key string in the bridge response"
+                )
+            })?;
+        let site = SiteKey::from_hex(site)
+            .with_context(|| format!("catalog entry {index} is not a 64-hex site key"))?;
+        let version = entry.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|title| safe_terminal_text(title, 40))
+            .unwrap_or_else(|| "-".to_string());
+        let pages = entry.get("pages").and_then(Value::as_u64).unwrap_or(0);
+        let bytes = entry.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let fresh = match entry.get("fresh").and_then(Value::as_bool) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        let source = entry
+            .get("source")
+            .and_then(Value::as_str)
+            .map(|source| safe_terminal_text(source, 12))
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "{:<10}  {version:>7}  {title:<40}  {pages:>5}  {:>10}  {fresh:<5}  {source}\n",
+            site.short_hex(),
+            util::format_bytes(bytes as usize)
+        ));
+    }
+    out.push_str(&format!(
+        "\n{} unverified hint(s); a catalog is not a signature — open a site to verify its \
+         manifest\n",
+        entries.len()
+    ));
+    Ok(out)
+}
+
+/// The catalog GET body exactly as the bridge sent it, for `--json`.
+fn catalog_json_text(response: &HttpResponse) -> String {
+    String::from_utf8_lossy(&response.body).into_owned()
+}
+
+async fn pages_catalog_list(cli: &Cli, fresh: bool) -> Result<u8> {
+    let response = catalog_get(cli, fresh).await?;
+    if cli.json {
+        // The endpoint body is emitted unchanged (only a trailing newline is added for shells).
+        let body = catalog_json_text(&response);
+        print!("{body}");
+        if !body.ends_with('\n') {
+            println!();
+        }
+        return Ok(0);
+    }
+    let value: Value = serde_json::from_slice(&response.body)
+        .context("the bridge catalog response is not valid JSON")?;
+    let entries = catalog_entries(&value)?;
+    print!("{}", render_catalog_list(&entries)?);
+    Ok(0)
+}
+
+/// Read one bridge entry as a catalog-document entry, ignoring bridge-only fields
+/// (`source`, `first_seen_ms`, `last_seen_ms`, `fresh`).
+fn catalog_entry_from_value(value: &Value, index: usize) -> Result<CatalogEntry> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("catalog entry {index} is not a JSON object"))?;
+    let string = |key: &str| -> Result<String> {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("catalog entry {index} has no {key} string"))
+    };
+    let number = |key: &str| -> Result<u64> {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("catalog entry {index} has no {key} integer"))
+    };
+    let site = SiteKey::from_hex(&string("site_key")?)
+        .with_context(|| format!("catalog entry {index} site_key is not a 64-hex site key"))?;
+    let pages = u32::try_from(number("pages")?)
+        .with_context(|| format!("catalog entry {index} pages does not fit in 32 bits"))?;
+    let bytes = u32::try_from(number("bytes")?)
+        .with_context(|| format!("catalog entry {index} bytes does not fit in 32 bits"))?;
+    let channel = match object.get("channel").and_then(Value::as_str) {
+        Some(hex) => {
+            let raw = hex_decode(hex)
+                .with_context(|| format!("catalog entry {index} channel is not hexadecimal"))?;
+            let raw: [u8; 8] = raw.try_into().map_err(|_| {
+                anyhow::anyhow!("catalog entry {index} channel must be 8 bytes (16 hex characters)")
+            })?;
+            Some(ChannelHint::from_bytes(raw))
+        }
+        None => None,
+    };
+    Ok(CatalogEntry {
+        site,
+        version: number("version")?,
+        title: string("title")?,
+        pages,
+        bytes,
+        updated_ms: number("updated_ms")?,
+        expires_ms: match object.get("expires_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                anyhow::anyhow!("catalog entry {index} expires_ms must be a non-negative integer")
+            })?),
+        },
+        channel,
+        description: match object.get("description") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("catalog entry {index} description must be a string")
+                    })?
+                    .to_owned(),
+            ),
+        },
+    })
+}
+
+async fn pages_catalog_export(cli: &Cli, out: &Path) -> Result<u8> {
+    if out.exists() {
+        bail!(
+            "{}: refusing to overwrite an existing file; choose a new path (export never \
+             replaces a file it did not create)",
+            out.display()
+        );
+    }
+    let response = catalog_get(cli, true).await?;
+    let value: Value = serde_json::from_slice(&response.body)
+        .context("the bridge catalog response is not valid JSON")?;
+    let entries = catalog_entries(&value)?;
+    if entries.is_empty() {
+        bail!(
+            "the bridge catalog has no fresh hints to export; `pages catalog list` shows the \
+             current hints (including stale ones), and an empty export is not an error"
+        );
+    }
+    if entries.len() > catalog_limits::MAX_CATALOG_ENTRIES {
+        bail!(
+            "the bridge tracks {} fresh hints but one v1 catalog document carries at most {}; \
+             export cannot represent them all and does not truncate silently",
+            entries.len(),
+            catalog_limits::MAX_CATALOG_ENTRIES
+        );
+    }
+    let mut document_entries = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        document_entries.push(catalog_entry_from_value(entry, index)?);
+    }
+    let document = CatalogDocument::new(document_entries).with_context(|| {
+        "the bridge catalog cannot be represented as a valid v1 catalog document (entries, text \
+         safety or limits); nothing was written"
+    })?;
+    let bytes = document.canonical_bytes()?;
+    let id = document.id()?;
+    std::fs::write(out, &bytes)
+        .with_context(|| format!("writing canonical catalog CBOR to {}", out.display()))?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "out": out.display().to_string(),
+                "format": "canonical-cbor page-catalog v1",
+                "mime": MIME_PAGE_CATALOG_CBOR,
+                "entries": document.entries.len(),
+                "bytes": bytes.len(),
+                "id": id.to_hex(),
+                "unsigned": true,
+            }))?
+        );
+    } else {
+        println!(
+            "# wrote {}: v1 catalog document, {} fresh hint(s), {}, id {}",
+            out.display(),
+            document.entries.len(),
+            util::format_bytes(bytes.len()),
+            id.to_hex()
+        );
+        println!(
+            "# format: canonical CBOR ({MIME_PAGE_CATALOG_CBOR}); rebuilt from the bridge's \
+             fresh hint listing."
+        );
+        println!(
+            "# This file is UNSIGNED hint metadata: it contains no signature and proves nothing \
+             about a site."
+        );
+        println!(
+            "# Opening a site verifies its signed manifest; hints are never authority. Announce \
+             with: pages catalog import {} --yes",
+            out.display()
+        );
+    }
+    Ok(0)
+}
+
+async fn pages_catalog_import(cli: &Cli, path: &Path, yes: bool) -> Result<u8> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading catalog {}", path.display()))?;
+    let document = CatalogDocument::decode(&bytes).with_context(|| {
+        format!(
+            "{}: not a valid v1 canonical-CBOR catalog (max {} B, {} entries, unique sorted site \
+             keys, safe text); nothing was announced",
+            path.display(),
+            catalog_limits::MAX_CATALOG_BYTES,
+            catalog_limits::MAX_CATALOG_ENTRIES
+        )
+    })?;
+    let canonical = document.canonical_bytes()?;
+    let id = document.id()?;
+    let now = now_ms();
+    let total = document.entries.len();
+    let fresh = document
+        .fresh_entries(now, catalog_limits::DEFAULT_MAX_AGE_MS)
+        .len();
+    let expired = document
+        .entries
+        .iter()
+        .filter(|entry| entry.is_expired(now))
+        .count();
+    if !cli.json {
+        println!(
+            "catalog: {} (v1, {total} hint(s), {}, id {})",
+            path.display(),
+            util::format_bytes(bytes.len()),
+            id.to_hex()
+        );
+        println!(
+            "freshness: {fresh}/{total} within the {}-day window, {expired} expired at the \
+             receiving clock (expiry/freshness are display hints, never authority)",
+            catalog_limits::DEFAULT_MAX_AGE_MS / (24 * 60 * 60 * 1_000)
+        );
+        if canonical != bytes {
+            println!(
+                "note: the file is valid but not canonical; announcing its {} B canonical form",
+                canonical.len()
+            );
+        }
+        if fresh == 0 {
+            println!(
+                "warning: no hint is within the freshness window; recipients may filter the \
+                 whole announce"
+            );
+        }
+    }
+    if !yes {
+        confirm_action(&format!(
+            "Announce {total} unverified site hint(s) from {} on the Public Mesh? This publishes \
+             the hint list, not the sites.",
+            path.display()
+        ))?;
+    }
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let request = json!({
+        "confirm": true,
+        "catalog": base64_encode(&canonical),
+    });
+    let encoded = serde_json::to_vec(&request).context("encoding the catalog announce request")?;
+    let headers = [("X-OpenMesh-Client", "cli"), ("X-OpenMesh-Confirm", "true")];
+    let response = http_request(
+        "POST",
+        &base,
+        "/api/pages/catalog/announce",
+        &token,
+        Some("application/json"),
+        &headers,
+        &encoded,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "cannot reach the bridge catalog announce endpoint at {base}; nothing was published"
+        )
+    })?;
+    if !(200..300).contains(&response.status) {
+        return Err(catalog_status_error("announce", &response, &token));
+    }
+    let value = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    let local_id = id.to_hex();
+    let announced_id = value.get("id").and_then(Value::as_str).unwrap_or(&local_id);
+    let announced_entries = value
+        .get("entries")
+        .and_then(Value::as_u64)
+        .unwrap_or(total as u64);
+    println!("announced catalog {announced_id}: {announced_entries} entries");
+    match value.get("published").and_then(Value::as_bool) {
+        Some(true) => println!(
+            "published: true (unsigned Public Mesh hints; each site still verifies its signed \
+             manifest)"
+        ),
+        Some(false) => println!("published: false (the bridge did not publish the catalog)"),
+        None => println!("published: the bridge response did not report it"),
+    }
+    Ok(0)
+}
+
+async fn pages_catalog_clear(cli: &Cli, yes: bool) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    if !yes {
+        confirm_action(
+            "Delete every catalog hint tracked by the bridge? Sites and cached pages are not \
+             affected.",
+        )?;
+    }
+    let response = http_request(
+        "DELETE",
+        &api_base(cli),
+        "/api/pages/catalog?confirm=true",
+        &token,
+        Some("application/json"),
+        &[("X-OpenMesh-Client", "cli"), ("X-OpenMesh-Confirm", "true")],
+        br#"{"confirm":true}"#,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "cannot reach the bridge catalog endpoint at {}; nothing was cleared",
+            api_base(cli)
+        )
+    })?;
+    if !(200..300).contains(&response.status) {
+        return Err(catalog_status_error("clear", &response, &token));
+    }
+    let value = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(0);
+    }
+    match value.get("cleared").and_then(Value::as_u64) {
+        Some(cleared) => {
+            println!("cleared {cleared} catalog hint(s); sites and cached pages were not touched")
+        }
+        None => println!(
+            "catalog cleared; the bridge response did not report a count (sites and cached pages \
+             were not touched)"
+        ),
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Authoring preview server (`pages serve`) — local, loopback-only, unsigned.
+//
+// The preview is built entirely from the local authoring directory: `site.json` plus the page
+// JSON files, packed into canonical page CBOR exactly like `pages pack` but with no signing key.
+// It never contacts a bridge, never serves a seed, and never writes anything. HTML escapes every
+// page/descriptor string, renders links as text unless they are same-site, and the response CSP
+// forbids scripts, stylesheets, images and every remote fetch.
+// ---------------------------------------------------------------------------------------------
+
+struct PreviewPage {
+    path: String,
+    title: String,
+    block: BlockId,
+    size: usize,
+    html: String,
+    json: Vec<u8>,
+}
+
+struct PreviewSite {
+    pages: Vec<PreviewPage>,
+    page_map: BTreeMap<String, usize>,
+    index_html: String,
+    site_json: Vec<u8>,
+    manifest_json: Vec<u8>,
+    profile: String,
+    region: String,
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+fn preview_styles() -> &'static str {
+    "<style>\
+     :root{color-scheme:light dark}\
+     body{font:16px/1.55 system-ui,-apple-system,sans-serif;max-width:44rem;margin:2rem auto;\
+     padding:0 1rem}\
+     header{display:flex;flex-wrap:wrap;gap:.75rem;justify-content:space-between;\
+     border-bottom:1px solid #8884;padding-bottom:.5rem;margin-bottom:1.25rem}\
+     header .note{color:#777}\
+     h1,h2,h3,h4{line-height:1.2}\
+     .path,.size,.target{color:#777;font-size:.9em}\
+     ul.pages{padding-left:1.2rem}\
+     li{margin:.35rem 0}\
+     blockquote{border-left:3px solid #8886;margin:1rem 0;padding:.1rem 1rem;color:#555}\
+     blockquote footer{font-size:.9em}\
+     pre{background:#8881;padding:.75rem;overflow-x:auto;border-radius:6px}\
+     code{font-family:ui-monospace,SFMono-Regular,monospace}\
+     table{border-collapse:collapse;margin:1rem 0}\
+     th,td{border:1px solid #8886;padding:.35rem .6rem;text-align:left}\
+     .callout{border:1px solid #8886;border-left:4px solid #888;border-radius:6px;\
+     padding:.5rem .9rem;margin:1rem 0}\
+     .callout.warning{border-left-color:#b26b00}\
+     .callout.tip{border-left-color:#2e7d32}\
+     .image{font-style:italic;color:#666}\
+     hr{border:0;border-top:1px solid #8886;margin:1.5rem 0}\
+     </style>"
+}
+
+fn render_block_html(block: &Block) -> String {
+    match block {
+        Block::Heading { level, text } => {
+            let level = (*level).clamp(1, 6);
+            format!("<h{level}>{}</h{level}>\n", escape_html(text))
+        }
+        Block::Paragraph { text } => format!("<p>{}</p>\n", escape_html(text)),
+        Block::List { variant, items } => {
+            let tag = match variant {
+                openmesh_core::pages::ListVariant::Bullet => "ul",
+                openmesh_core::pages::ListVariant::Number => "ol",
+            };
+            let mut out = format!("<{tag}>\n");
+            for item in items {
+                out.push_str(&format!("<li>{}</li>\n", escape_html(item)));
+            }
+            out.push_str(&format!("</{tag}>\n"));
+            out
+        }
+        Block::Quote { text, attribution } => {
+            let mut out = format!("<blockquote><p>{}</p>", escape_html(text));
+            if let Some(attribution) = attribution {
+                out.push_str(&format!("<footer>— {}</footer>", escape_html(attribution)));
+            }
+            out.push_str("</blockquote>\n");
+            out
+        }
+        Block::Code { text, lang } => {
+            let class = lang
+                .as_deref()
+                .map(|lang| format!(" class=\"language-{}\"", escape_html(lang)))
+                .unwrap_or_default();
+            format!("<pre><code{class}>{}</code></pre>\n", escape_html(text))
+        }
+        Block::Table { columns, rows } => {
+            let mut out = String::from("<table>\n<thead><tr>");
+            for column in columns {
+                out.push_str(&format!("<th>{}</th>", escape_html(column)));
+            }
+            out.push_str("</tr></thead>\n<tbody>\n");
+            for row in rows {
+                out.push_str("<tr>");
+                for cell in row {
+                    out.push_str(&format!("<td>{}</td>", escape_html(cell)));
+                }
+                out.push_str("</tr>\n");
+            }
+            out.push_str("</tbody>\n</table>\n");
+            out
+        }
+        Block::Image {
+            block,
+            alt,
+            caption,
+        } => {
+            let short_id = &block.to_hex()[..8];
+            let mut out = format!(
+                "<figure class=\"image\"><p>[image: {}] <code>{short_id}…</code></p>",
+                escape_html(alt)
+            );
+            if let Some(caption) = caption {
+                out.push_str(&format!(
+                    "<figcaption>{}</figcaption>",
+                    escape_html(caption)
+                ));
+            }
+            out.push_str("</figure>\n");
+            out
+        }
+        Block::Link { text, to } => {
+            let label = escape_html(text);
+            match parse_link_target(to) {
+                Ok(LinkTarget::Page(path)) => {
+                    format!(
+                        "<p><a href=\"/{}\">{label}</a></p>\n",
+                        escape_html(path.as_str())
+                    )
+                }
+                Ok(LinkTarget::Site(address)) => format!(
+                    "<p>{label} <span class=\"target\">{}</span></p>\n",
+                    escape_html(&address.to_canonical())
+                ),
+                Err(_) => format!("<p>{label}</p>\n"),
+            }
+        }
+        Block::Divider => "<hr>\n".to_string(),
+        Block::Callout {
+            variant,
+            title,
+            text,
+        } => {
+            let class = match variant {
+                openmesh_core::pages::CalloutVariant::Info => "info",
+                openmesh_core::pages::CalloutVariant::Tip => "tip",
+                openmesh_core::pages::CalloutVariant::Warning => "warning",
+            };
+            let mut out = format!("<aside class=\"callout {class}\">");
+            if let Some(title) = title {
+                out.push_str(&format!("<h3>{}</h3>", escape_html(title)));
+            }
+            out.push_str(&format!("<p>{}</p></aside>\n", escape_html(text)));
+            out
+        }
+        Block::Unsupported => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preview_page(
+    page: &Page,
+    page_title: &str,
+    site_title: &str,
+    index: &str,
+    site_key: Option<&SiteKey>,
+    version: u64,
+    page_count: usize,
+) -> String {
+    let mut content = String::new();
+    for block in &page.blocks {
+        content.push_str(&render_block_html(block));
+    }
+    let key_line = match site_key {
+        Some(key) => format!("site <code>{}</code>", escape_html(&key.to_hex())),
+        None => "no site key configured (preview only)".to_string(),
+    };
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>{title} — {site}</title>\n{styles}\n</head>\n<body>\n\
+         <header><a href=\"/\">← All pages</a><span class=\"note\">authoring preview — unsigned, \
+         loopback only</span></header>\n\
+         <main>\n<article>\n<h1>{title}</h1>\n{content}</article>\n</main>\n\
+         <footer><p class=\"note\">v{version} · {key_line} · index '{index}' · {page_count} \
+         page(s) · no scripts or remote assets</p></footer>\n</body>\n</html>\n",
+        title = escape_html(page_title),
+        site = escape_html(site_title),
+        styles = preview_styles(),
+        index = escape_html(index),
+    )
+}
+
+fn render_preview_index(
+    site_title: &str,
+    site_key: Option<&SiteKey>,
+    version: u64,
+    pages: &[PreviewPage],
+) -> String {
+    let key_line = match site_key {
+        Some(key) => format!("site <code>{}</code>", escape_html(&key.to_hex())),
+        None => "no site key configured (preview only)".to_string(),
+    };
+    let mut list = String::from("<ul class=\"pages\">\n");
+    for page in pages {
+        list.push_str(&format!(
+            "<li><a href=\"/{}\">{}</a> <span class=\"path\">/{}</span> \
+             <span class=\"size\">{}</span></li>\n",
+            escape_html(&page.path),
+            escape_html(&page.title),
+            escape_html(&page.path),
+            util::format_bytes(page.size)
+        ));
+    }
+    list.push_str("</ul>\n");
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>{site} — authoring preview</title>\n{styles}\n</head>\n<body>\n\
+         <header><strong>Authoring preview</strong><span class=\"note\">unsigned, loopback \
+         only</span></header>\n\
+         <main>\n<h1>{site}</h1>\n<p>v{version} · {key_line} · {} page(s)</p>\n{list}</main>\n\
+         <footer><p class=\"note\">Local preview only: no bridge, no signing and no scripts or \
+         remote assets.</p></footer>\n</body>\n</html>\n",
+        pages.len(),
+        site = escape_html(site_title),
+        styles = preview_styles(),
+    )
+}
+
+fn load_preview_site(dir: &Path, profile: &str, region: &str) -> Result<PreviewSite> {
+    let (profile_ref, region_ref) = page_profile(profile, region)?;
+    let cap = util::max_attachment_bytes(profile_ref, region_ref);
+    let built = build_site_from_descriptor(dir, None, None, cap)
+        .with_context(|| format!("{}: cannot build the authoring preview", dir.display()))?;
+    if built.pages.is_empty() {
+        bail!("{}: site.json lists no pages to preview", dir.display());
+    }
+    let site_title = built
+        .pages
+        .iter()
+        .find(|page| page.path == built.descriptor.index)
+        .map(|page| page.title.clone())
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "OpenWeb site".to_string());
+    let (site_key, key_kind) = if built.descriptor.test_key.is_some() {
+        (Some(built.manifest.site), "test-only")
+    } else {
+        (None, "not-configured")
+    };
+
+    let mut pages = Vec::with_capacity(built.pages.len());
+    let mut page_map = BTreeMap::new();
+    for (index, page) in built.pages.iter().enumerate() {
+        let document = Page::from_cbor(&page.bytes).with_context(|| {
+            format!(
+                "{}: packed page '{}' is not canonical-CBOR OMPage",
+                page.source.display(),
+                page.path
+            )
+        })?;
+        let html = render_preview_page(
+            &document,
+            &page.title,
+            &site_title,
+            &built.descriptor.index,
+            site_key.as_ref(),
+            built.manifest.version,
+            built.pages.len(),
+        );
+        let json = serde_json::to_vec_pretty(&document)
+            .with_context(|| format!("rendering page '{}' as JSON", page.path))?;
+        page_map.insert(page.path.clone(), index);
+        pages.push(PreviewPage {
+            path: page.path.clone(),
+            title: page.title.clone(),
+            block: page.block,
+            size: page.bytes.len(),
+            html,
+            json,
+        });
+    }
+
+    let page_entries = pages
+        .iter()
+        .map(|page| {
+            json!({
+                "path": page.path,
+                "title": page.title,
+                "block": page.block.to_hex(),
+                "bytes": page.size,
+            })
+        })
+        .collect::<Vec<_>>();
+    let asset_entries = built
+        .assets
+        .iter()
+        .map(|asset| {
+            json!({
+                "block": asset.block.to_hex(),
+                "mime": asset.mime,
+                "bytes": asset.bytes.len(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let site_json = serde_json::to_vec_pretty(&json!({
+        "format": "openmesh-cli authoring preview v1",
+        "preview": true,
+        "unsigned": true,
+        "note": "Local authoring preview. No signing key, seed or signature is included; a \
+                 published site is still verified through its signed manifest.",
+        "site": {
+            "key": site_key.map(|key| key.to_hex()),
+            "key_kind": key_kind,
+            "version": built.manifest.version,
+            "updated_ms": built.manifest.updated_ms,
+            "index": &built.descriptor.index,
+            "channel": built.descriptor.channel.map(|bytes| hex_encode(&bytes)),
+        },
+        "pages": page_entries,
+        "assets": asset_entries,
+    }))
+    .context("rendering the preview descriptor JSON")?;
+    let manifest_json = serde_json::to_vec_pretty(&json!({
+        "preview": true,
+        "note": "Unsigned authoring manifest body. This preview does not publish or sign; \
+                 `pages pack`/`pages publish` use the bridge authoring key.",
+        "manifest": &built.manifest,
+    }))
+    .context("rendering the preview manifest JSON")?;
+    let index_html = render_preview_index(
+        &site_title,
+        site_key.as_ref(),
+        built.manifest.version,
+        &pages,
+    );
+
+    Ok(PreviewSite {
+        pages,
+        page_map,
+        index_html,
+        site_json,
+        manifest_json,
+        profile: profile.to_string(),
+        region: region.to_string(),
+    })
+}
+
+struct PreviewResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    allow: Option<&'static str>,
+}
+
+impl PreviewResponse {
+    fn html(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into_bytes(),
+            allow: None,
+        }
+    }
+
+    fn json(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body,
+            allow: None,
+        }
+    }
+
+    fn text(status: u16, body: &'static str) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: body.as_bytes().to_vec(),
+            allow: None,
+        }
+    }
+
+    fn method_not_allowed() -> Self {
+        Self {
+            allow: Some("GET, HEAD"),
+            ..Self::text(
+                405,
+                "method not allowed; this preview serves GET and HEAD only\n",
+            )
+        }
+    }
+}
+
+fn preview_lookup(site: &PreviewSite, target: &str) -> PreviewResponse {
+    if !target.starts_with('/') {
+        return PreviewResponse::text(400, "bad request: the request target must start with /\n");
+    }
+    // Percent-decoding is deliberately unsupported: routes are exact page paths, so an encoded
+    // traversal attempt can only fail closed instead of being decoded into something else.
+    if target.contains('%') {
+        return PreviewResponse::text(404, "not found\n");
+    }
+    match target {
+        "/" => return PreviewResponse::html(200, site.index_html.clone()),
+        "/site.json" => return PreviewResponse::json(200, site.site_json.clone()),
+        "/manifest.json" => return PreviewResponse::json(200, site.manifest_json.clone()),
+        _ => {}
+    }
+    let path = &target[1..];
+    if let Some(index) = site.page_map.get(path) {
+        return PreviewResponse::html(200, site.pages[*index].html.clone());
+    }
+    if let Some(stem) = path.strip_suffix(".json")
+        && let Some(index) = site.page_map.get(stem)
+    {
+        return PreviewResponse::json(200, site.pages[*index].json.clone());
+    }
+    PreviewResponse::text(404, "not found: no such preview page\n")
+}
+
+async fn read_preview_request(socket: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(1_024);
+    let mut chunk = [0u8; 4_096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out reading the preview request"))??;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > 16 * 1_024 {
+            bail!("preview request head is too large");
+        }
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buffer)
+}
+
+async fn write_preview_response(
+    socket: &mut TcpStream,
+    response: &PreviewResponse,
+    head_only: bool,
+) -> Result<()> {
+    let reason = match response.status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; \
+         form-action 'none'\r\n",
+        response.status,
+        response.content_type,
+        response.body.len()
+    );
+    if let Some(allow) = response.allow {
+        head.push_str(&format!("Allow: {allow}\r\n"));
+    }
+    head.push_str("\r\n");
+    socket.write_all(head.as_bytes()).await?;
+    if !head_only {
+        socket.write_all(&response.body).await?;
+    }
+    socket.flush().await?;
+    let _ = socket.shutdown().await;
+    Ok(())
+}
+
+async fn handle_preview_connection(mut socket: TcpStream, site: Arc<PreviewSite>) {
+    let request = match read_preview_request(&mut socket).await {
+        Ok(request) => request,
+        Err(_) => {
+            let _ = write_preview_response(
+                &mut socket,
+                &PreviewResponse::text(400, "bad request\n"),
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&request);
+    let Some(request_line) = head.lines().next() else {
+        let _ = write_preview_response(
+            &mut socket,
+            &PreviewResponse::text(400, "bad request\n"),
+            false,
+        )
+        .await;
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    let head_only = method == "HEAD";
+    let response = if !matches!(method, "GET" | "HEAD") {
+        PreviewResponse::method_not_allowed()
+    } else {
+        let target = target.split(['?', '#']).next().unwrap_or_default();
+        preview_lookup(&site, target)
+    };
+    let _ = write_preview_response(&mut socket, &response, head_only).await;
+}
+
+async fn serve_preview(listener: TcpListener, site: Arc<PreviewSite>) -> Result<()> {
+    loop {
+        let (socket, _) = listener
+            .accept()
+            .await
+            .context("accepting a preview connection")?;
+        let site = Arc::clone(&site);
+        tokio::spawn(async move {
+            handle_preview_connection(socket, site).await;
+        });
+    }
+}
+
+async fn pages_serve(site_dir: &Path, port: u16, profile: &str, region: &str) -> Result<u8> {
+    let site = Arc::new(load_preview_site(site_dir, profile, region)?);
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| {
+            format!(
+                "cannot bind the authoring preview to 127.0.0.1:{port}; is another process using \
+                 that port? This server is loopback-only by design"
+            )
+        })?;
+    let address = listener
+        .local_addr()
+        .context("reading the preview listener address")?;
+    println!(
+        "authoring preview: http://{address}/ ({} page(s), profile {}/{}, loopback only)",
+        site.pages.len(),
+        site.profile,
+        site.region
+    );
+    println!(
+        "unsigned local preview: no bridge, no signing, no scripts or remote assets; Ctrl-C to \
+         stop"
+    );
+    tokio::select! {
+        served = serve_preview(listener, Arc::clone(&site)) => served?,
+        signal = tokio::signal::ctrl_c() => {
+            signal.context("waiting for Ctrl-C")?;
+            println!("\nauthoring preview stopped");
         }
     }
     Ok(0)
@@ -8168,5 +9663,645 @@ mod tests {
             )),
             "{second}"
         );
+    }
+    // --- v0.9 site catalog and authoring preview --------------------------------------------
+
+    fn fixture_catalog() -> PathBuf {
+        repo_root().join("content/pages/fixtures/catalog/catalog.cbor")
+    }
+
+    fn fixture_catalog_expected() -> Value {
+        serde_json::from_slice(
+            &std::fs::read(repo_root().join("content/pages/fixtures/catalog/expected.json"))
+                .expect("catalog expected.json"),
+        )
+        .expect("catalog expected JSON")
+    }
+
+    /// The bridge's catalog GET shape, built from the checked-in fixture entries.
+    fn bridge_catalog_body() -> String {
+        let expected = fixture_catalog_expected();
+        let entries = expected["catalog"]["entries"]
+            .as_array()
+            .expect("catalog entries")
+            .iter()
+            .map(|entry| {
+                let mut object = entry.as_object().expect("entry object").clone();
+                object.insert("site_key".into(), object["site"].clone());
+                object.insert("source".into(), json!("announce"));
+                object.insert("first_seen_ms".into(), json!(1_767_500_000_000u64));
+                object.insert("last_seen_ms".into(), json!(1_767_500_000_000u64));
+                object.insert("fresh".into(), json!(true));
+                Value::Object(object)
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "updated_ms": 1_767_500_000_000u64,
+            "entries": entries,
+        })
+        .to_string()
+    }
+
+    async fn spawn_once_http(
+        status: u16,
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let request = read_http_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            request
+        });
+        (address, handle)
+    }
+
+    fn request_head(request: &[u8]) -> String {
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        String::from_utf8_lossy(&request[..head_end]).into_owned()
+    }
+
+    fn request_body(request: &[u8]) -> Vec<u8> {
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        request[head_end + 4..].to_vec()
+    }
+
+    #[test]
+    fn catalog_list_renders_hints_and_escapes_untrusted_titles() {
+        let entries = json!([
+            {
+                "site_key": fixture_site_key(),
+                "version": 7,
+                "title": "Trail notes <script>alert(1)</script>\u{1b}[31m",
+                "pages": 5,
+                "bytes": 1794,
+                "updated_ms": 1_767_225_600_000u64,
+                "fresh": true,
+                "source": "announce"
+            },
+            {
+                "site_key": "afed2b961a7b8b71e121eb2bff3dcdb02e18638324911000104b6106defaaa64",
+                "version": 3,
+                "title": "Ridge weather",
+                "pages": 3,
+                "bytes": 902,
+                "fresh": false,
+                "source": "manual"
+            }
+        ]);
+        let rendered = render_catalog_list(entries.as_array().expect("entries")).expect("render");
+        assert!(rendered.contains("9f49439e…"), "{rendered}");
+        assert!(rendered.contains("Trail notes"), "{rendered}");
+        assert!(rendered.contains("afed2b96…"), "{rendered}");
+        assert!(rendered.contains("1.8 KiB"), "{rendered}");
+        assert!(rendered.contains("unverified hint(s)"), "{rendered}");
+        assert!(
+            !rendered.contains('\u{1b}'),
+            "terminal escape leaked: {rendered:?}"
+        );
+        let empty = render_catalog_list(&[]).expect("empty render");
+        assert!(empty.contains("no public site hints"), "{empty}");
+        assert!(empty.contains("pages browse"), "{empty}");
+    }
+
+    #[test]
+    fn catalog_errors_are_actionable_and_never_echo_the_token() {
+        let response = |status: u16, body: &str| HttpResponse {
+            status,
+            content_type: "application/json".to_string(),
+            body: body.as_bytes().to_vec(),
+        };
+        let unauthorized = catalog_status_error(
+            "read",
+            &response(401, r#"{"message":"bearer MARKER_TOKEN rejected"}"#),
+            "MARKER_TOKEN",
+        );
+        let unauthorized = format!("{unauthorized:#}");
+        assert!(
+            unauthorized.contains("authentication failed"),
+            "{unauthorized}"
+        );
+        assert!(!unauthorized.contains("MARKER_TOKEN"), "{unauthorized}");
+
+        let missing = catalog_status_error("announce", &response(404, "{}"), "MARKER_TOKEN");
+        assert!(
+            format!("{missing:#}").contains("no v0.9 catalog REST endpoint"),
+            "{missing:#}"
+        );
+        let limited = catalog_status_error("announce", &response(429, "{}"), "MARKER_TOKEN");
+        assert!(format!("{limited:#}").contains("rate limit"), "{limited:#}");
+        assert!(catalog_status_ok("read", &response(200, "{}"), "x").is_ok());
+    }
+
+    #[test]
+    fn catalog_json_mode_keeps_the_endpoint_body_unchanged() {
+        let body = br#"{ "entries" : [], "updated_ms" : 0 }"#;
+        let response = HttpResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: body.to_vec(),
+        };
+        assert_eq!(catalog_json_text(&response), String::from_utf8_lossy(body));
+    }
+
+    #[tokio::test]
+    async fn catalog_list_reads_with_auth_and_never_changes_anything() {
+        let body = bridge_catalog_body();
+        let (address, server) = spawn_once_http(200, body.clone()).await;
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "catalog",
+            "list",
+        ]);
+        assert_eq!(pages_catalog_list(&cli, false).await.expect("list"), 0);
+        let request = server.await.expect("server");
+        let head = request_head(&request);
+        assert!(
+            head.starts_with("GET /api/pages/catalog?limit=50 HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{head}"
+        );
+        assert!(head.contains("X-OpenMesh-Client: cli"), "{head}");
+        assert!(request_body(&request).is_empty());
+
+        // The `--fresh` filter uses the documented query and still only reads.
+        let (address, server) = spawn_once_http(200, body).await;
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "catalog",
+            "list",
+            "--fresh",
+        ]);
+        assert_eq!(pages_catalog_list(&cli, true).await.expect("fresh list"), 0);
+        let request = server.await.expect("server");
+        assert!(
+            request_head(&request).starts_with("GET /api/pages/catalog?fresh=1&limit=50 HTTP/1.1"),
+            "{}",
+            request_head(&request)
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_export_rebuilds_the_fixture_canonical_cbor() {
+        let dir = TempDir::new("catalog-export");
+        let out = dir.join("export.cbor");
+        let (address, server) = spawn_once_http(200, bridge_catalog_body()).await;
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "catalog",
+            "export",
+            "--out",
+            out.to_str().expect("out path"),
+        ]);
+        assert_eq!(pages_catalog_export(&cli, &out).await.expect("export"), 0);
+        let request = server.await.expect("server");
+        assert!(
+            request_head(&request).starts_with("GET /api/pages/catalog?fresh=1&limit=50 HTTP/1.1"),
+            "{}",
+            request_head(&request)
+        );
+        let expected = std::fs::read(fixture_catalog()).expect("fixture catalog");
+        let written = std::fs::read(&out).expect("exported catalog");
+        assert_eq!(
+            written, expected,
+            "export must reproduce canonical fixture bytes"
+        );
+        let document = CatalogDocument::decode(&written).expect("export decodes");
+        assert_eq!(document.entries.len(), 3);
+        assert_eq!(document.size().expect("size"), expected.len());
+
+        // Export never overwrites an existing file.
+        let error = pages_catalog_export(&cli, &out)
+            .await
+            .expect_err("must refuse overwrite");
+        assert!(
+            format!("{error:#}").contains("refusing to overwrite"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_import_validates_and_announces_canonical_bytes() {
+        let (address, server) = spawn_once_http(
+            202,
+            json!({
+                "id": "4b577ad6fa3aed883e7a75337d7c68f746ce4f0eabdf5456d2ddcb15a916035d",
+                "entries": 3,
+                "published": true,
+            })
+            .to_string(),
+        )
+        .await;
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "catalog",
+            "import",
+            fixture_catalog().to_str().expect("catalog path"),
+            "--yes",
+        ]);
+        assert_eq!(
+            pages_catalog_import(&cli, &fixture_catalog(), true)
+                .await
+                .expect("import"),
+            0
+        );
+        let request = server.await.expect("server");
+        let head = request_head(&request);
+        assert!(
+            head.starts_with("POST /api/pages/catalog/announce HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{head}"
+        );
+        assert!(head.contains("X-OpenMesh-Confirm: true"), "{head}");
+        assert!(head.contains("X-OpenMesh-Client: cli"), "{head}");
+        assert!(head.contains("Content-Type: application/json"), "{head}");
+        let body: Value = serde_json::from_slice(&request_body(&request)).expect("announce JSON");
+        assert_eq!(body["confirm"], json!(true));
+        let encoded = body["catalog"].as_str().expect("catalog base64");
+        assert_eq!(
+            base64_decode(encoded).expect("catalog bytes"),
+            std::fs::read(fixture_catalog()).expect("fixture")
+        );
+        assert!(
+            !request_body(&request)
+                .windows(12)
+                .any(|w| w == b"MARKER_TOKEN")
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_import_refuses_invalid_cbor_before_any_network_call() {
+        let dir = TempDir::new("catalog-invalid");
+        let path = dir.join("bad.cbor");
+        std::fs::write(&path, b"not a catalog").expect("write bad catalog");
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "pages",
+            "catalog",
+            "import",
+            path.to_str().expect("bad catalog path"),
+            "--yes",
+        ]);
+        let error = pages_catalog_import(&cli, &path, true)
+            .await
+            .expect_err("invalid catalog must fail");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("not a valid v1 canonical-CBOR catalog"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was announced"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn catalog_clear_deletes_with_confirm_and_reports_the_count() {
+        let (address, server) = spawn_once_http(200, json!({"cleared": 2}).to_string()).await;
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "catalog",
+            "clear",
+            "--yes",
+        ]);
+        assert_eq!(pages_catalog_clear(&cli, true).await.expect("clear"), 0);
+        let request = server.await.expect("server");
+        let head = request_head(&request);
+        assert!(
+            head.starts_with("DELETE /api/pages/catalog?confirm=true HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{head}"
+        );
+        assert!(head.contains("X-OpenMesh-Confirm: true"), "{head}");
+        assert!(head.contains("X-OpenMesh-Client: cli"), "{head}");
+        let body: Value = serde_json::from_slice(&request_body(&request)).expect("clear JSON");
+        assert_eq!(body["confirm"], json!(true));
+    }
+
+    #[test]
+    fn catalog_cross_check_reports_stale_and_expired_hints_as_hints_only() {
+        let catalog = fixture_catalog();
+        let bytes = std::fs::read(&catalog).expect("catalog");
+        let document = CatalogDocument::decode(&bytes).expect("catalog decode");
+        let check = load_site_check(&fixture_site()).expect("site check");
+        assert_eq!(check.site.to_hex(), fixture_site_key());
+        assert_eq!(check.version, 7);
+        assert_eq!(check.pages, 5);
+        assert_eq!(check.bytes, 1794);
+
+        // Eight days after the author timestamp the checked-in hint is outside the 7-day window.
+        let warnings = catalog_hint_warnings(&document, &check, 1_767_225_600_000 + 8 * 86_400_000)
+            .expect("warnings");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("freshness window")),
+            "{warnings:?}"
+        );
+
+        // A lower hint version is reported as stale, never accepted as authority.
+        let mut stale = document.clone();
+        stale.entries.retain(|entry| entry.site == check.site);
+        stale.entries[0].version = 6;
+        let warnings = catalog_hint_warnings(&stale, &check, 1_767_225_600_000).expect("warnings");
+        assert!(
+            warnings.iter().any(|warning| warning.contains("stale")),
+            "{warnings:?}"
+        );
+
+        // The full `pages validate --catalog` path succeeds: stale/expired hints are warnings.
+        assert_eq!(
+            pages_validate_with_catalog(&fixture_site(), None, "EU868", None, Some(&catalog))
+                .expect("validate with catalog"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_cross_check_accepts_a_packed_bundle_and_refuses_a_delta() {
+        let dir = TempDir::new("catalog-bundle");
+        let bundle = dir.join("site.ompb");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &fixture_site(), &bundle, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack fixture");
+        let check = load_site_check(&bundle).expect("bundle site check");
+        assert_eq!(check.site.to_hex(), fixture_site_key());
+        assert_eq!(check.version, 7);
+        assert_eq!(
+            pages_validate_with_catalog(&bundle, None, "EU868", None, Some(&fixture_catalog()))
+                .expect("bundle catalog cross-check"),
+            0
+        );
+
+        // A page delta has no independent site identity, so --catalog refuses it clearly.
+        let error = load_site_check(&fixture_delta()).expect_err("delta must be refused");
+        assert!(
+            format!("{error:#}").contains("not a page delta"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn catalog_cross_check_rejects_a_site_the_hint_does_not_name() {
+        let entry = CatalogEntry {
+            site: SiteKey::from_hex(
+                "afed2b961a7b8b71e121eb2bff3dcdb02e18638324911000104b6106defaaa64",
+            )
+            .expect("site two"),
+            version: 3,
+            title: "Ridge weather (TEST)".to_string(),
+            pages: 3,
+            bytes: 902,
+            updated_ms: 1_767_312_000_000,
+            expires_ms: None,
+            channel: None,
+            description: None,
+        };
+        let document = CatalogDocument::new(vec![entry]).expect("catalog");
+        let dir = TempDir::new("catalog-missing-site");
+        let path = dir.join("other.cbor");
+        std::fs::write(&path, document.canonical_bytes().expect("bytes")).expect("write catalog");
+        let error = pages_validate_with_catalog(&fixture_site(), None, "EU868", None, Some(&path))
+            .expect_err("missing hint must fail");
+        let error = format!("{error:#}");
+        assert!(error.contains("no hint for site"), "{error}");
+        assert!(error.contains(&fixture_site_key()), "{error}");
+    }
+
+    async fn preview_request(
+        address: std::net::SocketAddr,
+        method: &str,
+        target: &str,
+    ) -> (String, String) {
+        let mut stream = TcpStream::connect(address).await.expect("connect preview");
+        let request =
+            format!("{method} {target} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response head");
+        (
+            String::from_utf8_lossy(&response[..split]).into_owned(),
+            String::from_utf8_lossy(&response[split + 4..]).into_owned(),
+        )
+    }
+
+    fn preview_status(head: &str) -> u16 {
+        head.lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("status code")
+    }
+
+    fn write_preview_fixture(dir: &TempDir) {
+        std::fs::create_dir_all(dir.join("pages")).expect("pages dir");
+        std::fs::write(
+            dir.join("site.json"),
+            serde_json::to_vec(&json!({
+                "test_key": {
+                    "seed_hex": "5454545454545454545454545454545454545454545454545454545454545454",
+                    "warning": "TEST ONLY: never use for a real site."
+                },
+                "version": 7,
+                "updated_ms": 1_767_225_600_000u64,
+                "index": "index",
+                "pages": [
+                    { "path": "index", "title": "Index <script>alert(1)</script>", "file": "pages/index.json" },
+                    { "path": "evil", "title": "Evil & <b>demo</b>", "file": "pages/evil.json" }
+                ]
+            }))
+            .expect("site json"),
+        )
+        .expect("write site.json");
+        let index = page_json(json!([
+            { "type": "heading", "level": 2, "text": "Index <script>alert(1)</script>" },
+            { "type": "paragraph", "text": "Hello <script>alert(\"x\")</script> & \"quoted\" 'single'" },
+            { "type": "list", "variant": "bullet", "items": ["one <b>", "two & three"] },
+            { "type": "quote", "text": "quote <script>", "attribution": "someone <x>" },
+            { "type": "code", "text": "</code></style><script>alert(1)</script>", "lang": "rust" },
+            { "type": "table", "columns": ["a", "b"], "rows": [["1", "<2>"]] },
+            { "type": "link", "text": "next page", "to": "evil" },
+            { "type": "link", "text": "another site", "to": format!("om://{}/about", fixture_site_key()) },
+            { "type": "divider" },
+            { "type": "callout", "variant": "warning", "title": "Careful <now>", "text": "callout <script>" }
+        ]));
+        std::fs::write(dir.join("pages/index.json"), index).expect("index page");
+        std::fs::write(
+            dir.join("pages/evil.json"),
+            page_json(json!([{
+                "type": "paragraph",
+                "text": "<script>alert(\"boom\")</script> & <img src=\"https://evil.example/x\">"
+            }])),
+        )
+        .expect("evil page");
+    }
+
+    #[tokio::test]
+    async fn pages_serve_previews_pages_without_scripts_or_remote_references() {
+        let dir = TempDir::new("serve");
+        write_preview_fixture(&dir);
+        let site =
+            Arc::new(load_preview_site(&dir.0, "MEDIUM_FAST", "EU868").expect("preview site"));
+        assert_eq!(site.pages.len(), 2);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind preview");
+        let address = listener.local_addr().expect("preview addr");
+        let server = tokio::spawn(serve_preview(listener, Arc::clone(&site)));
+
+        let (head, body) = preview_request(address, "GET", "/").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        assert!(
+            head.contains("Content-Type: text/html; charset=utf-8"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Content-Security-Policy: default-src 'none'"),
+            "{head}"
+        );
+        assert!(body.contains("2 page(s)"), "{body}");
+        assert!(body.contains("href=\"/evil\""), "{body}");
+        assert!(
+            body.contains("Index &lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(!body.contains("<script"), "{body}");
+        assert!(!body.contains("http://"), "{body}");
+        assert!(!body.contains("https://"), "{body}");
+
+        let (head, body) = preview_request(address, "GET", "/index").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        assert!(
+            body.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&amp; &quot;quoted&quot; &#39;single&#39;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&lt;/code&gt;&lt;/style&gt;&lt;script&gt;"),
+            "{body}"
+        );
+        assert!(body.contains("href=\"/evil\""), "{body}");
+        assert!(!body.contains("<script"), "raw script leaked: {body}");
+        assert!(!body.contains("href=\"http"), "remote href leaked: {body}");
+        assert!(!body.contains("src="), "remote asset leaked: {body}");
+        assert!(!body.contains("<img"), "remote asset leaked: {body}");
+        assert!(
+            body.contains("om://"),
+            "site link target should be visible as text: {body}"
+        );
+
+        let (head, body) = preview_request(address, "GET", "/evil").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        assert!(
+            body.contains("&lt;script&gt;alert(&quot;boom&quot;)&lt;/script&gt;"),
+            "{body}"
+        );
+        assert!(
+            body.contains("&lt;img src=&quot;https://evil.example/x&quot;&gt;"),
+            "{body}"
+        );
+        assert!(!body.contains("<script"), "{body}");
+        assert!(!body.contains("<img"), "{body}");
+
+        let (head, body) = preview_request(address, "GET", "/index.json").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        assert!(head.contains("Content-Type: application/json"), "{head}");
+        let value: Value = serde_json::from_str(&body).expect("page JSON");
+        assert_eq!(value["v"], json!(1));
+        assert!(value["blocks"].as_array().expect("blocks").len() >= 8);
+
+        let (head, body) = preview_request(address, "GET", "/site.json").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        let value: Value = serde_json::from_str(&body).expect("site JSON");
+        assert_eq!(value["unsigned"], json!(true));
+        assert_eq!(value["site"]["key_kind"], json!("test-only"));
+        assert_eq!(value["site"]["key"], json!(fixture_site_key()));
+        assert_eq!(value["pages"].as_array().expect("pages").len(), 2);
+        assert!(!body.contains("seed_hex"), "{body}");
+        assert!(!body.contains("545454545454"), "{body}");
+
+        let (head, body) = preview_request(address, "GET", "/manifest.json").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        let value: Value = serde_json::from_str(&body).expect("manifest JSON");
+        assert_eq!(value["preview"], json!(true));
+        assert_eq!(value["manifest"]["version"], json!(7));
+
+        let (head, _) = preview_request(address, "GET", "/missing").await;
+        assert_eq!(preview_status(&head), 404, "{head}");
+        let (head, _) = preview_request(address, "GET", "/../etc/passwd").await;
+        assert_eq!(preview_status(&head), 404, "{head}");
+        let (head, _) = preview_request(address, "GET", "/%2e%2e%2fetc%2fpasswd").await;
+        assert_eq!(preview_status(&head), 404, "{head}");
+
+        let (head, _) = preview_request(address, "POST", "/").await;
+        assert_eq!(preview_status(&head), 405, "{head}");
+        assert!(head.contains("Allow: GET, HEAD"), "{head}");
+
+        let (head, body) = preview_request(address, "HEAD", "/").await;
+        assert_eq!(preview_status(&head), 200, "{head}");
+        assert!(body.is_empty(), "HEAD must not return a body: {body}");
+
+        server.abort();
+        let _ = server.await;
     }
 }
