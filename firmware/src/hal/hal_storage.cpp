@@ -49,6 +49,10 @@ bool HalStorage::remove(const char* name) {
     return InternalFS.remove(name);
 }
 
+bool HalStorage::exists(const char* name) {
+    return mounted_ && InternalFS.exists(name);
+}
+
 #elif defined(ESP32)
 
 bool HalStorage::begin() {
@@ -85,6 +89,10 @@ bool HalStorage::remove(const char* name) {
     return LittleFS.remove(name);
 }
 
+bool HalStorage::exists(const char* name) {
+    return mounted_ && LittleFS.exists(name);
+}
+
 #else
 
 bool HalStorage::begin() {
@@ -97,6 +105,7 @@ bool HalStorage::load(const char*, uint8_t*, size_t, size_t& len) {
 }
 bool HalStorage::save(const char*, const uint8_t*, size_t) { return false; }
 bool HalStorage::remove(const char*) { return false; }
+bool HalStorage::exists(const char*) { return false; }
 
 #endif
 

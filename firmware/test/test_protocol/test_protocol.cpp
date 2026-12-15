@@ -75,7 +75,7 @@ struct RngState {
     uint64_t state = 0x9E3779B97F4A7C15ull;
 };
 
-void testRng(void* ctx, uint8_t* out, size_t len) {
+bool testRng(void* ctx, uint8_t* out, size_t len) {
     RngState* rng = static_cast<RngState*>(ctx);
     for (size_t i = 0; i < len; ++i) {
         rng->state ^= rng->state << 13;
@@ -83,6 +83,41 @@ void testRng(void* ctx, uint8_t* out, size_t len) {
         rng->state ^= rng->state << 17;
         out[i] = (uint8_t)(rng->state >> 24);
     }
+    return true;
+}
+
+// Host-only RNG fault injection (ADR-0017 §2 "Firmware", item 2). The production HAL has no
+// fallback; these modes let the suite prove every security-critical path fails closed.
+enum class RngFaultMode { Good, Fail, AllZero, AllOnes, Ramp };
+
+struct FaultRngState {
+    RngFaultMode mode = RngFaultMode::Good;
+    uint64_t state = 0xC0FFEE123456789ull;
+};
+
+bool faultRng(void* ctx, uint8_t* out, size_t len) {
+    FaultRngState* rng = static_cast<FaultRngState*>(ctx);
+    switch (rng->mode) {
+        case RngFaultMode::Fail: return false;
+        case RngFaultMode::AllZero:
+            std::memset(out, 0, len);
+            return true;
+        case RngFaultMode::AllOnes:
+            std::memset(out, 0xFF, len);
+            return true;
+        case RngFaultMode::Ramp:
+            for (size_t i = 0; i < len; ++i) out[i] = (uint8_t)i;
+            return true;
+        case RngFaultMode::Good:
+        default: break;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        rng->state ^= rng->state << 13;
+        rng->state ^= rng->state >> 7;
+        rng->state ^= rng->state << 17;
+        out[i] = (uint8_t)(rng->state >> 24);
+    }
+    return true;
 }
 
 struct Node {
@@ -101,14 +136,21 @@ Identity makeIdentity(uint8_t seed_byte) {
     return id;
 }
 
-// RAM-only storage backend for config-persistence tests.
+// RAM-only storage backend for config/persistence tests. It supports fault injection so the
+// host suite can simulate an interrupted write (save returns false or stores a truncated
+// prefix) and corrupt-tail recovery without touching real flash.
 class InMemoryStorage : public StorageBackend {
 public:
     bool load(const char* name, uint8_t* out, size_t capacity, size_t& len) override {
         for (const auto& file : files_) {
             if (std::strcmp(file.name, name) != 0) continue;
+            if (fail_next_load_) {
+                fail_next_load_ = false;
+                len = 0;
+                return false;
+            }
             if (file.len > capacity) return false;
-            std::memcpy(out, file.data, file.len);
+            if (!file.data.empty()) std::memcpy(out, file.data.data(), file.len);
             len = file.len;
             return true;
         }
@@ -116,20 +158,39 @@ public:
         return false;
     }
     bool save(const char* name, const uint8_t* data, size_t len) override {
-        if (len > sizeof(File::data)) return false;
+        if (fail_next_save_) {
+            fail_next_save_ = false;
+            return false;
+        }
+        if (truncate_next_save_ != SIZE_MAX) {
+            if (len > truncate_next_save_) len = truncate_next_save_;
+            truncate_next_save_ = SIZE_MAX;
+        }
+        auto after_write = [&](File& file) {
+            file.data.assign(data, data + len);
+            file.len = len;
+            if (corrupt_after_save_ && !file.data.empty()) {
+                corrupt_after_save_ = false;
+                file.data[0] ^= 0xFF;
+            }
+        };
         for (auto& file : files_) {
             if (std::strcmp(file.name, name) == 0) {
-                std::memcpy(file.data, data, len);
-                file.len = len;
+                after_write(file);
                 return true;
             }
         }
         File file;
         std::snprintf(file.name, sizeof(file.name), "%s", name);
-        std::memcpy(file.data, data, len);
-        file.len = len;
+        after_write(file);
         files_.push_back(file);
         return true;
+    }
+    bool exists(const char* name) override {
+        for (const auto& file : files_) {
+            if (std::strcmp(file.name, name) == 0) return true;
+        }
+        return false;
     }
     bool remove(const char* name) override {
         for (size_t i = 0; i < files_.size(); ++i) {
@@ -141,13 +202,54 @@ public:
         return false;
     }
 
+    void failNextSave() { fail_next_save_ = true; }
+    void failNextLoad() { fail_next_load_ = true; }
+    // Saves "successfully" but the next read-back sees a corrupted first byte, exercising the
+    // commit-verification path rather than a plain save failure.
+    void corruptAfterNextSave() { corrupt_after_save_ = true; }
+    void truncateNextSave(size_t bytes) { truncate_next_save_ = bytes; }
+    bool exists(const char* name) const {
+        for (const auto& file : files_) {
+            if (std::strcmp(file.name, name) == 0) return true;
+        }
+        return false;
+    }
+    size_t fileSize(const char* name) const {
+        for (const auto& file : files_) {
+            if (std::strcmp(file.name, name) == 0) return file.len;
+        }
+        return 0;
+    }
+    bool readFile(const char* name, std::vector<uint8_t>& out) const {
+        for (const auto& file : files_) {
+            if (std::strcmp(file.name, name) == 0) {
+                out = file.data;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool corrupt(const char* name, size_t offset, uint8_t value) {
+        for (auto& file : files_) {
+            if (std::strcmp(file.name, name) != 0) continue;
+            if (offset >= file.data.size()) return false;
+            file.data[offset] = value;
+            return true;
+        }
+        return false;
+    }
+
 private:
     struct File {
         char name[64];
-        uint8_t data[4096];
+        std::vector<uint8_t> data;
         size_t len = 0;
     };
     std::vector<File> files_;
+    bool fail_next_save_ = false;
+    bool fail_next_load_ = false;
+    bool corrupt_after_save_ = false;
+    size_t truncate_next_save_ = SIZE_MAX;
 };
 
 EngineConfig defaultEngineConfig(uint8_t seed_byte, bool relay, bool store, bool channels) {
@@ -184,6 +286,17 @@ std::unique_ptr<Node> makeNodeWithConfig(uint8_t seed_byte, const EngineConfig& 
 
 std::unique_ptr<Node> makeNode(uint8_t seed_byte, bool relay, bool store, bool channels = false) {
     return makeNodeWithConfig(seed_byte, defaultEngineConfig(seed_byte, relay, store, channels));
+}
+
+std::unique_ptr<Node> makeNodeWithRng(uint8_t seed_byte, const EngineConfig& config,
+                                      RngFn rng, void* rng_ctx,
+                                      StorageBackend* storage = nullptr) {
+    auto node = std::unique_ptr<Node>(new Node());
+    node->id = makeIdentity(seed_byte);
+    node->engine = new Engine();
+    TEST_ASSERT_TRUE(node->engine->begin(node->id, config, rng, rng_ctx, storage));
+    node->engine->start(1000);
+    return node;
 }
 
 Frame makeSealedDirectFrame(const Identity& from, const PublicIdentity& to, const NodeId& dst,
@@ -1017,6 +1130,438 @@ void test_store_serialization() {
     serialized[20] ^= 0xFF;
     StoreQueue corrupted;
     TEST_ASSERT_TRUE(corrupted.deserialize(serialized.data(), len, 2000));
+}
+
+void test_sequence_slot_persistence() {
+    InMemoryStorage storage;
+    SequenceStore seq;
+    seq.begin(&storage);
+    TEST_ASSERT_TRUE(seq.available());
+    TEST_ASSERT_EQUAL_UINT32(SequenceStore::kInitialEpoch, seq.epoch());
+    TEST_ASSERT_EQUAL_UINT32(1, seq.nextSeq());
+    TEST_ASSERT_TRUE(storage.exists(SequenceStore::kSlotName[0]));
+
+    uint32_t value = 0;
+    TEST_ASSERT_TRUE(seq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(1, value);
+    TEST_ASSERT_EQUAL_UINT32(2, seq.nextSeq());
+    TEST_ASSERT_EQUAL_UINT32(1, seq.activeSlot());  // older (empty) slot was written
+    TEST_ASSERT_TRUE(seq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(2, value);
+    TEST_ASSERT_EQUAL_UINT32(3, seq.nextSeq());
+    TEST_ASSERT_EQUAL_UINT32(0, seq.activeSlot());  // alternates
+
+    // Both records decode with a valid CRC; the active slot is one ahead.
+    std::vector<uint8_t> slot0;
+    std::vector<uint8_t> slot1;
+    TEST_ASSERT_TRUE(storage.readFile(SequenceStore::kSlotName[0], slot0));
+    TEST_ASSERT_TRUE(storage.readFile(SequenceStore::kSlotName[1], slot1));
+    uint32_t epoch0 = 0;
+    uint32_t next0 = 0;
+    uint32_t epoch1 = 0;
+    uint32_t next1 = 0;
+    TEST_ASSERT_TRUE(SequenceStore::decodeSlot(slot0.data(), slot0.size(), epoch0, next0));
+    TEST_ASSERT_TRUE(SequenceStore::decodeSlot(slot1.data(), slot1.size(), epoch1, next1));
+    TEST_ASSERT_EQUAL_UINT32(1, epoch0);
+    TEST_ASSERT_EQUAL_UINT32(1, epoch1);
+    TEST_ASSERT_EQUAL_UINT32(3, next0);
+    TEST_ASSERT_EQUAL_UINT32(2, next1);
+
+    // Corrupt the older slot: boot takes the maximum valid slot and never reuses a transmitted
+    // sequence (3 was the last committed value).
+    storage.corrupt(SequenceStore::kSlotName[1], 8, 0xEE);
+    SequenceStore recovered;
+    recovered.begin(&storage);
+    TEST_ASSERT_TRUE(recovered.available());
+    TEST_ASSERT_EQUAL_UINT32(1, recovered.epoch());
+    TEST_ASSERT_EQUAL_UINT32(3, recovered.nextSeq());
+    TEST_ASSERT_EQUAL_UINT32(0, recovered.activeSlot());
+
+    // A failed write/read-back is not allowed to consume the sequence; the next successful
+    // allocation resumes at the same value.
+    InMemoryStorage failing;
+    SequenceStore fseq;
+    fseq.begin(&failing);
+    failing.failNextSave();
+    TEST_ASSERT_FALSE(fseq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(1, fseq.nextSeq());
+    TEST_ASSERT_EQUAL_INT((int)SequenceStore::Fault::WriteFailed, (int)fseq.fault());
+    TEST_ASSERT_TRUE(fseq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(1, value);
+
+    // A save that writes but fails read-back verification is not committed either.
+    InMemoryStorage verify_fail;
+    SequenceStore vseq;
+    vseq.begin(&verify_fail);
+    verify_fail.corruptAfterNextSave();
+    TEST_ASSERT_FALSE(vseq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(1, vseq.nextSeq());
+    TEST_ASSERT_EQUAL_INT((int)SequenceStore::Fault::WriteFailed, (int)vseq.fault());
+    TEST_ASSERT_TRUE(vseq.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(1, value);
+
+    // Interrupted write: the older slot is truncated mid-record; allocation fails, and a reboot
+    // uses the still-valid newer slot without reusing the last transmitted value.
+    InMemoryStorage power_loss;
+    SequenceStore plseq;
+    plseq.begin(&power_loss);
+    TEST_ASSERT_TRUE(plseq.allocate(value));  // 1, committed in slot 1
+    power_loss.truncateNextSave(5);
+    TEST_ASSERT_FALSE(plseq.allocate(value));  // writes slot 0, read-back fails
+    TEST_ASSERT_EQUAL_UINT32(2, plseq.nextSeq());
+    SequenceStore plboot;
+    plboot.begin(&power_loss);
+    TEST_ASSERT_TRUE(plboot.available());
+    TEST_ASSERT_EQUAL_UINT32(2, plboot.nextSeq());
+    TEST_ASSERT_TRUE(plboot.allocate(value));
+    TEST_ASSERT_EQUAL_UINT32(2, value);
+
+    // Factory reset bumps the epoch, commits the new record to the older slot and retires the
+    // other one. Old records can never win the boot comparison.
+    TEST_ASSERT_TRUE(recovered.factoryReset());
+    TEST_ASSERT_EQUAL_UINT32(2, recovered.epoch());
+    TEST_ASSERT_EQUAL_UINT32(1, recovered.nextSeq());
+    const uint8_t reset_slot_index = recovered.activeSlot();
+    TEST_ASSERT_FALSE(storage.exists(SequenceStore::kSlotName[reset_slot_index ^ 1u]));
+    std::vector<uint8_t> reset_slot;
+    TEST_ASSERT_TRUE(storage.readFile(SequenceStore::kSlotName[reset_slot_index], reset_slot));
+    uint32_t reset_epoch = 0;
+    uint32_t reset_next = 0;
+    TEST_ASSERT_TRUE(SequenceStore::decodeSlot(reset_slot.data(), reset_slot.size(), reset_epoch,
+                                               reset_next));
+    TEST_ASSERT_EQUAL_UINT32(2, reset_epoch);
+    TEST_ASSERT_EQUAL_UINT32(1, reset_next);
+
+    // Both present but invalid: fail closed (unavailable), not "initialise over the corruption".
+    InMemoryStorage corrupt;
+    uint8_t junk[SequenceStore::kSlotBytes];
+    std::memset(junk, 0xA5, sizeof(junk));
+    TEST_ASSERT_TRUE(corrupt.save(SequenceStore::kSlotName[0], junk, sizeof(junk)));
+    TEST_ASSERT_TRUE(corrupt.save(SequenceStore::kSlotName[1], junk, sizeof(junk)));
+    SequenceStore dead;
+    dead.begin(&corrupt);
+    TEST_ASSERT_FALSE(dead.available());
+    TEST_ASSERT_EQUAL_INT((int)SequenceStore::Fault::Unavailable, (int)dead.fault());
+
+    // A slot file that exists but cannot be read is invalid, not "fresh storage": fail closed
+    // instead of initialising a new counter over it.
+    InMemoryStorage unreadable;
+    SequenceStore readable;
+    readable.begin(&unreadable);
+    TEST_ASSERT_TRUE(readable.available());
+    unreadable.failNextLoad();
+    SequenceStore unreadable_boot;
+    unreadable_boot.begin(&unreadable);
+    TEST_ASSERT_FALSE(unreadable_boot.available());
+
+    // Legacy om_seq.bin migration: the old blob stores the last used value.
+    InMemoryStorage legacy;
+    uint8_t old_blob[8] = {'O', 'M', 'Q', 1, 0, 0, 0, 41};
+    TEST_ASSERT_TRUE(legacy.save(SequenceStore::kLegacyName, old_blob, sizeof(old_blob)));
+    SequenceStore migrated;
+    migrated.begin(&legacy);
+    TEST_ASSERT_TRUE(migrated.available());
+    TEST_ASSERT_EQUAL_UINT32(1, migrated.epoch());
+    TEST_ASSERT_EQUAL_UINT32(42, migrated.nextSeq());
+    TEST_ASSERT_FALSE(legacy.exists(SequenceStore::kLegacyName));
+}
+
+void test_engine_sequence_persistence() {
+    InMemoryStorage storage;
+    EngineConfig config = defaultEngineConfig(0x90, true, false, false);
+    auto first = makeNodeWithConfig(0x90, config, &storage);
+    TEST_ASSERT_TRUE(first->engine->sequenceAvailable());
+    TEST_ASSERT_FALSE(first->engine->txBlocked());
+    TEST_ASSERT_EQUAL_UINT32(1, first->engine->nextSequence());
+    Frame announce1;
+    Frame announce2;
+    TEST_ASSERT_TRUE(first->engine->buildAnnounce(2000, announce1));
+    TEST_ASSERT_TRUE(first->engine->buildAnnounce(3000, announce2));
+    TEST_ASSERT_EQUAL_UINT32(1, announce1.seq);
+    TEST_ASSERT_EQUAL_UINT32(2, announce2.seq);
+    TEST_ASSERT_EQUAL_UINT32(3, first->engine->nextSequence());
+
+    // Reboot: the engine continues above the maximum committed sequence.
+    auto second = makeNodeWithConfig(0x90, config, &storage);
+    TEST_ASSERT_TRUE(second->engine->sequenceAvailable());
+    TEST_ASSERT_EQUAL_UINT32(3, second->engine->nextSequence());
+    Frame announce3;
+    TEST_ASSERT_TRUE(second->engine->buildAnnounce(4000, announce3));
+    TEST_ASSERT_EQUAL_UINT32(3, announce3.seq);
+
+    // Explicit factory reset invalidates the old epoch and restarts the counter.
+    const uint32_t old_epoch = second->engine->sequenceEpoch();
+    TEST_ASSERT_TRUE(second->engine->factoryReset(5000));
+    TEST_ASSERT_EQUAL_UINT32(old_epoch + 1, second->engine->sequenceEpoch());
+    TEST_ASSERT_EQUAL_UINT32(1, second->engine->nextSequence());
+    Frame after_reset;
+    TEST_ASSERT_TRUE(second->engine->buildAnnounce(6000, after_reset));
+    TEST_ASSERT_EQUAL_UINT32(1, after_reset.seq);
+
+    // Both slots corrupt: refuse to transmit and surface the error instead of reusing a counter.
+    InMemoryStorage broken;
+    uint8_t junk[SequenceStore::kSlotBytes];
+    std::memset(junk, 0x5A, sizeof(junk));
+    TEST_ASSERT_TRUE(broken.save(SequenceStore::kSlotName[0], junk, sizeof(junk)));
+    TEST_ASSERT_TRUE(broken.save(SequenceStore::kSlotName[1], junk, sizeof(junk)));
+    auto dead = makeNodeWithConfig(0x91, defaultEngineConfig(0x91, true, false, false), &broken);
+    TEST_ASSERT_FALSE(dead->engine->sequenceAvailable());
+    TEST_ASSERT_TRUE(dead->engine->txBlocked());
+    Frame refused;
+    TEST_ASSERT_FALSE(dead->engine->buildAnnounce(2000, refused));
+    bool saw_sequence_error = false;
+    for (size_t i = 0; i < dead->engine->events().size(); ++i) {
+        const EngineEvent& event = dead->engine->events().at(i);
+        if (event.type == EventType::Error &&
+            std::strcmp(event.detail, "sequence_unavailable") == 0) {
+            saw_sequence_error = true;
+        }
+    }
+    TEST_ASSERT_TRUE(saw_sequence_error);
+}
+
+void test_rng_fail_closed() {
+    const RngFaultMode bad_modes[] = {RngFaultMode::Fail, RngFaultMode::AllZero,
+                                       RngFaultMode::AllOnes, RngFaultMode::Ramp};
+    for (RngFaultMode mode : bad_modes) {
+        FaultRngState rng;
+        rng.mode = mode;
+        Identity id;
+        TEST_ASSERT_FALSE(Identity::generate(faultRng, &rng, id));
+        TEST_ASSERT_FALSE(id.valid);
+
+        uint8_t buf[32];
+        TEST_ASSERT_FALSE(secureRandom(faultRng, &rng, buf, sizeof(buf)));
+        TEST_ASSERT_FALSE(secureRandom(nullptr, nullptr, buf, sizeof(buf)));
+
+        uint8_t seed[32];
+        uint8_t device_key[32];
+        std::memset(seed, 0x11, sizeof(seed));
+        std::memset(device_key, 0x22, sizeof(device_key));
+        uint8_t sealed[kSealedSeedLen];
+        TEST_ASSERT_FALSE(sealSeedAtRest(seed, device_key, faultRng, &rng, sealed));
+    }
+
+    // Direct-message sealing must fail when the nonce source faults, never fall back.
+    FaultRngState rng;
+    rng.mode = RngFaultMode::AllZero;
+    const Identity sender = makeIdentity(0xA1);
+    const Identity peer = makeIdentity(0xA2);
+    Frame frame;
+    frame.type = FrameType::Data;
+    frame.src = sender.nodeId();
+    frame.dst = peer.nodeId();
+    frame.seq = 7;
+    uint8_t aad[kHeaderLen];
+    frame.aad(aad);
+    uint8_t plaintext[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned)sender.sealDirectBody(
+                                      faultRng, &rng, peer.publicIdentity(), 1, 0, false, aad,
+                                      plaintext, sizeof(plaintext), frame.body,
+                                      sizeof(frame.body)));
+
+    // Engine: a post-boot RNG fault latches fail-closed; locally originated frames are refused
+    // even though announce signing itself does not need a nonce.
+    FaultRngState engine_rng;
+    auto node = makeNodeWithRng(0xA3, defaultEngineConfig(0xA3, true, false, false), faultRng,
+                                &engine_rng);
+    TEST_ASSERT_FALSE(node->engine->txBlocked());
+    engine_rng.mode = RngFaultMode::Fail;
+    Telemetry telemetry;
+    telemetry.timestamp_ms = 1000;
+    Frame out;
+    TEST_ASSERT_FALSE(node->engine->buildTelemetry(telemetry, 2000, out));
+    TEST_ASSERT_TRUE(node->engine->rngFaulted());
+    TEST_ASSERT_TRUE(node->engine->txBlocked());
+    Frame announce;
+    TEST_ASSERT_FALSE(node->engine->buildAnnounce(3000, announce));
+    bool saw_rng_error = false;
+    for (size_t i = 0; i < node->engine->events().size(); ++i) {
+        const EngineEvent& event = node->engine->events().at(i);
+        if (event.type == EventType::Error && std::strcmp(event.detail, "rng_failed") == 0) {
+            saw_rng_error = true;
+        }
+    }
+    TEST_ASSERT_TRUE(saw_rng_error);
+
+    // Frame sealing itself must abort, not just the random message id. Set up a channel, then
+    // fault the nonce source: the channel frame is never queued.
+    FaultRngState seal_rng;
+    auto seal_node = makeNodeWithRng(0xA5, defaultEngineConfig(0xA5, true, false, true), faultRng,
+                                     &seal_rng);
+    uint8_t channel_psk[32];
+    std::memset(channel_psk, 0x33, sizeof(channel_psk));
+    seal_node->engine->setChannel("rng-test", channel_psk, false);
+    seal_rng.mode = RngFaultMode::AllZero;
+    AppMessage app;
+    app.id = 1;
+    app.kind = MessageKind::Text;
+    app.sent_at_ms = 1000;
+    app.has_text = true;
+    app.text.len = 4;
+    std::memcpy(app.text.data, "test", 4);
+    Frame channel_frame;
+    TEST_ASSERT_FALSE(
+        seal_node->engine->buildChannelAppMessage(app, 0, 2000, channel_frame));
+    TEST_ASSERT_TRUE(seal_node->engine->rngFaulted());
+    TEST_ASSERT_TRUE(seal_node->engine->txBlocked());
+
+    // A null callback is a fault, not an invitation to use a weaker source.
+    auto null_rng = makeNodeWithRng(0xA4, defaultEngineConfig(0xA4, true, false, false), nullptr,
+                                    nullptr);
+    TEST_ASSERT_FALSE(null_rng->engine->buildTelemetry(telemetry, 2000, out));
+    TEST_ASSERT_TRUE(null_rng->engine->rngFaulted());
+    TEST_ASSERT_TRUE(null_rng->engine->txBlocked());
+}
+
+void test_atomic_store_records() {
+    StoreQueue queue;
+    const Identity sender = makeIdentity(0xB1);
+    const NodeId me = makeIdentity(0xB2).nodeId();
+    NodeId dst;
+    TEST_ASSERT_TRUE(NodeId::fromHex("2021222324252627", dst));
+    dst.b[0] &= 0x7F;
+    TEST_ASSERT_TRUE(queue.retain(makeStoredCandidate(sender, dst, 0x11112222, 1), me, 0x11112222,
+                                  1000));
+    TEST_ASSERT_TRUE(queue.retain(makeStoredCandidate(sender, dst, 0x33334444, 2), me, 0x33334444,
+                                  1000));
+
+    std::vector<uint8_t> slot(StoreQueue::kSlotMaxSize);
+    const size_t slot_len = queue.serializeSlot(slot.data(), slot.size(), 42);
+    TEST_ASSERT_TRUE(slot_len > StoreQueue::kSlotTrailerSize);
+    uint32_t slot_epoch = 0;
+    uint32_t slot_count = 0;
+    TEST_ASSERT_EQUAL_INT((int)StoreQueue::SlotState::Complete,
+                          (int)StoreQueue::inspectSlot(slot.data(), slot_len, slot_epoch,
+                                                       slot_count));
+    TEST_ASSERT_EQUAL_UINT32(42, slot_epoch);
+    TEST_ASSERT_EQUAL_UINT32(2, slot_count);
+
+    StoreQueue restored;
+    TEST_ASSERT_EQUAL_INT((int)StoreQueue::SlotState::Complete,
+                          (int)restored.deserializeSlot(slot.data(), slot_len, 2000));
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)restored.size());
+    TEST_ASSERT_TRUE(restored.contains(dst, 0x11112222));
+    TEST_ASSERT_TRUE(restored.contains(dst, 0x33334444));
+    TEST_ASSERT_FALSE(restored.dirty());
+
+    // Corrupt the commit trailer: the complete record prefix is still readable, but the slot is
+    // Partial (and marked dirty so a full snapshot is republished).
+    std::vector<uint8_t> corrupt = slot;
+    corrupt[slot_len - 1] ^= 0xFF;
+    StoreQueue partial;
+    TEST_ASSERT_EQUAL_INT((int)StoreQueue::SlotState::Partial,
+                          (int)partial.deserializeSlot(corrupt.data(), corrupt.size(), 2000));
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)partial.size());
+    TEST_ASSERT_TRUE(partial.dirty());
+
+    // Interrupted write: a truncated second record is ignored, the first record survives.
+    const size_t first_record = StoreQueue::kSlotRecordHeaderSize + StoreQueue::kEnvelopePayloadSize;
+    std::vector<uint8_t> truncated(slot.begin(), slot.begin() + first_record + 100);
+    StoreQueue interrupted;
+    TEST_ASSERT_EQUAL_INT((int)StoreQueue::SlotState::Partial,
+                          (int)interrupted.deserializeSlot(truncated.data(), truncated.size(),
+                                                           2000));
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned)interrupted.size());
+    TEST_ASSERT_TRUE(interrupted.contains(dst, 0x11112222));
+    TEST_ASSERT_FALSE(interrupted.contains(dst, 0x33334444));
+
+    // Engine integration: save/read-back, alternating slots, interrupted save, corrupt-tail
+    // fallback, legacy migration and factory reset.
+    InMemoryStorage storage;
+    EngineConfig config = defaultEngineConfig(0xB3, true, true, false);
+    auto node = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_TRUE(node->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0xAAAABBBB, 3), node->engine->identity().nodeId(),
+        0xAAAABBBB, 1000));
+    TEST_ASSERT_TRUE(node->engine->saveStore(1000));
+    TEST_ASSERT_TRUE(storage.exists(StoreQueue::kSlotName[0]));
+    TEST_ASSERT_FALSE(storage.exists(StoreQueue::kSlotName[1]));
+
+    auto reboot = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned)reboot->engine->store().size());
+    TEST_ASSERT_TRUE(reboot->engine->store().contains(dst, 0xAAAABBBB));
+
+    // Second snapshot goes to the inactive slot.
+    TEST_ASSERT_TRUE(reboot->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0xCCCCDDDD, 4), reboot->engine->identity().nodeId(),
+        0xCCCCDDDD, 2000));
+    TEST_ASSERT_TRUE(reboot->engine->saveStore(2000));
+    TEST_ASSERT_TRUE(storage.exists(StoreQueue::kSlotName[1]));
+    auto third = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)third->engine->store().size());
+
+    // A failed write leaves the old slot in force.
+    TEST_ASSERT_TRUE(third->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0xEEEEFFFF, 5), third->engine->identity().nodeId(),
+        0xEEEEFFFF, 3000));
+    storage.failNextSave();
+    TEST_ASSERT_FALSE(third->engine->saveStore(3000));
+    auto after_failure = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)after_failure->engine->store().size());
+
+    // A save that writes but fails validation on read-back is rejected; the previous committed
+    // slot remains active.
+    TEST_ASSERT_TRUE(after_failure->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0xEEEEFFFF, 5), after_failure->engine->identity().nodeId(),
+        0xEEEEFFFF, 3000));
+    storage.corruptAfterNextSave();
+    TEST_ASSERT_FALSE(after_failure->engine->saveStore(3400));
+    auto after_verify_failure = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)after_verify_failure->engine->store().size());
+
+    // Retry with the same new record succeeds and writes the inactive slot; then truncate that
+    // newest slot and prove the loader falls back to the previous complete snapshot instead of
+    // trusting a partial tail.
+    TEST_ASSERT_TRUE(after_verify_failure->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0xEEEEFFFF, 5),
+        after_verify_failure->engine->identity().nodeId(), 0xEEEEFFFF, 3000));
+    TEST_ASSERT_TRUE(after_verify_failure->engine->saveStore(3500));
+    TEST_ASSERT_EQUAL_UINT32(3, (unsigned)after_verify_failure->engine->store().size());
+    std::vector<uint8_t> newest_slot;
+    // The second successful save after slot 1 was loaded goes to slot 0 (epoch 3).
+    TEST_ASSERT_TRUE(storage.readFile(StoreQueue::kSlotName[0], newest_slot));
+    TEST_ASSERT_TRUE(newest_slot.size() > 100);
+    newest_slot.resize(100);
+    TEST_ASSERT_TRUE(storage.save(StoreQueue::kSlotName[0], newest_slot.data(),
+                                  newest_slot.size()));
+    auto fallback = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)fallback->engine->store().size());
+
+    // Interrupted snapshot write: the inactive slot is truncated, saveStore rejects it, and a
+    // reboot still loads the previously committed complete slot.
+    TEST_ASSERT_TRUE(fallback->engine->mutableStore().retain(
+        makeStoredCandidate(sender, dst, 0x55556666, 7), fallback->engine->identity().nodeId(),
+        0x55556666, 3600));
+    storage.truncateNextSave(100);
+    TEST_ASSERT_FALSE(fallback->engine->saveStore(3600));
+    auto after_truncation = makeNodeWithConfig(0xB3, config, &storage);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)after_truncation->engine->store().size());
+
+    // Factory reset removes both slots; a subsequent save starts a fresh epoch in slot 0.
+    TEST_ASSERT_TRUE(after_truncation->engine->factoryReset(4000));
+    TEST_ASSERT_FALSE(storage.exists(StoreQueue::kSlotName[0]));
+    TEST_ASSERT_FALSE(storage.exists(StoreQueue::kSlotName[1]));
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned)after_truncation->engine->store().size());
+    TEST_ASSERT_TRUE(after_truncation->engine->saveStore(4100));
+    TEST_ASSERT_TRUE(storage.exists(StoreQueue::kSlotName[0]));
+
+    // Back-compat: the pre-ADR "OMSQ" blob still loads; the next save migrates it to slot 0 and
+    // retires the legacy file.
+    InMemoryStorage legacy_storage;
+    StoreQueue legacy_queue;
+    TEST_ASSERT_TRUE(legacy_queue.retain(makeStoredCandidate(sender, dst, 0x12344321, 6), me,
+                                         0x12344321, 1000));
+    std::vector<uint8_t> legacy_blob(StoreQueue::kSerializedSize);
+    const size_t legacy_len = legacy_queue.serialize(legacy_blob.data(), legacy_blob.size());
+    TEST_ASSERT_TRUE(legacy_storage.save(StoreQueue::kLegacyName, legacy_blob.data(), legacy_len));
+    auto migrated = makeNodeWithConfig(0xB4, defaultEngineConfig(0xB4, true, true, false),
+                                        &legacy_storage);
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned)migrated->engine->store().size());
+    TEST_ASSERT_TRUE(migrated->engine->store().contains(dst, 0x12344321));
+    TEST_ASSERT_TRUE(migrated->engine->saveStore(1500));
+    TEST_ASSERT_TRUE(legacy_storage.exists(StoreQueue::kSlotName[0]));
+    TEST_ASSERT_FALSE(legacy_storage.exists(StoreQueue::kLegacyName));
 }
 
 void test_airtime_and_budget() {

@@ -50,7 +50,7 @@ size_t sealWithKey(const uint8_t key[32], RngFn rng, void* ctx, uint8_t payload_
     }
     uint8_t nonce[24];
     std::memset(nonce, 0, sizeof(nonce));
-    rng(ctx, nonce, kNoncePrefixLen);
+    if (!secureRandom(rng, ctx, nonce, kNoncePrefixLen)) return 0;
     std::memcpy(out + off, nonce, kNoncePrefixLen);
     off += kNoncePrefixLen;
     uint8_t mac[kAeadTagLen];
@@ -79,6 +79,33 @@ bool openWithKey(const uint8_t key[32], const SealedBodyView& body,
 }
 
 }  // namespace
+
+bool secureRandom(RngFn rng, void* ctx, uint8_t* out, size_t len) {
+    if (rng == nullptr || out == nullptr) return false;
+    if (len == 0) return true;
+    if (!rng(ctx, out, len)) {
+        crypto_wipe(out, len);
+        return false;
+    }
+    bool all_zero = true;
+    bool all_ones = true;
+    bool all_same = true;
+    bool ramp = true;
+    for (size_t i = 0; i < len; ++i) {
+        if (out[i] != 0x00) all_zero = false;
+        if (out[i] != 0xFF) all_ones = false;
+        if (out[i] != out[0]) all_same = false;
+        if (out[i] != (uint8_t)(out[0] + (uint8_t)i)) ramp = false;
+    }
+    // Zero/ones are always invalid. Longer blocks must not be a stuck byte or a byte ramp;
+    // short outputs (1-3 bytes) only use the zero/ones checks to avoid rejecting legitimate
+    // random values with a non-trivial probability.
+    if (all_zero || all_ones || (len >= 4 && (all_same || ramp))) {
+        crypto_wipe(out, len);
+        return false;
+    }
+    return true;
+}
 
 bool Identity::fromSeed(const uint8_t seed[32], Identity& out) {
     Identity id;
@@ -110,11 +137,14 @@ bool Identity::fromSeed(const uint8_t seed[32], Identity& out) {
 }
 
 bool Identity::generate(RngFn rng, void* ctx, Identity& out) {
-    if (rng == nullptr) return false;
     uint8_t seed[32];
-    rng(ctx, seed, sizeof(seed));
+    if (!secureRandom(rng, ctx, seed, sizeof(seed))) {
+        out.wipe();  // never leave a previously live identity usable after a failed generation
+        return false;
+    }
     const bool ok = fromSeed(seed, out);
     crypto_wipe(seed, sizeof(seed));
+    if (!ok) out.wipe();
     return ok;
 }
 
@@ -224,11 +254,13 @@ bool ChannelKey::openBody(const SealedBodyView& body, const uint8_t aad[kHeaderL
 
 bool sealSeedAtRest(const uint8_t seed[32], const uint8_t device_key[32], RngFn rng, void* ctx,
                     uint8_t out[kSealedSeedLen]) {
-    if (rng == nullptr) return false;
     uint8_t key[32];
     om_hkdf_sha256(kFlashSalt, kFlashSaltLen, device_key, 32, nullptr, 0, key, 32);
     uint8_t nonce[24];
-    rng(ctx, nonce, sizeof(nonce));
+    if (!secureRandom(rng, ctx, nonce, sizeof(nonce))) {
+        crypto_wipe(key, sizeof(key));
+        return false;
+    }
     uint8_t mac[kAeadTagLen];
     crypto_aead_lock(out + 24, mac, key, nonce, nullptr, 0, seed, 32);
     std::memcpy(out, nonce, 24);
@@ -295,7 +327,7 @@ size_t sealResourceBlob(RngFn rng, void* rng_ctx, const uint8_t key[32], uint32_
     out[0] = 0;  // payload_flags MUST be 0 for resource blobs
     uint8_t nonce[24];
     std::memset(nonce, 0, sizeof(nonce));
-    rng(rng_ctx, nonce, kNoncePrefixLen);
+    if (!secureRandom(rng, rng_ctx, nonce, kNoncePrefixLen)) return 0;
     std::memcpy(out + 1, nonce, kNoncePrefixLen);
     uint8_t mac[kAeadTagLen];
     crypto_aead_lock(out + 1 + kNoncePrefixLen, mac, key, nonce, aad, sizeof(aad), plaintext,

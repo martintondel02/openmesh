@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "openmesh/om_identity.h"
+#include "openmesh/om_sequence.h"
 #include "openmesh/om_sha256.h"
 
 #ifndef OM_FW_VERSION
@@ -14,9 +16,6 @@
 namespace om {
 
 namespace {
-
-constexpr char kSeqFileName[] = "om_seq.bin";
-constexpr char kStoreFileName[] = "om_store.bin";
 
 // Companion-aware relay prioritisation. While the app link is active (frames have been forwarded
 // to the companion within this window), relay copies are best-effort: they are skipped during a
@@ -98,8 +97,9 @@ bool Engine::begin(const Identity& identity, const EngineConfig& config, RngFn r
                    void* rng_ctx, StorageBackend* storage) {
     identity_ = identity;
     config_ = config;
-    rng_ = rng;
-    rng_ctx_ = rng_ctx;
+    rng_gate_.fn = rng;
+    rng_gate_.ctx = rng_ctx;
+    rng_gate_.failed = false;
     storage_ = storage;
     if (!identity_.valid) return false;
     if (config_.name_len >= sizeof(config_.name)) config_.name_len = sizeof(config_.name) - 1;
@@ -117,12 +117,39 @@ bool Engine::begin(const Identity& identity, const EngineConfig& config, RngFn r
     std::memset(app_dedup_, 0, sizeof(app_dedup_));
     app_dedup_head_ = 0;
     seq_ = 0;
+    sequence_available_ = true;
+    rng_faulted_ = false;
+    tx_blocked_ = false;
+    store_epoch_ = 0;
+    store_slot_ = 0;
+    store_slot_valid_ = false;
     companion_active_until_ms_ = 0;
     resource_active_until_ms_ = 0;
     companion_link_active_ = false;
     wall_valid_ = false;
     power_ = PowerPolicy{};
     battery_ = BatteryReading{};
+
+    // Wear-leveled sequence state. With no storage backend this is a RAM-only test/native
+    // configuration; production boards always pass a StorageBackend. When storage exists but
+    // both reserved slots are invalid, the engine latches fail-closed and will not transmit.
+    sequence_.begin(storage_);
+    if (storage_ == nullptr) {
+        sequence_available_ = true;  // RAM-only: the host tests exercise the engine directly
+    } else {
+        sequence_available_ = sequence_.available();
+        if (!sequence_available_) {
+            tx_blocked_ = true;
+            pushError("sequence_unavailable");
+        }
+    }
+    if (rng == nullptr) {
+        // No CSPRNG is a permanent fault, not permission to originate frames that happen not to
+        // need a nonce (announces, store offers). Production always supplies hal::randomBytes.
+        rng_faulted_ = true;
+        tx_blocked_ = true;
+        pushError("rng_failed");
+    }
 
     if (config_.relay_role) config_.caps |= kCapRelay;
     if (config_.store_role) config_.caps |= kCapStore;
@@ -151,11 +178,13 @@ void Engine::stop() {
 }
 
 uint32_t Engine::jitter(uint32_t interval_ms) {
-    if (rng_ == nullptr) return 0;
     const uint32_t span = interval_ms / 10;  // +-10 %
     if (span == 0) return 0;
     uint8_t bytes[4];
-    rng_(rng_ctx_, bytes, sizeof(bytes));
+    if (!secureRandom(rngGateThunk, &rng_gate_, bytes, sizeof(bytes))) {
+        noteRngFault();
+        return 0;
+    }
     const uint32_t r = readU32Be(bytes) % (2 * span + 1);
     return r - span;
 }
@@ -183,6 +212,12 @@ bool Engine::transmitBudgetOk(size_t frame_len, uint64_t now_ms) {
 
 bool Engine::queueTx(const Frame& frame, bool broadcast, const NodeId& peer, uint64_t now_ms,
                      bool is_relay) {
+    if (tx_blocked_) {
+        // Fail closed: no new frame leaves the node after an unrecoverable sequence or RNG
+        // fault. Existing queued frames are dropped by the firmware TX path (see drainOutbox).
+        ++stats_.dropped;
+        return false;
+    }
     if (!started_ && frame.src == identity_.nodeId()) {
         // Origination before start() is a bug; drop defensively.
         ++stats_.dropped;
@@ -726,7 +761,7 @@ bool Engine::buildAnnounce(uint64_t now_ms, Frame& out) {
     out.ttl = kAnnounceTtl;
     out.src = identity_.nodeId();
     out.dst = NodeId::broadcast();
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     uint8_t payload[kAnnounceBodyLen + 64];
     const size_t payload_len = announceSignaturePayload(out.src, out.seq, unsigned_body,
                                                          unsigned_len, payload, sizeof(payload));
@@ -755,15 +790,18 @@ bool Engine::sealAndQueue(Frame& frame, const uint8_t* plaintext, size_t plainte
         if (!ChannelKey::derive(channels_[channel_index].psk, channels_[channel_index].name,
                                 channels_[channel_index].name_len, channel))
             return false;
-        body_len = channel.sealBody(rng_, rng_ctx_, msg_ref, payload_flags, aad, plaintext,
-                                    plaintext_len, frame.body, sizeof(frame.body));
+        body_len = channel.sealBody(rngGateThunk, &rng_gate_, msg_ref, payload_flags, aad,
+                                    plaintext, plaintext_len, frame.body, sizeof(frame.body));
     } else {
         if (direct_peer == nullptr) return false;
-        body_len = identity_.sealDirectBody(rng_, rng_ctx_, *direct_peer, msg_ref, payload_flags,
-                                            include_identity, aad, plaintext, plaintext_len,
-                                            frame.body, sizeof(frame.body));
+        body_len = identity_.sealDirectBody(rngGateThunk, &rng_gate_, *direct_peer, msg_ref,
+                                            payload_flags, include_identity, aad, plaintext,
+                                            plaintext_len, frame.body, sizeof(frame.body));
     }
-    if (body_len == 0) return false;
+    if (body_len == 0) {
+        if (rng_gate_.failed) noteRngFault();
+        return false;
+    }
     frame.body_len = (uint16_t)body_len;
     return queueTx(frame, true, NodeId::zero(), now_ms);
 }
@@ -796,7 +834,7 @@ bool Engine::buildChannelAppMessage(const AppMessage& message, int channel_index
     out.ttl = config_.default_ttl;
     out.src = identity_.nodeId();
     out.dst = channels_[channel_index].id;
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     return sealAndQueue(out, plaintext, plaintext_len, false, nullptr, channel_index, 0,
                         message.id, now_ms);
 }
@@ -814,7 +852,7 @@ bool Engine::sendAppDirect(const NodeId& peer_id, const AppMessage& message,
     out.ttl = config_.default_ttl;
     out.src = identity_.nodeId();
     out.dst = peer_id;
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     return sealAndQueue(out, cbor, cbor_len, false, &peer->ident, -1, payload_flags, message.id,
                         now_ms);
 }
@@ -854,7 +892,7 @@ bool Engine::buildPosition(const Position& position, uint32_t msg_id, int8_t cha
 bool Engine::buildTelemetry(const Telemetry& telemetry, uint64_t now_ms, Frame& out) {
     if (!started_) return false;
     AppMessage message;
-    message.id = nextRandomId();
+    if (!randomId(message.id)) return false;
     message.kind = MessageKind::Telemetry;
     message.sent_at_ms = telemetry.timestamp_ms;
     message.has_telemetry = true;
@@ -883,13 +921,16 @@ bool Engine::buildAck(const NodeId& to, const Ack& ack, uint64_t now_ms, Frame& 
     out.ttl = config_.default_ttl;
     out.src = identity_.nodeId();
     out.dst = to;
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     uint8_t aad[kHeaderLen];
     out.aad(aad);
-    const size_t body_len = identity_.sealDirectBody(rng_, rng_ctx_, peer->ident, ack.msg_id,
-                                                      kPayloadFlagIsAck, false, aad, plaintext,
-                                                      plaintext_len, out.body, sizeof(out.body));
-    if (body_len == 0) return false;
+    const size_t body_len = identity_.sealDirectBody(
+        rngGateThunk, &rng_gate_, peer->ident, ack.msg_id, kPayloadFlagIsAck, false, aad,
+        plaintext, plaintext_len, out.body, sizeof(out.body));
+    if (body_len == 0) {
+        if (rng_gate_.failed) noteRngFault();
+        return false;
+    }
     out.body_len = (uint16_t)body_len;
     if (!queueTx(out, true, NodeId::zero(), now_ms)) return false;
     ++stats_.acks_sent;
@@ -909,7 +950,7 @@ bool Engine::buildStoreOffer(const NodeId& to, uint64_t now_ms, Frame& out) {
     out.ttl = config_.default_ttl;
     out.src = identity_.nodeId();
     out.dst = to;
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     std::memcpy(out.body, body, body_len);
     out.body_len = (uint16_t)body_len;
     return queueTx(out, true, NodeId::zero(), now_ms);
@@ -926,13 +967,17 @@ bool Engine::buildStoreWant(const NodeId& to, const StoreWant& want, uint64_t no
     out.ttl = config_.default_ttl;
     out.src = identity_.nodeId();
     out.dst = to;
-    out.seq = ++seq_;
+    if (!allocateSequence(out.seq)) return false;
     std::memcpy(out.body, body, body_len);
     out.body_len = (uint16_t)body_len;
     return queueTx(out, true, NodeId::zero(), now_ms);
 }
 
 bool Engine::originateFromApp(const uint8_t* frame_bytes, size_t len, uint64_t now_ms) {
+    if (tx_blocked_) {
+        ++stats_.dropped;
+        return false;
+    }
     Frame frame;
     if (!decodeFrame(frame_bytes, len, frame).ok()) return false;
     if (power_.critical && frame.type != FrameType::Announce) {
@@ -1096,53 +1141,237 @@ void Engine::setGpsFix(const GpsFix& fix, uint64_t now_ms) {
     position.has_heading = fix.has_heading;
     position.heading_deg = fix.heading_deg;
     position.timestamp_ms = wallNow(now_ms);
+    uint32_t msg_id = 0;
+    if (!randomId(msg_id)) return;
     Frame frame;
-    if (buildPosition(position, nextRandomId(), (int8_t)channel_index, now_ms, frame)) {
+    if (buildPosition(position, msg_id, (int8_t)channel_index, now_ms, frame)) {
         last_gps_position_ms_ = now_ms;
     }
 }
 
-uint32_t Engine::nextRandomId() {
-    if (rng_ == nullptr) return ++seq_;
+bool Engine::randomId(uint32_t& out) {
     uint8_t bytes[4];
-    rng_(rng_ctx_, bytes, sizeof(bytes));
-    uint32_t v = readU32Be(bytes);
-    return v == 0 ? 1 : v;
+    if (!secureRandom(rngGateThunk, &rng_gate_, bytes, sizeof(bytes))) {
+        noteRngFault();
+        return false;
+    }
+    const uint32_t v = readU32Be(bytes);
+    out = v == 0 ? 1u : v;
+    return true;
+}
+
+bool Engine::allocateSequence(uint32_t& out) {
+    if (tx_blocked_) return false;
+    if (storage_ == nullptr) {
+        // RAM-only host configuration: no reserved slot exists to persist into.
+        out = ++seq_;
+        return true;
+    }
+    if (!sequence_available_ || !sequence_.allocate(out)) {
+        if (storage_ != nullptr && sequence_.fault() == SequenceStore::Fault::Unavailable) {
+            sequence_available_ = false;
+            tx_blocked_ = true;
+            pushError("sequence_unavailable");
+        } else {
+            pushError("sequence_write_failed");
+        }
+        return false;
+    }
+    seq_ = out;
+    return true;
+}
+
+bool Engine::rngGateThunk(void* ctx, uint8_t* out, size_t len) {
+    RngGate* gate = static_cast<RngGate*>(ctx);
+    if (gate == nullptr) return false;
+    if (gate->fn == nullptr) {
+        gate->failed = true;
+        return false;
+    }
+    if (!secureRandom(gate->fn, gate->ctx, out, len)) {
+        gate->failed = true;
+        return false;
+    }
+    return true;
+}
+
+void Engine::noteRngFault() {
+    rng_gate_.failed = true;
+    if (!rng_faulted_) {
+        rng_faulted_ = true;
+        tx_blocked_ = true;
+        outbox_.clear();
+        pushError("rng_failed");
+    }
 }
 
 // --- Persistence ----------------------------------------------------------------------------
 bool Engine::saveStore(uint64_t now_ms) {
     if (storage_ == nullptr) return false;
-    uint8_t seq_bytes[8];
-    seq_bytes[0] = 'O';
-    seq_bytes[1] = 'M';
-    seq_bytes[2] = 'Q';
-    seq_bytes[3] = 1;
-    writeU32Be(seq_bytes + 4, seq_);
-    if (!storage_->save(kSeqFileName, seq_bytes, sizeof(seq_bytes))) return false;
-    const size_t len = store_.serialize(save_scratch_, sizeof(save_scratch_));
-    if (len == 0) return false;
-    if (!storage_->save(kStoreFileName, save_scratch_, len)) return false;
+    if (store_epoch_ == 0xFFFFFFFFu) {
+        // A wrapped epoch would let an old slot compare as newer; refuse rather than corrupt
+        // the ordering invariant.
+        pushError("store_epoch_exhausted");
+        return false;
+    }
+    const uint32_t epoch = store_epoch_ + 1;
+    const size_t len = store_.serializeSlot(save_scratch_, sizeof(save_scratch_), epoch);
+    if (len == 0) {
+        pushError("store_serialize_failed");
+        return false;
+    }
+    const uint8_t slot = store_slot_valid_ ? (uint8_t)(store_slot_ ^ 1u) : 0u;
+    if (!StoreQueue::slotNameValid(slot)) return false;
+    if (!storage_->save(StoreQueue::kSlotName[slot], save_scratch_, len)) {
+        pushError("store_write_failed");
+        return false;
+    }
+    // Read-back verification: reload into the same scratch buffer and require a complete slot
+    // with the epoch/count we intended to commit. The previously active slot is untouched, so a
+    // failed verification simply leaves the old snapshot in force.
+    size_t verify_len = 0;
+    if (!storage_->load(StoreQueue::kSlotName[slot], save_scratch_, sizeof(save_scratch_),
+                        verify_len) ||
+        !StoreQueue::validateSlot(save_scratch_, verify_len, epoch,
+                                  (uint32_t)store_.size())) {
+        pushError("store_verify_failed");
+        return false;
+    }
+    store_epoch_ = epoch;
+    store_slot_ = slot;
+    store_slot_valid_ = true;
     store_.clearDirty();
     last_store_save_ms_ = now_ms;
+    // The legacy blob is read once for migration; retire it after a durable new snapshot.
+    storage_->remove(StoreQueue::kLegacyName);
     return true;
 }
 
 void Engine::loadStore(uint64_t now_ms) {
     if (storage_ == nullptr) return;
-    uint8_t seq_bytes[8];
-    size_t len = 0;
-    if (storage_->load(kSeqFileName, seq_bytes, sizeof(seq_bytes), len) && len == 8 &&
-        seq_bytes[0] == 'O' && seq_bytes[1] == 'M' && seq_bytes[2] == 'Q') {
-        seq_ = readU32Be(seq_bytes + 4);
+    store_.clear();
+    store_epoch_ = 0;
+    store_slot_ = 0;
+    store_slot_valid_ = false;
+
+    uint8_t best_complete = 0;
+    uint32_t best_complete_epoch = 0;
+    bool have_complete = false;
+    uint8_t best_partial = 0;
+    uint32_t best_partial_epoch = 0;
+    bool have_partial = false;
+
+    for (uint8_t i = 0; i < StoreQueue::kSlotCount; ++i) {
+        size_t len = 0;
+        if (!storage_->load(StoreQueue::kSlotName[i], save_scratch_, sizeof(save_scratch_), len))
+            continue;
+        uint32_t epoch = 0;
+        uint32_t count = 0;
+        const StoreQueue::SlotState state =
+            StoreQueue::inspectSlot(save_scratch_, len, epoch, count);
+        if (state == StoreQueue::SlotState::Complete) {
+            if (!have_complete || epoch > best_complete_epoch) {
+                have_complete = true;
+                best_complete = i;
+                best_complete_epoch = epoch;
+            }
+        } else if (state == StoreQueue::SlotState::Partial) {
+            if (!have_partial || epoch > best_partial_epoch) {
+                have_partial = true;
+                best_partial = i;
+                best_partial_epoch = epoch;
+            }
+        }
     }
-    // The store file is ~13 KiB; the board storage adapter loads it into a static buffer and
-    // calls loadStoreBuffer() after Engine::begin() (see firmware/src/storage_backend.cpp).
-    (void)now_ms;
+
+    // A committed snapshot always wins over a partial tail, regardless of epoch.
+    if (have_complete) {
+        size_t len = 0;
+        if (storage_->load(StoreQueue::kSlotName[best_complete], save_scratch_,
+                           sizeof(save_scratch_), len)) {
+            const StoreQueue::SlotState state = store_.deserializeSlot(save_scratch_, len, now_ms);
+            if (state != StoreQueue::SlotState::Invalid) {
+                store_epoch_ = best_complete_epoch;
+                store_slot_ = best_complete;
+                store_slot_valid_ = true;
+                return;
+            }
+        }
+    }
+
+    // Back-compat: a complete pre-ADR blob is preferable to a partial new-format snapshot. The
+    // next successful save migrates it to a record slot and removes the legacy file.
+    size_t legacy_len = 0;
+    if (storage_->load(StoreQueue::kLegacyName, save_scratch_, sizeof(save_scratch_),
+                       legacy_len) &&
+        store_.deserialize(save_scratch_, legacy_len, now_ms)) {
+        store_epoch_ = 0;
+        store_slot_ = 0;
+        store_slot_valid_ = false;
+        return;
+    }
+
+    // Only an uncommitted prefix remains: retain what is complete and mark it dirty so the next
+    // save republishes a full snapshot.
+    if (have_partial) {
+        size_t len = 0;
+        if (storage_->load(StoreQueue::kSlotName[best_partial], save_scratch_,
+                           sizeof(save_scratch_), len)) {
+            const StoreQueue::SlotState state = store_.deserializeSlot(save_scratch_, len, now_ms);
+            if (state != StoreQueue::SlotState::Invalid) {
+                store_epoch_ = best_partial_epoch;
+                store_slot_ = best_partial;
+                store_slot_valid_ = true;
+                return;
+            }
+        }
+    }
+
+    // Nothing recoverable: start empty.
+    store_.clear();
+    store_.clearDirty();
 }
 
 void Engine::loadStoreBuffer(const uint8_t* data, size_t len, uint64_t now_ms) {
     store_.deserialize(data, len, now_ms);
+}
+
+bool Engine::factoryReset(uint64_t now_ms) {
+    bool seq_ok = true;
+    if (storage_ == nullptr) {
+        seq_ = 0;  // RAM-only: restart the in-memory counter
+        sequence_available_ = true;
+    } else {
+        seq_ok = sequence_.factoryReset(1);
+        sequence_available_ = seq_ok;
+        seq_ = seq_ok ? sequence_.nextSeq() - 1u : 0u;
+        if (!seq_ok) pushError("sequence_unavailable");
+    }
+    // Clear the store and remove every persisted snapshot, including the legacy blob. The next
+    // successful save starts at epoch+1 in slot 0. Drop queued frames so no pre-reset sequence
+    // can leak onto the air after the reset.
+    outbox_.clear();
+    clearPageCache(now_ms);
+    dedup_.clear();
+    std::memset(peers_, 0, sizeof(peers_));
+    peer_count_ = 0;
+    std::memset(offers_, 0, sizeof(offers_));
+    offer_count_ = 0;
+    std::memset(app_dedup_, 0, sizeof(app_dedup_));
+    app_dedup_head_ = 0;
+    store_.clear();
+    store_.clearDirty();
+    // Keep the prior epoch as the starting point for the next snapshot: even if a remove fails,
+    // the next save gets epoch+1 and therefore still wins over any stale slot on boot.
+    store_slot_ = 0;
+    store_slot_valid_ = false;
+    if (storage_ != nullptr) {
+        for (uint8_t i = 0; i < StoreQueue::kSlotCount; ++i) storage_->remove(StoreQueue::kSlotName[i]);
+        storage_->remove(StoreQueue::kLegacyName);
+    }
+    last_store_save_ms_ = now_ms;
+    tx_blocked_ = rng_faulted_ || !sequence_available_;
+    return seq_ok;
 }
 
 // --- Companion helpers ----------------------------------------------------------------------
@@ -1757,18 +1986,20 @@ void Engine::startPageServe(const NodeId& peer, const PageCacheReply& reply, uin
     serve_ = PageServeState{};
     serve_.peer = peer;
     serve_.peer_ident = info->ident;
-    serve_.msg_id = nextRandomId();
-    serve_.res_id = nextRandomId();
-    if (serve_.msg_id == 0) serve_.msg_id = 1;
-    if (serve_.res_id == 0) serve_.res_id = 1;
+    if (!randomId(serve_.msg_id) || !randomId(serve_.res_id)) {
+        serve_ = PageServeState{};
+        return;
+    }
     serve_.total_len = (uint16_t)total_len;
     serve_.chunk_bytes = chunk_bytes;
     serve_.chunk_count = chunk_count;
     serve_.is_manifest = reply.mime == PageMime::ManifestCbor;
-    const size_t sealed = sealResourceBlob(rng_, rng_ctx_, dm_key, serve_.res_id, serve_.msg_id,
-                                           serve_.total_len, serve_.chunk_bytes, reply.data,
-                                           reply.len, serve_.blob, sizeof(serve_.blob));
+    const size_t sealed = sealResourceBlob(rngGateThunk, &rng_gate_, dm_key, serve_.res_id,
+                                           serve_.msg_id, serve_.total_len, serve_.chunk_bytes,
+                                           reply.data, reply.len, serve_.blob,
+                                           sizeof(serve_.blob));
     secureWipe(dm_key, sizeof(dm_key));
+    if (rng_gate_.failed) noteRngFault();
     if (sealed != serve_.total_len) {
         serve_ = PageServeState{};
         return;
@@ -1841,13 +2072,18 @@ void Engine::tickPageServe(uint64_t now_ms) {
         frame.ttl = config_.default_ttl;
         frame.src = identity_.nodeId();
         frame.dst = serve_.peer;
-        frame.seq = ++seq_;
+        if (!allocateSequence(frame.seq)) {
+            serve_ = PageServeState{};
+            return;
+        }
         uint8_t aad[kHeaderLen];
         frame.aad(aad);
         const size_t body_len = identity_.sealDirectBody(
-            rng_, rng_ctx_, serve_.peer_ident, serve_.msg_id, kPayloadFlagIsManifest, false, aad,
-            serve_.manifest, serve_.manifest_len, frame.body, sizeof(frame.body));
+            rngGateThunk, &rng_gate_, serve_.peer_ident, serve_.msg_id,
+            kPayloadFlagIsManifest, false, aad, serve_.manifest, serve_.manifest_len, frame.body,
+            sizeof(frame.body));
         if (body_len == 0) {
+            if (rng_gate_.failed) noteRngFault();
             serve_ = PageServeState{};
             return;
         }
@@ -1894,7 +2130,10 @@ void Engine::tickPageServe(uint64_t now_ms) {
         frame.dst = serve_.peer;
         const uint32_t bit = 1u << index;
         if ((serve_.sent_mask & bit) == 0) {
-            frame.seq = ++seq_;
+            if (!allocateSequence(frame.seq)) {
+                serve_ = PageServeState{};
+                return;
+            }
             serve_.seqs[index] = frame.seq;
         } else {
             frame.seq = serve_.seqs[index];  // byte-identical retransmission

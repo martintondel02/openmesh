@@ -18,6 +18,7 @@
 #include "openmesh/om_pages.h"
 #include "openmesh/om_power.h"
 #include "openmesh/om_region.h"
+#include "openmesh/om_sequence.h"
 #include "openmesh/om_store.h"
 #include "openmesh/om_types.h"
 
@@ -243,8 +244,21 @@ public:
     // the bridge paces resource batches ~12 s apart, which is longer than a traffic-recency window,
     // so relay deferral must key off the attached link, not off the last frame.
     void setCompanionLinkActive(bool active);
-    // Persist the store queue when dirty (rate-limited by the caller). Returns true when saved.
+    // Persist the store queue when dirty (rate-limited by the caller). Writes a complete
+    // snapshot to the inactive record slot, reads it back, and only then retires the old slot.
+    // Returns true when committed and verified.
     bool saveStore(uint64_t now_ms);
+    // Explicit factory reset (ADR-0017): invalidates old sequence slots by bumping the epoch,
+    // clears the store (and removes its persistence), and resets the in-RAM sequence state.
+    // Identity rotation is a separate operation and is not performed here.
+    bool factoryReset(uint64_t now_ms);
+    // Fail-closed state: false when both sequence slots are invalid or the store could not be
+    // initialised, or after an RNG fault. A blocked engine refuses to originate or relay frames.
+    bool sequenceAvailable() const { return sequence_available_; }
+    bool rngFaulted() const { return rng_faulted_; }
+    bool txBlocked() const { return tx_blocked_; }
+    uint32_t sequenceEpoch() const { return sequence_.epoch(); }
+    uint32_t nextSequence() const { return sequence_.nextSeq(); }
     // Regulatory/config state persistence (region, profile, overrides, mesh settings). Called
     // automatically on accepted ConfigSet changes when a StorageBackend is attached; loaded by
     // begin() so overrides survive a reboot.
@@ -358,7 +372,10 @@ private:
     void tickPageServe(uint64_t now_ms);
     void handlePageServeAck(const NodeId& from, const Ack& ack, uint64_t now_ms);
     uint32_t jitter(uint32_t interval_ms);
-    uint32_t nextRandomId();
+    bool randomId(uint32_t& out);
+    bool allocateSequence(uint32_t& out);
+    void noteRngFault();
+    static bool rngGateThunk(void* ctx, uint8_t* out, size_t len);
     // Recomputes budget configuration, effective power clamp and the override-active flag after
     // a config change (region, profile, overrides, board cap).
     void recomputeRegulatoryPolicy();
@@ -374,9 +391,19 @@ private:
     uint64_t companion_active_until_ms_ = 0;
     uint64_t resource_active_until_ms_ = 0;
     bool companion_link_active_ = false;
-    RngFn rng_ = nullptr;
-    void* rng_ctx_ = nullptr;
+    struct RngGate {
+        RngFn fn = nullptr;
+        void* ctx = nullptr;
+        bool failed = false;
+    } rng_gate_;
     StorageBackend* storage_ = nullptr;
+    SequenceStore sequence_;
+    bool sequence_available_ = true;
+    bool rng_faulted_ = false;
+    bool tx_blocked_ = false;
+    uint32_t store_epoch_ = 0;
+    uint8_t store_slot_ = 0;
+    bool store_slot_valid_ = false;
 
     DedupCache dedup_{};
     StoreQueue store_{};
@@ -422,7 +449,7 @@ private:
     uint64_t last_tick_ms_ = 0;
     uint64_t last_gps_position_ms_ = 0;
     bool started_ = false;
-    uint8_t save_scratch_[StoreQueue::kSerializedSize]{};
+    uint8_t save_scratch_[StoreQueue::kSlotMaxSize]{};
 
     // --- v0.9 page cache --------------------------------------------------------------------
     PageCache pages_{};

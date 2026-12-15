@@ -44,7 +44,6 @@ namespace {
 using namespace om;
 
 constexpr char kSeedFile[] = "om_seed.bin";
-constexpr char kStoreFile[] = "om_store.bin";
 constexpr uint32_t kCompanionTimeoutMs = 90000;
 constexpr uint32_t kBatteryIntervalMs = 30000;
 constexpr uint32_t kStoreSaveIntervalMs = 300000;
@@ -60,7 +59,10 @@ SlipDecoder g_ble_slip;
 Identity g_identity;
 const board::Board* g_board = nullptr;
 
-uint8_t g_store_buffer[StoreQueue::kSerializedSize];
+// Latched fail-closed state: set when identity generation/sealing or the sequence slots cannot
+// be trusted. The loop then refuses all engine TX paths and the condition is surfaced once over
+// the serial console and the companion error event.
+bool g_fail_closed = false;
 
 // Stack budget: the Adafruit nRF52 core runs setup()/loop() on a FreeRTOS task created with
 // LOOP_STACK_SZ = 1024 words = 4 KiB (framework cores/nRF5/main.cpp; xTaskCreate sizes are words).
@@ -172,8 +174,15 @@ bool loadOrCreateIdentity() {
         }
     }
     if (!Identity::generate(hal::randomBytes, nullptr, g_identity)) return false;
-    if (sealSeedAtRest(g_identity.seed, key, hal::randomBytes, nullptr, sealed)) {
-        g_storage.save(kSeedFile, sealed, sizeof(sealed));
+    if (!sealSeedAtRest(g_identity.seed, key, hal::randomBytes, nullptr, sealed)) {
+        // A failed/weak RNG at first boot must not leave a usable identity that could be
+        // regenerated unpredictably on the next boot.
+        g_identity.wipe();
+        return false;
+    }
+    if (!g_storage.save(kSeedFile, sealed, sizeof(sealed))) {
+        g_identity.wipe();
+        return false;
     }
     return true;
 }
@@ -193,7 +202,7 @@ void defaultChannelPsk(const char* name, uint8_t psk[32]) {
     std::memcpy(psk, digest, 32);
 }
 
-void configureEngine() {
+bool configureEngine() {
     EngineConfig config;
     config.cls = NodeClass::Client;
     switch (g_board->default_role) {
@@ -244,18 +253,16 @@ void configureEngine() {
     config.name_len = (uint8_t)std::snprintf(config.name, sizeof(config.name), "%s-%02x%02x",
                                              g_board->id, g_identity.nodeId().b[0],
                                              g_identity.nodeId().b[1]);
-    g_engine.begin(g_identity, config, hal::randomBytes, nullptr, &g_storage);
+    if (!g_engine.begin(g_identity, config, hal::randomBytes, nullptr, &g_storage)) return false;
     uint8_t channel_psk[32];
     defaultChannelPsk(OM_DEFAULT_CHANNEL_NAME, channel_psk);
     // The documented default channel is deliberately public (well-known PSK, see firmware/README
     // and docs/hardware/boards.md). Only channels marked public are eligible for page-cache
     // ingest; companion-added channels stay private unless the boot code marks them.
     g_engine.setChannel(OM_DEFAULT_CHANNEL_NAME, channel_psk, /*public_channel=*/true);
-    size_t store_len = 0;
-    if (g_storage.load(kStoreFile, g_store_buffer, sizeof(g_store_buffer), store_len)) {
-        g_engine.loadStoreBuffer(g_store_buffer, store_len, millis());
-    }
+    // Engine::begin() already loaded the atomic store slots and the sequence state.
     g_engine.start(millis());
+    return true;
 }
 
 void companionSend(const CompanionMsg& msg) {
@@ -372,6 +379,11 @@ const char* radioTxErrorName(int16_t code) {
 #endif
 
 void drainOutbox() {
+    if (g_engine.txBlocked()) {
+        // Fail closed: never let a frame queued before the fault reach the radio.
+        while (g_engine.outbox().size() > 0) g_engine.outbox().removeAt(0);
+        return;
+    }
     uint8_t encoded[kMtu];
     while (g_engine.outbox().size() > 0) {
         // App-forwarded frames and the radio's own control frames jump ahead of relay copies:
@@ -434,6 +446,8 @@ void handleCompanionMessage(const CompanionMsg& msg) {
             g_engine.fillHelloAck(g_tx_msg);
             companionSend(g_tx_msg);
             sendEvent("boot", OM_FW_VERSION);
+            if (g_fail_closed) sendEvent("error", "fail_closed");
+            else if (!g_engine.sequenceAvailable()) sendEvent("error", "sequence_unavailable");
             g_indicators.play(IndicatorEvent::CompanionConnected, (uint32_t)millis());
             break;
         }
@@ -463,7 +477,10 @@ void handleCompanionMessage(const CompanionMsg& msg) {
             break;
         }
         case CompanionType::Tx:
-            if (msg.frame_len > kMtu) {
+            if (g_fail_closed || g_engine.txBlocked()) {
+                sendEvent("error", "tx_disabled_fail_closed");
+                g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
+            } else if (msg.frame_len > kMtu) {
                 sendEvent("error", "frame_too_large");
                 g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
             } else if (!g_engine.originateFromApp(msg.frame, msg.frame_len, millis())) {
@@ -699,18 +716,35 @@ void setup() {
     g_storage.begin();
     Serial.println("[om] storage"); Serial.flush(); delay(150);
     if (!loadOrCreateIdentity()) {
-        sendEvent("error", "identity");
-        Serial.println("[om] identity: ERROR");
+        g_fail_closed = true;
+        sendEvent("error", "identity_rng");
+        g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
+        Serial.println("[om] identity: ERROR (fail closed)");
+        Serial.flush();
     } else {
         Serial.println("[om] identity"); Serial.flush(); delay(150);
     }
-    configureEngine();
+    if (!g_fail_closed && !configureEngine()) {
+        g_fail_closed = true;
+        sendEvent("error", "engine_init");
+        g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
+        Serial.println("[om] engine: ERROR (fail closed)");
+        Serial.flush();
+    } else if (!g_fail_closed) {
+        if (!g_engine.sequenceAvailable()) {
+            sendEvent("error", "sequence_unavailable");
+            g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
+            Serial.println("[om] sequence: ERROR (TX disabled)");
+            Serial.flush();
+        } else {
+            Serial.println("[om] engine"); Serial.flush(); delay(150);
+        }
+    }
     // Apply the (possibly persisted) ui.* indicator policy before the boot/ready patterns, so a
     // persisted ui.quiet suppresses the boot indication too.
     serviceIndicators();
     g_indicators.play(IndicatorEvent::Boot, (uint32_t)millis());
     serviceIndicators();  // light held on for the boot indication
-    Serial.println("[om] engine"); Serial.flush(); delay(150);
     if (g_board->gps.module != board::GnssModule::None) {
         hal::gpsBegin(*g_board);
         Serial.println("[om] gps"); Serial.flush(); delay(150);
@@ -761,7 +795,9 @@ void loop() {
         Serial.flush();
     }
 #endif
-    pollRadio();
+    if (!g_fail_closed) {
+        pollRadio();
+    }
     // Radio health watchdog: a live retune (ConfigSet / app settings push) used to leave the
     // transceiver in standby with the receiver disarmed. The HAL now re-arms on retune and this
     // watchdog recovers any other "deaf but MCU alive" state without rebooting the node.
@@ -829,11 +865,19 @@ void loop() {
 #endif  // OM_BLE_TX_DIAG
 #endif
     applyRadioConfigIfChanged();
-    g_engine.tick(now);
-    drainEvents();
-    drainOutbox();
+    if (!g_fail_closed) {
+        g_engine.tick(now);
+        drainEvents();
+        drainOutbox();
+        static bool s_rng_fault_logged = false;
+        if (g_engine.rngFaulted() && !s_rng_fault_logged) {
+            s_rng_fault_logged = true;
+            Serial.println("[om] RNG fault: TX disabled (fail closed)");
+            Serial.flush();
+        }
+    }
 
-    if (now - g_last_battery_ms >= kBatteryIntervalMs) {
+    if (!g_fail_closed && now - g_last_battery_ms >= kBatteryIntervalMs) {
         g_last_battery_ms = now;
         const BatteryReading reading = hal::readBattery(*g_board);
         g_engine.setBattery(reading, now);
@@ -846,10 +890,12 @@ void loop() {
         const uint64_t wall = hal::wallTimeMs();
         if (wall != 0) g_engine.setWallTime(wall, now);
     }
-    pollGps();
-    pollButton();
+    if (!g_fail_closed) {
+        pollGps();
+        pollButton();
+    }
 
-    if (now - g_last_store_save_ms >= kStoreSaveIntervalMs) {
+    if (!g_fail_closed && now - g_last_store_save_ms >= kStoreSaveIntervalMs) {
         g_last_store_save_ms = now;
         if (g_engine.store().dirty()) g_engine.saveStore(now);
     }

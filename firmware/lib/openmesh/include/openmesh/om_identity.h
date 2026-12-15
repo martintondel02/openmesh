@@ -19,8 +19,17 @@ namespace om {
 // Constant-time wipe used for key material held by the embedder (e.g. the decrypted seed).
 void secureWipe(void* data, size_t len);
 
-// CSPRNG callback supplied by the HAL (nRF52: NRF_RNG, ESP32: esp_fill_random, host: OS).
-using RngFn = void (*)(void* ctx, uint8_t* out, size_t len);
+// CSPRNG callback supplied by the HAL (nRF52: NRF_RNG/SoftDevice, ESP32: esp_fill_random). It
+// must return false when the hardware source could not produce bytes. There is no weaker
+// production fallback: callers abort identity/key/frame generation on failure.
+using RngFn = bool (*)(void* ctx, uint8_t* out, size_t len);
+
+// Fills `out` from `rng` and applies cheap "obviously invalid" checks: a null callback, a false
+// return, all-zero/all-ones, and (for outputs of four bytes or more) a stuck all-identical block
+// or a simple incrementing byte ramp are rejected. On failure `out` is wiped and false is
+// returned. Security-critical callers (identity generation, nonces, seed sealing) must treat
+// that as fatal.
+bool secureRandom(RngFn rng, void* ctx, uint8_t* out, size_t len);
 
 // Encrypts the stored seed at rest with a key derived from a device-unique value. This is
 // obfuscation against casual flash extraction, not protection against an attacker with the

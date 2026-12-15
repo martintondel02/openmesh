@@ -18,6 +18,7 @@ public:
     bool load(const char* name, uint8_t* out, size_t capacity, size_t& len) override;
     bool save(const char* name, const uint8_t* data, size_t len) override;
     bool remove(const char* name) override;
+    bool exists(const char* name) override;
     bool mounted() const { return mounted_; }
 
 private:

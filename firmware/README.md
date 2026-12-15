@@ -19,8 +19,8 @@ firmware/
 │   └── t1000e.cpp  rak4631_solar.cpp  seeed_solar.cpp  heltec_tracker.cpp
 ├── lib/openmesh/               portable protocol library (no Arduino includes)
 │   ├── include/openmesh/       om_types, om_cbor, om_sha256, om_identity, om_messages,
-│   │                           om_dedup, om_region, om_store, om_companion, om_gps,
-│   │                           om_power, om_engine
+│   │                           om_dedup, om_region, om_store, om_sequence, om_companion,
+│   │                           om_gps, om_power, om_engine
 │   ├── src/                    implementations
 │   └── third_party/monocypher/ Monocypher 4.0.2 (BSD-2/CC0) + RFC 8032 ed25519 module
 ├── src/
@@ -90,7 +90,7 @@ $ ./ci/host_tests.sh
 ==> compiler: zig c++
 ==> running firmware protocol tests
 ...
-64 test case(s), 4140 assertion(s), 0 failure(s)
+75 test case(s), 4463 assertion(s), 0 failure(s)
 RESULT: PASS
 ```
 
@@ -99,7 +99,7 @@ The same suite runs under PlatformIO's native environment (verified locally by p
 
 ```
 $ pio test -e native
-64 test cases: 64 succeeded
+75 test cases: 75 succeeded
 ```
 
 Golden vectors in `protocol/vectors/*.json` are replayed as part of the same run. All seven files
@@ -112,8 +112,11 @@ AppMessage/Ack CBOR, resource blob/manifest/chunk/AAD-34 layout and ACK bitmaps,
 payload/chunk/CRC/SLIP encoding. The vector replay adds ~950 assertions on top of the unit tests; seven additional v0.5.0 cases
 cover the region table, profile bandwidth validation, board PA caps, effective power policy, duty
 override capacity/blocking, frequency validation and override persistence.
-If a file is missing (partial checkout) the loader prints a visible `SKIP` and the suite still
-passes.
+The suite also covers the ADR-0017 data-safety layer: sequence-slot alternation/CRC/read-back,
+maximum-valid-slot boot recovery, both-invalid fail-closed refusal, epoch/factory reset, RNG fault
+injection for identity/key/nonce/frame generation, and atomic store snapshots (commit, interrupted
+write, corrupt tail, read-back and legacy migration). If a vector file is missing (partial
+checkout) the loader prints a visible `SKIP` and the suite still passes.
 
 ---
 
@@ -318,6 +321,109 @@ default** and never stores private content:
 The cache core is Arduino-free (`lib/openmesh/om_pages.{h,cpp}`) and host-tested; a build with
 `OM_PAGE_CACHE_BYTES=0` compiles it out and no-ops. New `Stats` entries: `pages_blocks`,
 `pages_bytes`, `pages_served`, `pages_evictions`.
+
+---
+
+## 3.4 Data safety: durable sequences, atomic store snapshots and fail-closed RNG (ADR-0017)
+
+The firmware half of ADR-0017 is implemented in `lib/openmesh/` and is host-tested. **No wire
+format, golden vector or dedup/TTL behaviour changed.** The storage backend remains the
+file/blob `StorageBackend` in `om_store.h`; the layouts below are private to the firmware.
+
+### 3.4.1 Wear-leveled sequence slots
+
+Two fixed 16-byte slots (`om_seq.s0`, `om_seq.s1`) alternate. All multi-byte fields are
+big-endian:
+
+```
+offset size field
+0      4    magic "OQ01"
+4      4    epoch
+8      4    next_seq      (the next value to hand out)
+12     4    crc32(bytes 0..11)
+```
+
+* **Allocation.** A sequence is handed out only after the *older* slot has been written with the
+  incremented `next_seq`, read back, and verified byte-for-byte and by CRC. The sequence is never
+  returned if save or read-back fails; the frame is aborted (no transmission).
+* **Boot.** The engine validates both slots and selects the maximum by `(epoch, next_seq)`. One
+  corrupt/partial slot is ignored; the valid slot wins.
+* **Both slots invalid or unreadable.** The engine latches fail-closed: no local origination and
+  no relay transmits, and an `Error` event with detail `sequence_unavailable` is queued. A board
+  with genuinely empty storage (neither slot nor the legacy blob exists) initialises epoch 1 /
+  `next_seq` 1 and commits slot 0 before the first transmission. A host/native build with **no**
+  `StorageBackend` (the protocol-only test configuration) keeps a RAM-only counter; every real
+  board build passes the persistent backend.
+* **Power loss.** The interrupted write always targets the older slot, and no sequence is returned
+  until the new slot verifies, so a reboot cannot reuse a number that was already transmitted.
+  Unrelated post-commit corruption of the *newest* slot falls back to the previous counter under
+  the ADR's maximum-valid rule; hardware fault injection should cover that case.
+* **Migration.** The pre-ADR `om_seq.bin` blob (`"OMQ", version, last seq`) is read at boot,
+  migrated to epoch 1 / `last+1`, verified, and then removed.
+* **Factory reset.** `Engine::factoryReset()` increments the epoch, commits `next_seq = 1` to the
+  older slot (so a failed reset leaves the pre-reset state intact), then retires the other slot
+  and the legacy blob. Old records can never compare as newer. It also clears the store and its
+  snapshots plus the page cache; identity rotation is a separate operation (and must accompany a
+  reset if the same node id must not reuse wire sequence values).
+* **Wear.** Each locally originated frame costs one 16-byte slot write plus filesystem metadata;
+  the other slot is never touched. No endurance number is claimed here: flash wear must be
+  measured on real boards (ADR-0017 §2.4). There are no fabricated figures in this README.
+
+### 3.4.2 Atomic store records
+
+`StoreOffer`/`StoreWant` behaviour and the in-RAM bounds (`OM_STORE_CAPACITY`) are unchanged. The
+persisted store is now a whole snapshot in one of two slots (`om_store.s0`, `om_store.s1`), never
+overwritten in place:
+
+```
+record:  magic "OMR1" | epoch u32 | payload_len u32 | crc32(payload) u32 | payload
+payload: used u8 | dst 8 | src 8 | msg_ref u32 | seq u32 | stored_at u32 |
+         expires_at u32 | frame_len u8 | frame[240]          (274 bytes)
+slot:    records... | magic "OMC1" | epoch u32 | records_len u32 | record_count u32 |
+         crc32(record region) u32
+```
+
+* The record header precedes its payload, so a reader can reject an incomplete record without
+  trusting its length. The slot **commit trailer is last**: a save is committed only after the
+  complete slot has been written, read back and validated against the intended epoch and record
+  count.
+* Readers ignore incomplete or CRC-corrupt tails: they retain the complete record prefix and mark
+  the queue dirty so the next save republishes a full snapshot. A slot without a valid trailer is
+  never treated as a committed snapshot.
+* A save always targets the inactive slot; the previously committed slot is untouched. On boot the
+  newest complete slot wins (highest epoch); if none is complete, the best partial prefix may be
+  recovered; if nothing is recoverable the store starts empty.
+* **Migration.** The pre-ADR fixed-size `om_store.bin` (`"OMSQ"` + fixed records) is still read
+  once. The next successful save writes the new record slot and removes the legacy blob. No data
+  is lost beyond corrupt tails.
+* **Factory reset.** `Engine::factoryReset()` clears the in-RAM queue and removes both slots and
+  the legacy blob. The next save writes an empty snapshot at the previous epoch + 1 to slot 0,
+  so a failed remove cannot let a stale slot win on boot.
+
+### 3.4.3 Fail-closed RNG
+
+`hal::randomBytes` returns `bool`. Every security-critical use goes through
+`om::secureRandom()`, which rejects a null callback, a `false` return, all-zero/all-ones output,
+and (for outputs of four bytes or more) an all-identical block or a simple byte ramp. Rejected
+bytes are wiped.
+
+There is **no weaker production fallback**: identity generation, seed-at-rest sealing, DM/channel
+nonce generation and resource sealing all abort on failure. In the engine, any RNG fault latches
+`rngFaulted()`/`txBlocked()`, drops queued frames before the radio, refuses further origination and
+relay, and queues an `Error` event with detail `rng_failed`. On a first boot a failed identity or
+seed-sealing write leaves no usable identity and the firmware enters a fail-closed loop that
+surfaces `identity_rng` over USB serial and the error indicator. Host tests inject failing,
+all-zero, all-ones and ramp RNGs; production builds have no injectable fallback path.
+
+### 3.4.4 Hardware QA still required
+
+Host tests cover logic only. The following remain hardware gates (ADR-0017 §3/§4): power-loss
+injection during sequence and store writes, measured flash wear/endurance for the chosen
+filesystem and board, boot after an interrupted write, real-board boot on all four targets, and
+physical RNG fault injection (nRF52 NRF_RNG/SoftDevice and ESP32 `esp_fill_random`). Factory reset
+is exposed as `Engine::factoryReset()` because the v0.9 companion protocol has no factory-reset
+command; wiring it to a product/UI reset action is a separate contract change. Android-side
+ADR-0017 items are out of scope for this firmware change.
 
 ---
 

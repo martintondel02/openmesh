@@ -49,6 +49,10 @@ int main(int argc, char** argv) {
     RUN_TEST(test_dedup_cache);
     RUN_TEST(test_store_queue);
     RUN_TEST(test_store_serialization);
+    RUN_TEST(test_sequence_slot_persistence);
+    RUN_TEST(test_engine_sequence_persistence);
+    RUN_TEST(test_rng_fail_closed);
+    RUN_TEST(test_atomic_store_records);
     RUN_TEST(test_airtime_and_budget);
     RUN_TEST(test_gps_nmea);
     RUN_TEST(test_battery_ocv);

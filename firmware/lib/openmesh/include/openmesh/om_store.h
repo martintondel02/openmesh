@@ -28,6 +28,13 @@ public:
     virtual bool load(const char* name, uint8_t* out, size_t capacity, size_t& len) = 0;
     virtual bool save(const char* name, const uint8_t* data, size_t len) = 0;
     virtual bool remove(const char* name) = 0;
+    // Distinguishes "missing" from "present but unreadable" where the filesystem can. Sequence
+    // persistence uses this to fail closed on a corrupt/unreadable slot instead of treating it
+    // as a fresh device. Backends without a cheap existence check may keep the default.
+    virtual bool exists(const char* name) {
+        (void)name;
+        return false;
+    }
 };
 
 struct StoredEnvelope {
@@ -47,7 +54,21 @@ public:
     static constexpr size_t kCapacity = OM_STORE_CAPACITY;
     static constexpr size_t kRecordSize =
         1 + 8 + 8 + 4 + 4 + 4 + 4 + 1 + kMtu + 4;  // includes trailing CRC32
+    // Legacy (pre-ADR-0017) overwrite-in-place blob: magic + fixed records. Still read for
+    // migration; new writes use the record-slot format below.
     static constexpr size_t kSerializedSize = 4 + kCapacity * kRecordSize;  // magic + records
+    static constexpr size_t kEnvelopePayloadSize = kRecordSize - 4;  // record bytes without CRC
+    // Record header: magic "OMR1" | epoch | payload_len | crc32(payload). Header first, so a
+    // reader can reject an incomplete record without trusting its payload.
+    static constexpr size_t kSlotRecordHeaderSize = 16;
+    // Trailing commit marker, written last in the slot byte stream: readers only trust a slot
+    // whose trailer matches the records region. A partial write has no valid trailer.
+    static constexpr size_t kSlotTrailerSize = 20;
+    static constexpr size_t kSlotMaxSize =
+        kSlotTrailerSize + kCapacity * (kSlotRecordHeaderSize + kEnvelopePayloadSize);
+    static constexpr uint8_t kSlotCount = 2;
+    static constexpr const char* kSlotName[kSlotCount] = {"om_store.s0", "om_store.s1"};
+    static constexpr const char* kLegacyName = "om_store.bin";
 
     explicit StoreQueue(uint32_t ttl_ms = (uint32_t)kStoreTtlMs) : ttl_ms_(ttl_ms) {}
 
@@ -65,10 +86,29 @@ public:
     bool dirty() const { return dirty_; }
     void clearDirty() { dirty_ = false; }
 
-    // Fixed-size serialisation for the board flash backend (little-endian fields, CRC32 per
-    // record, magic "OMSQ" at the front).
+    // Legacy fixed-size serialisation for the board flash backend (big-endian fields, CRC32 per
+    // record, magic "OMSQ" at the front). Kept for reading old blobs and for API compatibility.
     size_t serialize(uint8_t* out, size_t capacity) const;
     bool deserialize(const uint8_t* data, size_t len, uint64_t now_ms);
+
+    // Atomic record-slot format (ADR-0017 §2 "Firmware", item 3). Each used envelope is written
+    // as record header || payload, followed by a commit trailer at the end of the slot. The
+    // trailer is the commit point; a slot without a valid trailer is Partial at best and a
+    // reader ignores any incomplete/corrupt record tail. `serializeSlot` returns the bytes
+    // written (records + trailer) or 0 when the buffer is too small.
+    size_t serializeSlot(uint8_t* out, size_t capacity, uint32_t epoch) const;
+    enum class SlotState : uint8_t { Invalid = 0, Partial = 1, Complete = 2 };
+    // Parses a slot into this queue. For Partial slots the complete record prefix is retained
+    // and dirty_ is set so the next save republishes a full snapshot.
+    SlotState deserializeSlot(const uint8_t* data, size_t len, uint64_t now_ms);
+    // Read-only probe: returns Complete / Partial / Invalid and the slot's epoch / record count.
+    static SlotState inspectSlot(const uint8_t* data, size_t len, uint32_t& epoch,
+                                 uint32_t& record_count);
+    // Read-back verification after a save: the slot must decode completely and match the epoch
+    // and record count we intended to commit.
+    static bool validateSlot(const uint8_t* data, size_t len, uint32_t epoch,
+                             uint32_t record_count);
+    static bool slotNameValid(uint8_t index) { return index < kSlotCount; }
 
 private:
     static bool expired(const StoredEnvelope& e, uint32_t now32) {

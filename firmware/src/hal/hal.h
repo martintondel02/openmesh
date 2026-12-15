@@ -18,8 +18,10 @@ namespace hal {
 
 // Monotonic milliseconds since boot.
 uint64_t nowMs();
-// Fills `out` from the hardware CSPRNG (nRF52 NRF_RNG, ESP32 esp_random, fallback XorShift).
-void randomBytes(void* ctx, uint8_t* out, size_t len);
+// Fills `out` from the hardware CSPRNG (nRF52 NRF_RNG/SoftDevice, ESP32 esp_fill_random).
+// Returns false when the source could not produce bytes. There is no weaker production fallback;
+// the engine and identity code fail closed on a false return.
+bool randomBytes(void* ctx, uint8_t* out, size_t len);
 // Busy/light sleep for `ms`; deep-sleep friendly on both MCUs.
 void sleepMs(uint32_t ms);
 
