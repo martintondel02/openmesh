@@ -90,7 +90,7 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 | Android page device/instrumentation QA | Not yet; page tests are JVM unit tests. |
 | Page deltas for image/asset changes | v0.9 deltas are page-level only; publish the full site when assets change. |
 | OpenWeb mirroring activation review | Implemented in v1.1.0, opt-in and off by default; **shipped in v1.1.0** and needs the external security review before activation. See the [mirroring contract](../design/pages-mirroring.md) and [ADR-0019](../adr/0019-openweb-mirroring.md). |
-| Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
+| Forms, actions, feeds, signed WASM apps | v1.3, with their own ADRs. |
 
 ---
 
@@ -580,8 +580,8 @@ factory reset clears the page store, including private data.
 | Android page device/instrumentation QA | v1.1 release gate | Page tests are JVM unit tests today |
 | Message → `om://` link action on Android/CLI | later | The web client renders explicit open-in-Pages buttons; Android and CLI copy/paste |
 | Deltas for image/asset changes | later | Page-level deltas only in v0.9; full republish for asset changes |
-| Feeds, forms, declarative actions, signed WASM apps | v1.1 | ADR-0020 (planned); capability sandbox before any code |
-| NomadNet/Micron import | v1.1 | Licence review and mapping to OMPage |
+| Feeds, forms, declarative actions, signed WASM apps | v1.3 | ADR-0020 (planned); capability sandbox before any code |
+| NomadNet/Micron import | v1.3 | Licence review and mapping to OMPage |
 
 ## 10. Verification notes
 

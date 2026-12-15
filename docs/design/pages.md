@@ -9,7 +9,7 @@
 [media tiers](media-tiers.md) (airtime labels and size policy precedent),
 [UX & help system](ux-help-system.md) (beginner copy and no-dead-end rules),
 [NomadNet bridge research](../research/nomadnet-bridge.md) §6 (Micron page model, prior art),
-[ROADMAP §4](../ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11).
+[ROADMAP §4](../ROADMAP.md#4-next-openweb-clients-and-apps-v08--v13).
 
 > Goal: make **mesh-native sites** readable on a 240-byte, duty-cycled channel without shipping
 > a browser. A site is a signed, content-addressed set of small declarative page documents
@@ -44,7 +44,8 @@ executes remote code, which the project explicitly refuses by default
 ### 1.2 What ships instead
 
 1. **Presentation is client code.** The renderer (React on web, Compose on Android, text in the
-   TUI) owns layout, typography, colours and accessibility. Pages carry structure and text only.
+   TUI; SwiftUI on iOS is planned for v1.2) owns layout, typography, colours and accessibility.
+   Pages carry structure and text only.
 2. **Pages are tiny declarative documents.** OMPage v1 is a flat list of blocks (heading,
    paragraph, list, quote, code, table, image reference, link, divider, callout) with hard size
    limits (§4).
@@ -77,8 +78,8 @@ placeholders rather than errors — but changes the properties that matter for a
 | Discovery | link-following between nodes | explicit `om://` address; no auto-crawl |
 | Rich blocks | some (tables, forms, images) | tables and image references in v1; forms later |
 
-The Micron parser is prior art for the *model*, not code to copy; v1.1 plans a NomadNet importer
-that maps Micron into OMPage ([ROADMAP v1.1](../ROADMAP.md#v11--apps--interop-24-focused-weeks)).
+The Micron parser is prior art for the *model*, not code to copy; v1.3 plans a NomadNet importer
+that maps Micron into OMPage ([ROADMAP v1.3](../ROADMAP.md#v13--apps--interop)).
 
 ---
 
@@ -241,8 +242,8 @@ Explicitly **not allowed** in v1, enforced by the packer *and* the renderer:
 * automatic loading of anything: a link is opened only on an explicit user action; images (v0.9)
   are fetched only after an explicit "load image (≈N s radio time)" action, through the bridge's
   per-block route (`GET /api/pages/sites/:key/block/:id`, §6.3), never from a URL in the page;
-* forms, buttons, actions or any server-side state (v1.1 at the earliest, with its own ADR);
-* WASM or any executable bundle (v1.1 at the earliest, future ADR-0020 planned, see §9 and [ADR-0013](../adr/0013-openweb-pages.md#7-deferrals-and-owners)).
+* forms, buttons, actions or any server-side state (v1.3 at the earliest, with its own ADR);
+* WASM or any executable bundle (v1.3 at the earliest, future ADR-0020 planned, see §9 and [ADR-0013](../adr/0013-openweb-pages.md#7-deferrals-and-owners)).
 
 A `link` whose `to` is an `http(s)://` URL is a pack error. If a hostile/broken site transmits one
 anyway, the renderer shows the text with a "blocked external link" note and does not navigate.
@@ -730,10 +731,11 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 | Block-level deltas and version manifests (typical update: 100–800 B changed content, ≈1 KiB signed envelope) | v0.9 | delta encoding, request/version protocol, stale-block GC — contract: [pages-deltas.md](pages-deltas.md) (v0.9) |
 | Site catalog / announce and discovery (so an address is not the only entry point) | v0.9 | [catalog/announce contract](pages-catalog.md): core format + fixture landed; bridge store/REST/WS, CLI and web discovery UI follow in the same milestone; entries are unverified hints, the signed manifest stays the only provenance |
 | Android Compose renderer parity against the same fixtures | v0.9 | UniFFI surface for pages, fixture replay in the JVM suite |
+| iOS SwiftUI renderer parity against the same fixtures | v1.2 (planned) | [ROADMAP §4.4 v1.2](../ROADMAP.md#v12--ios-client-swiftui--uniffi--ble), [ADR 0021](../adr/0021-ios-client.md) (Proposed); same schema and golden fixtures, no page-contract change |
 | Image tiers inside bundles and profile-aware "load images" | v0.9 (this slice) | image block fetch UX, size/tier table reuse, per-image airtime labels — implemented as the v0.9 image policy, `image-site` fixture and `/block/:id` read |
 | Backbone URL→OMPage mirroring, provenance labels, sanitisation, takedown | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); contract [pages-mirroring.md](pages-mirroring.md) |
-| Signed WASM app bundles with a capability sandbox | v1.1 | [ADR-0020 (planned)](../adr/0013-openweb-pages.md#7-deferrals-and-owners) (threat model before any code) |
-| Forms, declarative actions, feeds, NomadNet/Micron import | v1.1 | request payloads/permissions model; importer licence review |
+| Signed WASM app bundles with a capability sandbox | v1.3 | [ADR-0020 (planned)](../adr/0013-openweb-pages.md#7-deferrals-and-owners) (threat model before any code) |
+| Forms, declarative actions, feeds, NomadNet/Micron import | v1.3 | request payloads/permissions model; importer licence review |
 
 ---
 
@@ -741,11 +743,11 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 
 | ROADMAP §7 item | Status in this proposal |
 | --- | --- |
-| **1. OMPage schema details (components, actions, feeds) and renderer parity policy** | **Resolved for static pages**: §4 defines the v1 block set and limits; §5 fixes JSON/CBOR and the signature; parity policy = one normative schema + golden fixtures in `content/pages/`, web is the reference renderer in v0.8, Android passes the same fixtures in v0.9, TUI renders the text subset. **Actions/feeds deferred** to the v1.1 apps arc (they need request payloads, permissions and state — [ROADMAP v1.1](../ROADMAP.md#v11--apps--interop-24-focused-weeks)). |
+| **1. OMPage schema details (components, actions, feeds) and renderer parity policy** | **Resolved for static pages**: §4 defines the v1 block set and limits; §5 fixes JSON/CBOR and the signature; parity policy = one normative schema + golden fixtures in `content/pages/`, web is the reference renderer in v0.8, Android passes the same fixtures in v0.9, TUI renders the text subset. **Actions/feeds deferred** to the v1.3 apps arc (they need request payloads, permissions and state — [ROADMAP v1.3](../ROADMAP.md#v13--apps--interop)). |
 | **2. Bundle size caps and cache quota defaults per board class** | **Partially resolved**: page/block caps follow the existing profile policy (§6.2); bridge quota defaults proposed in §8.3. **Board-class defaults deferred to v0.9** with the repeater cache, because flash wear data does not exist yet. |
 | **3. Mirroring policy** | **Resolved by [ADR-0019](../adr/0019-openweb-mirroring.md)** (accepted 2026-12-15; implemented opt-in/off by default): opt-in URL→OMPage mirroring, text-only sanitisation, signed provenance, takedown and quotas; contract [pages-mirroring.md](pages-mirroring.md). ADR-0018 is the hardware-status-indicators decision. |
 | **4. Cache placement (bridge / room server / repeater / all)** | **Resolved for v0.8**: bridge-only durable cache, clients cache only what they render, repeaters opt in during v0.9. Never a silent repeater cache. |
-| **5. WASM app sandbox threat model before v1.1** | **Scoped out of v0.8** (non-goal). No executable content in pages; the sandbox threat model needs **ADR-0020 (planned)** before the v1.1 apps arc. Keep the mirroring decision ([ADR-0019](../adr/0019-openweb-mirroring.md)) and the sandbox decision separate; they have different review boundaries. |
+| **5. WASM app sandbox threat model before the v1.3 apps arc** | **Scoped out of v0.8** (non-goal). No executable content in pages; the sandbox threat model needs **ADR-0020 (planned)** before the v1.3 apps arc. Keep the mirroring decision ([ADR-0019](../adr/0019-openweb-mirroring.md)) and the sandbox decision separate; they have different review boundaries. |
 
 Unresolved owner decisions are listed in §11.
 
@@ -854,7 +856,7 @@ The owner signed off on all ten items; these are now decisions recorded in
    be added later, not required for v0.8.
 7. **Request policy.** 1 request/s/sender, 60/min/sender, 20 s client timeout, serve-cached-only,
    no proxying.
-8. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.1).
+8. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.3).
 9. **MCP scope.** Read-only `pages_get`/`pages_cache` plus confirm-gated `pages_publish`; help topic
    "Pages and sites".
 10. **Link activation.** Explicit confirmation before opening an `om://` link; no OS protocol

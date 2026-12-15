@@ -247,7 +247,7 @@ anchors; required by the UX spec for controls that cost airtime, battery or priv
 
 ## OpenWeb pages (v0.8; v0.9 mirroring)
 
-**OpenWeb** — the mesh-native sites arc ([ROADMAP §4](ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11)):
+**OpenWeb** — the mesh-native sites arc ([ROADMAP §4](ROADMAP.md#4-next-openweb-clients-and-apps-v08--v13)):
 small declarative pages published once as a signed, content-addressed bundle and rendered by the
 client, instead of streaming HTML/JS over LoRa. Contract:
 [ADR-0013](adr/0013-openweb-pages.md) (proposed) and [pages.md](design/pages.md).

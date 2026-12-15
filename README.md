@@ -88,11 +88,17 @@ The full list with evidence is in [FEATURES.md](docs/FEATURES.md#what-openmesh-d
 > OBB/2 is opt-in and off by default pending external review · OpenWeb mirroring is off by default
 > in v1.1.0 and gated on external review ·
 > Android still lacks a bridge REST client, page image fetching, passive page serving and device
-> QA · no WASM apps, feeds, forms or declarative actions · no iOS · no Play
-> Store/F-Droid listing · no regular-web browsing over LoRa.
+> QA · no WASM apps, feeds, forms or declarative actions · no iOS app yet
+> ([planned for v1.2](docs/ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) ·
+> [ADR 0021](docs/adr/0021-ios-client.md)) · no Play Store/F-Droid listing · no regular-web
+> browsing over LoRa.
 
 Airtime and first-paint figures are **computed estimates** unless explicitly labelled measured.
 There is no account recovery and no cloud backup; your identity seed is the identity.
+
+**Planned next:** the native iOS client (v1.2 — SwiftUI + UniFFI + BLE, owner-gated and not built
+yet) — [roadmap](docs/ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) ·
+[ADR 0021](docs/adr/0021-ios-client.md).
 
 ---
 

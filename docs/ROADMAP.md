@@ -69,6 +69,11 @@ ADR-0017 device/hardware QA, and mirroring activation (off by default). Owner de
 2026-12-15: ADR-0019 and ADR-0015 accepted, ADR-0016 design accepted with OBB/2 still default-off,
 delta metric settled as 100–800 B changed content inside a ≈1 KiB signed envelope.
 
+**Next milestone (planned, not shipped):** [v1.2 — iOS client](#v12--ios-client-swiftui--uniffi--ble)
+— SwiftUI + UniFFI + BLE, [ADR 0021](adr/0021-ios-client.md) **Proposed** with a Phase 0
+feasibility spike; [Apps & interop](#v13--apps--interop) moves to v1.3. No iOS code exists in the
+tree; the web/PWA in Safari (with a reachable bridge) remains the interim path.
+
 ---
 
 ## 3. North star and non-goals
@@ -91,10 +96,12 @@ without a cloud account in the middle.
 
 ---
 
-## 4. Next: OpenWeb — pages over the mesh (v0.8 → v1.1)
+## 4. Next: OpenWeb, clients and apps (v0.8 → v1.3)
 
-The next product arc is **mesh-native pages and small web apps**: NomadNet-style publishing, but
-better looking, faster after first load, and capable of more than text.
+The product arc since v0.8 is **mesh-native pages and small web apps**: NomadNet-style publishing,
+but better looking, faster after first load, and capable of more than text. The milestones in §4.4
+also carry the work after that arc: the native iOS client (v1.2, planned) and apps & interop (v1.3,
+planned).
 
 ### 4.1 The idea in one paragraph
 
@@ -210,7 +217,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   - [ ] external crypto/security review findings triaged and fixed — **owner/external review**;
     this also gates flipping OBB/2's default and the ADR-0015/0016/0019 acceptances.
 
-#### v1.1 — OpenWeb completion + Apps & interop *(OpenWeb completion shipped in v1.1.0, 2026-12-15; Apps & interop next)*
+#### v1.1 — OpenWeb completion *(shipped in v1.1.0, 2026-12-15)*
 
 - **OpenWeb completion (agent-doable):** OpenWeb mirroring is accepted
   ([ADR-0019](adr/0019-openweb-mirroring.md), all recommended defaults confirmed 2026-12-15) and is
@@ -222,12 +229,467 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   (off by default), Android mesh fetch/cache/catalog, web/CLI flow-C, message → `om://` links,
   `openmesh_pages_catalog` (33 tools). Still open: image/asset deltas, Android bridge REST client,
   page images on Android, passive page serving, and external review of mirroring.
-- **Apps & interop (next):** feeds, forms and declarative actions; optional **signed WASM app bundles**
+- Exit criteria (met in v1.1.0, with the open gaps kept explicit):
+  - [x] mirroring is opt-in, off by default, signed-provenance and labelled (implemented behind
+    `enabled=false`, with REST/CLI/web/MCP surfaces).
+  - [x] Android mesh page pipeline in v1.1.0: explicit flow-C fetch, verified on-device cache and
+    catalog hints; web/CLI flow-C, message → `om://` links, catalog MCP tool (33 tools).
+  - [x] no OMP/1 wire change and `protocol/vectors/` byte-identical.
+  - [ ] external security review of mirroring — **owner/external**; the default stays off until
+    it signs off.
+  - [ ] image/asset deltas, Android bridge REST client, page images on Android and passive page
+    serving — explicitly still open and not claimed shipped.
+
+#### v1.2 — iOS client (SwiftUI + UniFFI + BLE)
+
+**Planned — not started; owner-gated.** No iOS app, TestFlight build or App Store listing exists in
+the tree. Phase 0 is a go/no-go spike and the effort numbers below are planning estimates, not
+commitments. Decision record: [ADR 0021](adr/0021-ios-client.md) (**Proposed**).
+
+**Why v1.2, and why ahead of Apps & interop.** v1.1.0 completes OpenWeb. The next client-shaped
+deliverable is a native iPhone app: iOS has no app in the tree today, and the only Apple path is
+the web/PWA client in Safari where a bridge is reachable — no Web Bluetooth, no background mesh and
+no native notifications. Android is the working reference: a standalone client with the Rust OMP/1
+engine on the phone through UniFFI and a BLE/USB companion link (301 JVM test methods in 36 test
+files, 5,519 lines; 88 app Kotlin files, 20,690 lines; counted 2026-12-15). The firmware has the
+same BLE NUS companion compiled into all four boards; a host BLE NUS session is verified on the
+T1000-E and BLE advertising/coexistence on the RAK4631, while the other two boards still need
+hardware bring-up. The owner has no Mac, so this plan is built around a Mac-less loop: **xtool on
+Linux** for the local build → install → BLE-test loop (conditional on the Xcode.xip licence gate
+below) and a **GitHub Actions macOS runner** for simulator tests and TestFlight. Apps & interop
+keeps its scope and exit criteria unchanged and moves to **v1.3** — it was sketched as v1.2 in the
+dependency diagram before this plan, does not depend on iOS, and its WASM sandbox needs the planned
+ADR 0020 first. The SVG roadmap band is redrawn to v1.2 iOS → v1.3 Apps & interop → later
+interop/OMP/2.
+
+**Goal and target experience.** A standalone iPhone client: the OMP/1 engine runs on the phone
+through `openmesh-ffi`; the LoRa radio is a BLE companion. No bridge, server or account is
+required. The first release aims at the core live-mesh experience Android already has plus the
+v1.1 page pipeline and iOS-native behaviour:
+
+- **Onboarding:** role → country/name → secure setup, reusing `content/presets/setup.json` and the
+  same beginner/advanced split as web and Android.
+- **Live mesh:** direct messages and channels (including Public Mesh), delivery/read ticks,
+  retries, known nodes with role/hops/signal/battery, and a radio screen with
+  firmware/region/profile and counters.
+- **iOS-native:** local notifications (sender/channel and preview, never media), a Keychain-backed
+  identity, background BLE wake-ups where iOS allows them, and a TestFlight/device install path —
+  not a public App Store listing before the owner/legal decision.
+- **Pages:** explicit flow-C fetch, on-device verified cache, Public Mesh catalog hints marked
+  **UNVERIFIED HINT**, and mirror provenance from the signed manifest.
+- **Media and voice:** the shared tiers and Codec2 voice through the FFI, with the same
+  actual-bytes/airtime/duty confirmation before sending.
+- **Map:** nodes and positions on a map (MapLibre Native iOS, or a leaner first cut if the
+  integration slips); a list fallback always shows the same data.
+- **First release target:** an internal TestFlight build (paid program) and/or a free-Apple-ID
+  device build for the owner (the latter via xtool if the licence review permits it); a public App
+  Store release is a separate owner decision.
+
+**Scope and explicit non-goals for the first iOS release (v1.2.0).**
+
+- **In scope:** identity/onboarding, Keychain storage, BLE companion transport, direct messages,
+  channels, known nodes, local store, local notifications, media/voice, map, QR/invites, OMBK1
+  backup/restore if the FFI extraction lands (see dependencies), OMPage reader/cache/catalog/
+  mirror provenance, bundled help, settings, accessibility basics, and background BLE + state
+  restoration. Bridge-over-LAN is optional and not required for v1 (owner decision).
+- **Not in scope for v1:** a public App Store release before the licence/legal decision; USB serial
+  / MFi (`ExternalAccessory`) — iOS has no practical general USB-CDC path and BLE is the radio
+  link; Android, bridge or firmware feature work; OMP/2 or any wire change; watchOS; an
+  iPad-optimised layout; cloud push/APNs, accounts, multi-device identity sync or cloud backup;
+  passive page serving, a bridge REST client and the other known Android page gaps; page image
+  fetch/render; WASM apps/forms/feeds (v1.3, ADR 0020); and a Linux-side iOS Simulator (it needs
+  macOS — CI provides it).
+
+**Architecture.**
+
+| Layer | iOS choice | Status / note |
+| --- | --- | --- |
+| App | SwiftUI, iPhone-first, shared design language; accessibility basics (Dynamic Type, VoiceOver labels, contrast, 44 pt targets, reduce motion, no colour-only delivery states) | New code; web/Android are the UX reference. No webview, no remote code. |
+| Engine | `openmesh-ffi` UniFFI 0.28 Swift bindings; one `OpenMeshNode` owned by a Swift actor; tick loop while active (Android ticks every 250 ms); events polled; outbound frames → BLE | FFI surface exists in the crate; Swift binding generation is a Phase 0 spike. `SecRandomCopyBytes` supplies the 32-byte seed (no seed-generation export today). |
+| Rust link | `cargo build -p openmesh-ffi --target aarch64-apple-ios` + an Apple-Silicon simulator slice; `staticlib` or an XCFramework `.binaryTarget` | **Spike.** The crate builds `lib`+`cdylib` today; its dependency tree is the shared core plus pure-Rust `codec2`/`ravif` (ASM off, no `cc`/`ring`/OpenSSL), so no C/NDK-style toolchain is expected — but the link must be proven. |
+| BLE transport | CoreBluetooth central on the NUS service (`6E400001-…`), RX write (`6E400002-…`), TX notify (`6E400003-…`); scan filtered on the service UUID; notifications enabled on TX **before** `Hello`; chunking by `maximumWriteValueLength`; SLIP + CRC-16/CCITT-FALSE + CBOR; link phases, 15 s `Ping`+`Stats` keep-alive, STALE after 30 s silence and manual Retry as on Android | Android reference: `BleTransport.kt`, `FramedCompanionClient.kt`, `LinkProgress.kt`. The link is not mutually authenticated in v1 (physical access is the trust boundary, [COMPANION-API](architecture/COMPANION-API.md) §6) and the app must say so. Only the T1000-E and RAK4631 advertise an `OpenMesh …` name today; do not depend on that prefix. |
+| Identity | 32-byte seed from `SecRandomCopyBytes`; seed and the opaque engine-state export (contains channel keys) in Keychain/encrypted at rest; `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (readable by background work after first unlock, not migrated to another device); OMBK1 export/restore | Mirrors Android's Keystore-wrapped seed + DataStore state. OMBK1 lives in `openmesh-bridge/src/identity_backup.rs` and is scoped to the bridge identity today — FFI exposure is a dependency; format unchanged. |
+| Local store | SwiftData (iOS 17+) or SQLite/GRDB if the minimum iOS version is lower: messages/threads, contacts, channels, nodes, read/queued state, drafts, page-cache metadata; engine state separate | Minimum iOS version is an owner gate; store choice fixed in Phase 0. |
+| Notifications | `UNUserNotificationCenter` local notifications only: sender/channel + preview, never media; tap opens the thread; mark-read on open | No APNs, no cloud push, no account. Background delivery is best-effort; store-and-forward is the delivery safety net. |
+| Pages | SwiftUI renderer for OMPage v1 (no HTML/CSS/JS, explicit image load, external links blocked, callouts); golden fixtures replay in Swift tests; on-device cache 64 MiB global / 1 MiB per site / 1,024 sites, LRU, private/session-only never persisted; explicit flow-C fetch with Rust-core verification; catalog hints as **UNVERIFIED HINT**; mirror provenance with the mandatory mirrored-copy label | Same schema/parity policy as web/Android ([pages.md](design/pages.md)); Android pipeline is the reference. The FFI verifies manifests/blocks but `FfiManifestInfo` drops the signed `mirror` map, and the block tree/catalog merge are app-side — additive FFI fields or a Swift port validated against the same fixtures (see dependencies). Page image fetch stays deferred. |
+| Media/voice | Images: platform downscale → AVIF via FFI `encode_avif`, honest labelled fallback; voice: 8 kHz mono PCM → FFI `openmesh_voice_encode/decode` for Codec2 tiny/medium, platform codec for high (Opus/AAC support to verify); tiers and airtime/duty preview from shared `content/presets/media.json` + engine counters | FFI exports verified; high-tier iOS codec and camera/picker permissions are Phase 2 items. Large files stay impractical and the UI says so. |
+| Map | MapLibre Native iOS via SwiftPM if it integrates cleanly (BSD-2-Clause, iOS 15.5+ at research time); otherwise a leaner first cut without offline packs; attribution/licence/NOTICE | Offline tiles/basemap policy is part of the Phase 2 decision; no navigation, traffic or address search. |
+| Bridge-over-LAN | Optional and off by default; if the owner wants it: opt-in WS/REST client to a reachable bridge, `NSLocalNetworkUsageDescription` + ATS exception | Not required for v1. The bridge API is loopback-only by default and binding it to a LAN address is documented as unsafe; this adds privacy/App Review surface and is scoped separately. |
+| Help/settings | Bundle the 20-topic help corpus offline (single source `content/help/`, read-only in the app); settings for beginner/advanced, region/profile, radio config via `ConfigSet`, notifications, airtime, identity backup, About/licences | The help corpus still says "no iOS app"; it is updated when iOS actually ships (not in this plan), keeping `content/help/index.json` exact. |
+
+**Engine and transport notes.**
+
+- **No callbacks across FFI.** The engine actor polls events and returns outbound frames with each
+  call, exactly like Android's `UniFfiEngineBridge`; it serialises engine access and turns outbound
+  frames into BLE writes. `tick(nowMs)` runs on an in-app timer while active and on wake-ups, not
+  as a background daemon. State export/import plus Android's sequence-floor handling are reused so
+  a stale state restore can never reuse a frame sequence. Blocking FFI calls run off the main actor.
+- **BLE framing is the companion API, not a new protocol.** `Hello`/`HelloAck` (`proto`,
+  `max_frame`, firmware/region/profile), `Tx`/`Rx` (whole OMP frames), `ConfigGet`/`ConfigSet`,
+  `Stats`, `Ping`/`Pong`, `Event`; SLIP delimiters `0xC0` with `0xDB` escapes, the `OM` chunk with
+  CRC-16/CCITT-FALSE, CBOR payload, max 1024-byte companion payload. Android requests ATT MTU 247
+  and lets the Nordic library split writes; iOS cannot request a numeric MTU and must read
+  `maximumWriteValueLength(for:)` after connect and chunk/reassemble accordingly. **Preferred:**
+  export `openmesh_core::companion`'s codec through UniFFI so iOS does not re-implement SLIP/CBOR;
+  a Swift port of Android's `SlipFraming`/`CborCodec` is the fallback only if the export slips.
+- **SwiftPM layout.** `apps/ios/` holds one SwiftPM package with thin layers: `OpenMeshFFI`
+  (prebuilt Rust artifact + generated Swift bindings — build output, never hand-edited),
+  `OpenMeshKit` (engine actor, BLE, store, pages, media helpers), `OpenMeshApp` (thin SwiftUI app
+  target) and test targets. `xtool.yml` carries `bundleID`, `infoPath`, `entitlementsPath`,
+  `iconPath` and resources; xtool build products and generated bindings are gitignored. The same
+  sources must build under xtool on Linux and under Xcode/`xcodebuild` on the macOS runner;
+  whether CI uses xtool or a thin Xcode project for simulator/TestFlight is a Phase 0 decision.
+
+**Toolchain and Mac-less workflow.** The xtool branch depends on the Xcode.xip licence gate
+described after the table; the macOS-CI/TestFlight fallback is part of the plan, not an afterthought.
+
+| Loop | What runs there | Status / limits |
+| --- | --- | --- |
+| Local dev (Linux) | Rust host tests; an iOS FFI build script (mirroring `apps/android/scripts/build-ffi.sh`) builds the `aarch64-apple-ios` slice and Swift bindings; xtool builds the app, signs/installs/launches on a USB iPhone; manual BLE QA — **conditional on the Xcode.xip licence answer below** | **xtool** (MIT; Linux/WSL/macOS): v1.24.0 stable (2026-10-26) and v2.0.0-beta.2 (2026-11-25) at research time. v2 adds hot reload, Xcode-project builds and macOS apps; v2 is beta and simulator/hot-reload is macOS-only, so v1.24 is the baseline. Linux needs Swift 6.4, usbmuxd, and an `Xcode.xip` from Apple's developer downloads (Apple ID + licence acceptance; xtool's current docs name Xcode 27.1). |
+| xtool surface | `xtool setup`/`auth`/`sdk` (login, Xcode.xip → Darwin Swift SDK), `xtool new`, `xtool dev build`/`run` (there is no top-level `xtool build`), `xtool devices`/`install`/`uninstall`/`launch`, `xtool ds` list commands (cert/App ID/profile creation is automatic); `xtool.yml` (`version` = 1, `bundleID`/`orgID`, `product`, `infoPath`, `entitlementsPath`, `iconPath`, `resources`, `extensions[]`; v2 beta adds project/scheme); login by API key (paid program, App Store Connect Team Key with App Manager role) or password (any Apple ID; uses private Apple APIs and a third-party Anisette service; xtool advises a throwaway ID) | No TestFlight/App Store upload from xtool. Device installs get an `XTL-<identity>.` bundle-ID prefix today, including paid accounts (xtool's docs say lifting it for paid members is future work). Linux has no asset catalogs, App Intents or storyboards; entitlements/capabilities must be mapped or configured on the Developer Services side. |
+| CI (GitHub Actions) | macOS job: build Rust device + simulator slices, run simulator tests (engine bridge, store, companion state machine with a fake transport, golden page fixtures), archive/sign/upload TestFlight with an App Store Connect API key (JWT) using `xcrun altool --upload-app` or Transporter | **No local simulator on Linux.** Standard GitHub-hosted runners are free and unlimited on public repositories; at research time public macOS labels include `macos-15`, `macos-26`, `xcode-27` (defaults to Xcode 27.1) and `macos-latest` — pin an explicit label and Xcode; larger runners are billed. `altool`/Transporter are macOS-only; there is no verified pure-Linux TestFlight upload path. `release.yml` already uses `macos-latest` for the macOS bridge binary; there is no iOS job today. The upload path is confirmed in Phase 0, not assumed. |
+| Signing | Free Apple ID personal team first for the owner-only device loop (Apple documents up to 10 App IDs, 3 devices and 3 apps per device; App IDs, devices and profiles expire after 7 days; no TestFlight); paid Apple Developer Program (USD 99 per membership year at research time; required for TestFlight) for TestFlight/App Store; secrets only in GitHub Actions secrets | **Owner gates:** paid-program timing, team ID, bundle ID, app record, testers. TestFlight-first; TestFlight itself requires paid membership and is an Apple distribution channel, so any distribution beyond the owner's own device — TestFlight or App Store — waits for the AGPL/App Store legal decision (ADR 0021). No source settles AGPL + TestFlight; do not treat it as approved. |
+| Debugging | Cloud-Mac rental only for bring-up (Simulator, Instruments, signing edge cases) | Paid, budget-dependent, not the standard loop; no Mac purchase assumed. |
+
+> **Xcode.xip licence gate (owner/legal, Phase 0).** Apple's *Xcode and Apple SDKs Agreement*
+> (retrieved 2026-12-15) says use of the Apple Software is "authorized only for execution on an
+> Apple-branded product running macOS", that "any other download or use of Apple Software is not
+> authorized and is in breach of this agreement", and that the grants do not permit installing,
+> using or running the Apple Software/SDKs on a non-Apple-branded computer; the Apple Developer
+> Program License Agreement has a similar restriction. xtool's Linux setup downloads `Xcode.xip`
+> and installs a Darwin Swift SDK on Linux, so the owner/legal review must decide whether that use
+> is permitted. xtool's docs do not resolve it (they require the user to accept Apple's licence),
+> and its author declines to give a legal conclusion (issue #457, Swift Forums); do not treat the
+> Linux loop as settled. **Fallback if it is not permitted:** build and test on the GitHub Actions
+> macOS runner (Apple-hosted hardware), distribute device builds through TestFlight internal
+> testing or a borrowed/rented Mac, and use a cloud Mac for interactive debugging. In that branch
+> the paid Apple Developer Program and the legal decision become prerequisites for Phase 0's
+> device/BLE spike rather than Phase 3's, and free-Apple-ID device installs without a Mac are not
+> available.
+
+**Verified vs documented vs spike (as of 2026-12-15).**
+
+- **Verified in the tree:** UniFFI 0.28 surface in `crates/openmesh-ffi` (`OpenMeshNode`, voice,
+  AVIF, page verifiers; 42 Rust tests in the crate); pure-Rust `codec2`/`ravif` in the FFI dependency
+  tree; Android reference — NUS UUIDs, service-UUID scan, notifications-before-`Hello`, MTU 247 +
+  library write splitting, SLIP/CBOR, 250 ms tick, Room/DataStore/Keystore, page pipeline, 301 JVM
+  test methods; firmware `OM_ENABLE_BLE=1` on all four board envs with NUS on nRF52 (Bluefruit) and
+  ESP32-S3 (NimBLE), host NUS session verified 2026-11-27 on T1000-E, BLE advertising/coexistence
+  on RAK4631, other two boards not brought up; no iOS code or CI; `release.yml` macOS runner;
+  docs/version-checker constraints; ADR 0020 reserved for the WASM sandbox.
+- **Documented by upstream, not exercised here:** xtool features/limits/versions and its
+  Xcode.xip workflow (`xtool dev build`, `xtool ds` list-only, paid accounts still get the
+  `XTL-…` prefix); the Xcode/SDK licence clauses above; Apple's free/paid provisioning; TestFlight
+  (paid membership required; up to 100 internal App Store Connect testers and 10,000 external
+  testers; up to 100 builds; 90-day build life; the first build added to an external group goes to
+  Beta App Review); Core Bluetooth background execution (~10 s wake windows, throttled background
+  scanning, termination under memory pressure, state restoration; for SwiftUI/scene-based apps
+  persist the restore identifier yourself and pass it to `CBCentralManager` on every launch);
+  App Review guideline 2.5.4 (background services must be used for their intended purpose; it
+  does not name BLE specifically, so the review note explains the user-visible session); privacy
+  manifest for required-reason APIs/listed SDKs; export-compliance questions (whether OMP's custom
+  crypto is exempt is an owner/legal determination); Keychain
+  `AfterFirstUnlockThisDeviceOnly`; ATS on iOS 17+ (IP addresses need `NSExceptionDomains`
+  entries); AGPL/App Store tension (FSF's 2010–2011 analysis says App Store terms conflict with
+  GPL/AGPL; no source specifically addresses AGPL + TestFlight — an open legal question, not
+  settled here); GitHub-hosted runner billing; Safari has no native Web Bluetooth (caniuse/MDN,
+  2026-12-15); UniFFI 0.28.3 (2024-11-08) generates Swift and has `uniffi-bindgen-swift` (0.28.2+)
+  with XCFramework-compatible modulemaps, but it predates the 0.29+ Sendable work and has known
+  Swift 6 strict-concurrency failures (issues #2279, #2458, #2818); current UniFFI is 0.33.0
+  (2026-11-25). Re-verify versions, prices and rules at Phase 0 and before enrollment.
+- **Spikes:** Rust `aarch64-apple-ios` cross-compile/link + Swift bindings (staticlib vs
+  XCFramework); xtool `dev build` → free-ID install → launch on a physical iPhone **and** the
+  Xcode.xip licence answer; CoreBluetooth NUS connect + frame round-trip to a board; background
+  BLE wake/state restoration on a physical
+  iPhone; macOS CI simulator tests + TestFlight upload; Swift 6 strict concurrency with generated
+  UniFFI bindings; OMBK1 FFI exposure; the mirror-metadata FFI field; page block-tree/catalog
+  parsing; minimum-iOS/MapLibre/store fit; Xcode.xip licensing; the AGPL/App Store path.
+
+**Planning envelope.** Phase 0: 2–5 focused agent-days; Phase 1: 2–4 focused agent-weeks;
+Phase 2: 3–6; Phase 3: 1–3; total roughly 6–13 focused agent-weeks plus 4–7 owner-days,
+excluding legal-review and Apple-review elapsed time. Every number is a planning estimate with
+the assumptions listed per phase; Phase 0 re-bases them, and a "no" on the fallback or on
+distribution stops the milestone.
+
+**Phase 0 — Feasibility spike.** *(Estimate: 2–5 focused agent-days + 1–2 owner-days, high
+uncertainty. Assumptions: the owner has a test iPhone, a USB cable and a BLE board; an Apple ID can
+log in; the owner/legal answer on Xcode.xip/xtool is available early; no paid-program dependency yet
+on the xtool branch. If the xtool/Xcode.xip use is not permitted, add 1–2 days to re-plan and use
+the macOS-CI/TestFlight/cloud-Mac fallback, which also makes the paid program and legal decision
+Phase 0 prerequisites.)*
+
+- [ ] **A — Rust link:** build `openmesh-ffi` for `aarch64-apple-ios` (add `staticlib` or a
+  build-script XCFramework), generate Swift bindings with `uniffi-bindgen`/`uniffi-bindgen-swift`,
+  link a minimal SwiftUI app, construct `OpenMeshNode` from a seed and show the real node id on a
+  device/simulator. The Rust cross-compile can be proven on Linux; compiling/linking the SwiftUI
+  app needs the Apple SDK, so run that step on Linux via xtool only if the licence review permits
+  it, otherwise on the macOS runner. Record toolchain versions, link method, artifact sizes and
+  any non-Rust build dependency.
+- [ ] **B — xtool loop (conditional on the licence answer):** install xtool + Swift 6.4 + usbmuxd
+  + the Xcode-derived Swift SDK; build a minimal app with `xtool.yml`, `Info.plist` and
+  entitlements; sign/install/launch on a USB iPhone with a free Apple ID; document the exact
+  commands, bundle-ID prefix, provisioning expiry and failure modes. If the owner/legal answer is
+  no, record the fallback (macOS CI + TestFlight internal build or a borrowed/rented Mac) and the
+  changed prerequisites instead.
+- [ ] **C — BLE from iPhone:** connect to a real radio over NUS (T1000-E first), enable
+  notifications, exchange `Hello`/`HelloAck` and one complete OMP frame (`Tx`/`Rx`) through the
+  SLIP/CRC/CBOR path, test reconnect and the negotiated chunk size; record what is measured. If the
+  RAK4631 BLE NUS path has not been exercised, include it here or mark it as an open hardware gate.
+- [ ] **D — macOS CI:** run the same commit through a GitHub Actions macOS job: build the Rust
+  slices, run a minimal simulator test, and prove the simulator/archive path. TestFlight upload
+  needs the paid program — plan it, do not fake it.
+- [ ] Record results and go/no-go in a dated research note (`docs/research/ios-feasibility.md`,
+  new) and answer the open owner decisions in ADR 0021 (minimum iOS, bundle ID/name, bridge mode,
+  paid-program timing, distribution path).
+- **Exit criteria:**
+  - [ ] a physical iPhone shows the Rust engine's real node id and completes a companion
+    `Hello`/`HelloAck` + one OMP frame round-trip with a radio over BLE;
+  - [ ] the build → signed install → launch loop is reproducible from a clean checkout with
+    documented prerequisites — on Linux via xtool if the licence review permits it, otherwise via
+    the recorded macOS-CI/TestFlight/cloud-Mac fallback;
+  - [ ] the link path (staticlib vs XCFramework) and the SwiftPM/Xcode build path are recorded and
+    the macOS CI job is green;
+  - [ ] go/no-go is recorded; if the link path or xtool is blocked, the fallback (macOS CI +
+    cloud-Mac/TestFlight, or keeping web/PWA as the iOS answer) is written down and the estimates
+    are re-based. An Xcode.xip licence "no" selects the fallback branch; a no-go on the fallback
+    too, or a legal "no" on distribution, means v1.2.0 is not started.
+
+**Phase 1 — MVP: identity, BLE, messaging, store, notifications.** *(Estimate: 2–4 focused
+agent-weeks + 1–2 owner QA days, high uncertainty. Assumptions: Phase 0 green; Android is the
+reference; the companion-codec FFI export lands early or the Swift framing port is used; no App
+Store work yet; excludes owner gate waits.)*
+
+- [ ] App shell, navigation, design tokens, accessibility basics; SwiftPM/xtool/CI wiring;
+  minimum iOS and store choice fixed.
+- [ ] Engine actor: binding lifecycle, 250 ms tick loop while active, event pump, outbound-frame
+  pump, config/state, error mapping, no secrets in logs; sequence-floor persistence.
+- [ ] Identity and onboarding: CSPRNG seed, Keychain storage (`AfterFirstUnlockThisDeviceOnly`),
+  the three-step onboarding from the shared setup preset, node-id display, backup warning.
+- [ ] BLE companion transport: scan/connect/NUS/notifications/MTU-aware chunking/SLIP+CRC+CBOR,
+  `Hello`/`HelloAck`, `Tx`/`Rx`, `ConfigGet`/`ConfigSet`, `Stats`, `Ping`/`Pong`, `Event`, link
+  states/health/error cards and manual Retry; radio screen.
+- [ ] Direct messages and channels: threads, Public Mesh, send/retry/cancel, delivery/read ticks,
+  incoming decrypt/persist, contacts and invites (QR scan/generate), known-node list/telemetry;
+  control chatter (`OM/page/1 …`) stays out of the chat UI.
+- [ ] Local store: message/thread/contact/channel/node/prefs models and migrations; encrypted
+  engine state; relaunch recovery; sequence-floor handling as on Android.
+- [ ] Local notifications: permission flow, notification on new message while active or woken,
+  tap opens the thread, mark-read on open; never media; no cloud.
+- **Exit criteria:**
+  - [ ] on a physical iPhone + radio, a direct message and a channel message are sent and received
+    with visible delivery/read state; queued messages retry after the link returns;
+  - [ ] history survives relaunch and airplane mode; the link can be restored with Retry after a
+    radio reboot and an app relaunch (automatic reconnect is not assumed — Android exposes manual
+    Retry today);
+  - [ ] a notification opens the right thread and never contains media; no cloud/APNs dependency;
+  - [ ] Swift tests (engine bridge, store, framing state machine with golden/recorded companion
+    vectors) are green in the macOS CI job; `cargo test -p openmesh-ffi` and the Rust workspace stay
+    green;
+  - [ ] no OMP/1 wire change; `protocol/vectors/` byte-identical; no secrets in logs; a short
+    manual QA checklist is executed and dated.
+
+**Phase 2 — Pages, media, map, backup/help, background.** *(Estimate: 3–6 focused agent-weeks +
+2–3 owner QA days, high uncertainty. Assumptions: Phase 1 green; the additive FFI changes land;
+MapLibre or the fallback is chosen early; iOS 17+ if SwiftData; page images and bridge-LAN mode
+excluded unless the owner opts in.)*
+
+- [ ] OMPage renderer (SwiftUI) for the v1 block set with safe link handling, callouts and
+  explicit image load; unknown blocks skipped with a placeholder and unsupported versions refused;
+  golden fixture replay (`text-site`, `image-site`, `mirror-site`, `mirror-html`, `catalog`,
+  `delta-site`) in Swift tests; parity review with web/Android.
+- [ ] Page pipeline: `om://` address bar, cache quotas/LRU/private-session rules, explicit flow-C
+  fetch with timeout/pacing and FFI verification, typed failure states, catalog hints with
+  **UNVERIFIED HINT** + explicit Open, mirror provenance from the signed manifest (FFI field),
+  clear cache/catalog.
+- [ ] Media/voice: image picker/camera → tier → AVIF via FFI + honest fallback; voice record →
+  Codec2 tiny/medium via FFI, high tier platform codec (verify), playback; actual-bytes/airtime/
+  duty preview; permissions; progress/cancel/retry.
+- [ ] Map: MapLibre Native iOS or the leaner first cut; node markers/positions, attribution/
+  licence/NOTICE, offline strategy; list fallback.
+- [ ] QR/invites, OMBK1 export/restore via FFI (restore recreates the engine; if the extraction is
+  not ready, the first release ships without it and says so), bundled help + search, settings,
+  About/licences, accessibility pass (VoiceOver, Dynamic Type, contrast, targets, reduce motion).
+- [ ] Background BLE + state restoration: `UIBackgroundModes` `bluetooth-central`, Core Bluetooth
+  state preservation/restoration (`CBCentralManagerOptionRestoreIdentifierKey`,
+  `willRestoreState`; for SwiftUI/scene-based apps persist the restore identifier and pass it to
+  `CBCentralManager` on every launch), reconnect on wake, local notification for
+  background-received messages; keep wake work within Apple's ~10 s guidance; measure
+  lock/background/terminated behaviour on a physical device; no always-on claim.
+- [ ] Optional bridge-over-LAN (only if the owner opts in): opt-in WS/REST client,
+  `NSLocalNetworkUsageDescription`, scoped ATS exception (iOS 17+ needs IP/CIDR
+  `NSExceptionDomains` entries; `NSAllowsLocalNetworking`; never `NSAllowsArbitraryLoads`; exact
+  LAN-IP configuration is device-tested), default off; otherwise documented as deferred.
+- **Exit criteria:**
+  - [ ] a real page is fetched over the radio, verified through the Rust core and rendered; a
+    cached page opens offline with zero radio use; a mirrored page shows its provenance label; a
+    catalog hint is clearly unverified;
+  - [ ] at least one image and one voice note round-trip with a real radio, with honest
+    format/size/airtime labels;
+  - [ ] nodes/positions render with attribution; backup export/restore round-trips (or the
+    deferral is recorded); help is available offline;
+  - [ ] background BLE delivery is measured and dated on a physical iPhone, with its limitations
+    written down; no promise of continuous background execution;
+  - [ ] Swift tests + golden page fixtures are green in macOS CI; Rust workspace/FFI tests are
+    green; no wire/vector change;
+  - [ ] the accessibility checklist is executed (VoiceOver/Dynamic Type) and recorded.
+
+**Phase 3 — Device QA, TestFlight, compliance, App Store decision.** *(Estimate: 1–3 focused
+agent-weeks + 1–2 owner QA days + Apple processing/review and legal-review elapsed time, high
+uncertainty. Assumptions: the paid Apple Developer Program is active before TestFlight; the legal
+decision permits TestFlight; no major App Review rejection; field-QA hardware is available.)*
+
+- [ ] Device/field QA matrix: minimum iOS + current iOS, foreground/locked/background/terminated,
+  BLE range/throughput, radio reboot, firmware/region/profile matrix, media/page/voice round-trips,
+  battery/airtime observations; a dated report with measured numbers and limitations (owner +
+  boards).
+- [ ] TestFlight: App Store Connect app record, bundle ID, team and API-key secrets; CI
+  archive/export/upload; internal testers first, external testers only after the first-build
+  TestFlight review; triage feedback; 90-day build expiry documented.
+- [ ] Privacy and compliance: `PrivacyInfo.xcprivacy` (data types, required-reason APIs and any
+  listed third-party SDKs); App Store Connect privacy answers; export-compliance answers
+  (whether OMP's custom crypto is exempt is an owner/legal determination); usage strings
+  `NSBluetoothAlwaysUsageDescription` (+ camera/mic; local network/ATS only if LAN mode); App
+  Review notes explaining the user-visible BLE session, why `bluetooth-central` background work is
+  needed (guideline 2.5.4), user-controlled start/stop and the no-account/no-cloud design; the
+  AGPL source offer; screenshots from the real app; icon/name.
+- [ ] Distribution decision and release: the owner/legal decision on AGPL-3.0-or-later vs
+  TestFlight/App Store terms is recorded in ADR 0021/ADR 0008. If TestFlight distribution is
+  permitted, continue with internal then external testers, and submit to the App Store only if
+  the public-listing part is also positive; if Apple-channel distribution is not permitted, use
+  outside-store/own-device builds or web-PWA. Update FEATURES, README, user-guide, the help
+  corpus (including "no iOS app" copy), the release runbook and the version surfaces **when the
+  app actually ships**; record the tag and notes.
+- **Exit criteria:**
+  - [ ] a dated device/field QA report with measured numbers and limitations;
+  - [ ] an internal-TestFlight build installs and completes the core flow on a tester's iPhone;
+    external testing only after the TestFlight review and the legal decision;
+  - [ ] privacy manifest, export compliance and background-mode justification are reviewed and
+    filed;
+  - [ ] the App Store decision is recorded; release docs flip from "planned" to shipped with
+    honest limits; no public App Store listing before the decision;
+  - [ ] no OMP/1 wire change; all CI/docs/version checks are green at the cut.
+
+**Risks and mitigations.**
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| **Background BLE limits** | iOS suspends apps and may terminate them under memory pressure; Apple's guidance is ~10 s per wake, background scanning is throttled, and there is no Android-style foreground service — "always-on" mesh/bridging is not available | Design for wake windows: `bluetooth-central`, Core Bluetooth state preservation/restoration (persist the restore identifier for SwiftUI/scene-based launches), local notifications, store-and-forward; measure real lock/background/terminated behaviour in Phase 2/3; state the limit in the UI/help; App Review note under 2.5.4; no always-on claim. |
+| **Rust linking on Linux** | The engine may not cross-compile/link as assumed | Phase 0 spike; the pure-Rust dependency tree is promising (no `cc`/`ring` in the FFI tree); fallback builds on macOS CI; keep FFI additions additive. |
+| **xtool and project-format maturity** | A Linux-only loop depends on a young tool; v2 is beta; Xcode-project support is new | Pin v1.24 (v2 not required); SwiftPM-first layout; keep the app target thin; if xtool breaks, fall back to macOS CI + cloud-Mac/TestFlight; track upstream issues. |
+| **Xcode.xip licensing** | Apple's *Xcode and Apple SDKs Agreement* authorizes execution only on an Apple-branded product running macOS; xtool's Linux Xcode.xip/SDK use may therefore not be permitted | Owner/legal review is a Phase 0 gate; never vendor Xcode; fallback is macOS CI + TestFlight internal builds or a borrowed/rented Mac, with the paid program and legal decision moved into Phase 0; record the decision in ADR 0021. |
+| **App Store vs AGPL-3.0-or-later** | A public App Store release could conflict with the licence; FSF's 2010–2011 analysis says App Store terms conflict with GPL/AGPL, no source specifically settles AGPL + TestFlight, and this is an owner/legal decision | TestFlight-first; no distribution beyond the owner's device before a written decision; options: TestFlight-only/outside-store, dual-licence (needs a CLA/commercial decision; ADR 0008 has none today), or web/PWA on iOS; record in ADR 0021/0008. |
+| **Swift 6 / UniFFI Sendable** | UniFFI 0.28.3 (2024-11-08) predates the 0.29+ Sendable work and has known Swift 6 strict-concurrency failures (issues #2279, #2458, #2818); generated bindings may not compile clean in Swift 6/Xcode 26+ defaults; crashes/races if the engine is shared | Keep the engine in one actor; no callbacks across FFI; Phase 0 spike decides between staying on 0.28.3 with Swift 5 language mode/reviewed wrappers and upgrading to a current UniFFI (0.33.0 at research time, with the MainActor/default-isolation workaround); never share the FFI object across actors. |
+| **No local simulator / CI latency** | Slower UI iteration; simulator-only tests run in CI | macOS CI job for simulator/UI tests; local loop is device + unit tests; cloud-Mac rental for interactive bring-up; keep pure-Swift logic testable without Apple frameworks where practical. |
+| **No TestFlight upload from xtool** | The Linux loop cannot ship a beta | GitHub Actions macOS job with an App Store Connect API key; owner holds the key; confirm `xcrun altool`/Transporter in Phase 0. |
+| **Offline maps / MapLibre** | Map integration, offline tiles and licensing can balloon Phase 2 | Leaner first cut if needed (list + simple map); bounded offline strategy; attribution/NOTICE; no navigation/search; decide early in Phase 2. |
+| **Media over BLE** | Slow transfers, MTU/throughput surprises, user confusion | Shared tiers/airtime estimates and confirmations; progress/cancel/retry; test on real radios; keep large-file limits honest; no video/streaming. |
+| **Provisioning/TestFlight expiry** | Free-ID App IDs/devices/profiles expire after 7 days; paid profiles are typically valid up to a year; TestFlight builds expire after 90 days | Document expiry/re-sign; paid program for TestFlight; CI signing with API key; never commit credentials. |
+| **Hardware/field gaps** | BLE NUS verified from a host only on T1000-E; RAK4631 session untested; Solar P1/Heltec not brought up; iPhone central is new | Phase 0 spike on T1000-E + RAK4631; field QA across the boards that are first-release targets; separate firmware fix if a board fails; dated report. |
+| **Scope creep** | iOS parity with every Android feature drags the milestone | v1 scope and non-goals are explicit; page images, passive serving, bridge REST client and bridge-LAN are deferred; FFI additions only as listed. |
+
+**Owner gates and prerequisites.**
+
+- [ ] **Xcode.xip / Apple SDK licence decision:** owner/legal review of Apple's *Xcode and Apple
+  SDKs Agreement* (execution on an Apple-branded product running macOS) against xtool's Linux
+  Xcode.xip/SDK use; decide before Phase 0's device spike. A "no" switches the plan to the
+  macOS-CI/TestFlight/cloud-Mac fallback and changes what the paid program is needed for.
+- [ ] **Apple Developer Program:** decide the free-Apple-ID device loop first (10 App IDs, 3
+  devices, 7-day expiry, no TestFlight) vs paid enrollment (USD 99 per membership year at research
+  time; required for TestFlight); timing: enroll before Phase 3 at the latest (earlier if external
+  testers, TestFlight builds or the Xcode.xip fallback require it); App Store Connect Team Key
+  with App Manager role for CI; decide who owns the account and 2FA.
+- [ ] **Test hardware:** a USB-capable test iPhone (a second iPhone for background/notification QA
+  if possible); at least one BLE board (T1000-E is the verified NUS board) with antenna; a second
+  node/repeater for message round-trips.
+- [ ] **AGPL/App Store legal decision:** owner/legal review of AGPL-3.0-or-later vs
+  TestFlight/App Store terms (FSF's 2010–2011 analysis says App Store terms conflict with
+  GPL/AGPL; no source specifically settles AGPL + TestFlight; Apple's review guidelines do not
+  mention open-source licences; not legal advice); options: TestFlight-first, dual-licence (needs
+  a CLA/commercial decision; ADR 0008 currently says no), outside-store/TestFlight-only, or stay
+  web/PWA on iOS; record before any distribution beyond the owner's own device.
+- [ ] **App identity:** app name, final bundle ID (xtool-installed device builds get an
+  `XTL-<identity>.` prefix today, including paid accounts; the App Store/TestFlight build uses the
+  literal bundle ID), icon (PNG, ideally 1024×1024), team ID, App Store Connect record.
+- [ ] **Minimum iOS version:** affects SwiftData (iOS 17+) vs SQLite/GRDB, MapLibre Native iOS
+  7.1 (iOS 15.5+), device coverage and the Swift 6 language-mode choice; decide in Phase 0 with
+  the test devices.
+- [ ] **Bridge-over-LAN mode:** in v1 or deferred (default: deferred); if in, accept
+  `NSLocalNetworkUsageDescription`, a scoped ATS exception (IP/CIDR `NSExceptionDomains` on iOS 17+;
+  no `NSAllowsArbitraryLoads`), a device test of the LAN-IP configuration and an App Review
+  explanation.
+- [ ] **TestFlight tester list:** up to 100 internal App Store Connect users and 10,000 external
+  testers; the first build added to an external group goes to Beta App Review; external testers
+  also need a privacy policy and export-compliance answers; builds expire after 90 days.
+- [ ] **App Review background-mode justification** and privacy answers: prepared in Phase 3,
+  owner-approved before submission. The review note explains the user-visible BLE session, why
+  `bluetooth-central` background work is needed (guideline 2.5.4 does not name BLE specifically),
+  user-controlled start/stop and the no-account/no-cloud design.
+- [ ] **Export-compliance / encryption classification:** decide (owner/legal or a qualified
+  adviser) whether OMP's custom XChaCha20-Poly1305/Ed25519/X25519 stack is exempt; every
+  TestFlight/App Store submission asks the export questions, and "open source" is not by itself an
+  exemption on Apple's page.
+- [ ] **Field QA with real radios:** including RAK4631 BLE NUS and the two boards not yet
+  hardware-brought-up (Seeed Solar P1, Heltec Wireless Tracker) if they are first-release targets;
+  dated report.
+- [ ] **CI secrets:** App Store Connect API key (issuer ID, key ID, `.p8`), Apple Team ID, stored
+  as GitHub Actions secrets; no secrets in the repo.
+- [ ] **Docs/help flip at ship time:** update the help corpus (it still says "no iOS app"),
+  FEATURES/README/user-guide, the release runbook and version surfaces; keep
+  `content/help/index.json` exact; rerun `check_docs`/`check_help`/`check_versions`.
+
+**Dependencies on existing work.**
+
+- **FFI (additive; no OMP/1 or API change):** export the companion SLIP/CRC/CBOR codec
+  (`openmesh_core::companion`) through UniFFI; add the optional signed mirror provenance to
+  `FfiManifestInfo` (the manifest already carries `mirror`, the FFI type does not expose it);
+  expose OMBK1 export/restore (currently bridge-only and scoped to the bridge identity) or decide
+  to defer in-app backup; add `staticlib`/an iOS build script that generates Swift bindings. The
+  FFI verifies pages but returns only a summary — the OMPage block tree and catalog merge are
+  app-side on Android, so iOS needs either additive FFI exports or a Swift port validated against
+  the same golden fixtures/catalog fixtures. Optional: an RSSI/SNR parameter on `ingest_frame` if
+  per-frame signal is wanted (Android discards it today). Keep Android's `OpenMeshNode` API
+  compatible — existing Android tests stay green. Swift bindings: stay on UniFFI 0.28.3 with a
+  Swift 5 language mode/workarounds, or upgrade (0.29+ Sendable work; 0.33.0 at research time) in
+  the Phase 0 spike. Seed generation and pre-send airtime estimates are expected to stay
+  platform/shared-JSON unless the spike finds a gap; no new crypto and no wire format.
+- **Android parity reference:** BLE UUIDs/scan behaviour/notify-before-Hello/MTU/chunking,
+  handshake, link health, store schema, Keystore/identity analogue, page-pipeline constants, help
+  embedding, UX copy and the 301 JVM test methods are the checklist. iOS work must not require
+  Android changes, but FFI additions must keep Android compiling and tested.
+- **Firmware:** BLE NUS is already implemented for all four boards and the companion API is
+  unchanged. The verified baseline is the T1000-E (host BLE NUS session; Android↔radio↔bridge
+  end-to-end) and RAK4631 (BLE advertising/coexistence); the RAK4631 BLE session and the Seeed
+  Solar P1/Heltec first-article checks are open hardware gates. A firmware fix would be a separate
+  change, not part of this milestone.
+- **Bridge:** no bridge change is required for the BLE-first app. Extracting OMBK1 into a shared
+  core/FFI path must keep the bridge's routes, format, contract scope and tests intact; mirror
+  provenance already exists in the manifest. The companion contract's NUS UUID/scan/MTU details
+  live in Android/firmware code today; pinning them in COMPANION-API is a small follow-up, not a
+  prerequisite.
+- **Docs/CI:** this roadmap + ADR 0021 (Proposed); Phase 0 adds a dated feasibility note; at ship
+  time update FEATURES/README/user-guide/help, the release runbook, version surfaces
+  (`check_versions`) and test counts. The current help corpus and "no iOS" statements stay true
+  until then.
+- **Deliberately deferred:** page image fetch/render, passive page serving, bridge REST client
+  (unless LAN mode), the Android page-pipeline gaps, WASM apps/forms/feeds (v1.3 / ADR 0020),
+  OMP/2, watchOS, iPad-specific UI, USB/MFi, cloud push/accounts/multi-device sync, a public App
+  Store listing before the legal decision, and the existing external-review gates (OMBK1,
+  mirroring).
+
+#### v1.3 — Apps & interop
+
+**Planned — not started; after v1.2.** The v1.1.0 release shipped the OpenWeb completion only;
+this arc is carried over from the earlier v1.1 draft with the same scope and exit criteria.
+
+- **Apps & interop:** feeds, forms and declarative actions; optional **signed WASM app bundles**
   with a capability-scoped sandbox (opt-in, high-bandwidth links only); NomadNet/Micron importer;
   direct Matrix/email connectors on top of the gateway framework; richer charts/tables.
-- Exit criteria: an interactive checklist/board app works offline-first from a cached bundle; WASM
-  apps are signed, sandboxed and clearly labelled; NomadNet content imports into OMPage without
-  hand editing.
+- Exit criteria:
+  - [ ] an interactive checklist/board app works offline-first from a cached bundle;
+  - [ ] WASM apps are signed, sandboxed and clearly labelled;
+  - [ ] NomadNet content imports into OMPage without hand editing.
+- The WASM sandbox needs the planned **ADR 0020** before any code; the existing external-review
+  gates and the no-wire-change rule still apply.
 
 ### 4.5 Dependency sketch
 
@@ -245,14 +707,15 @@ flowchart LR
   p8 --> p9["v0.9 Pages at speed ✓"]
   p9 --> f10["v1.0 Field-ready ✓"]
   f10 --> a11["v1.1 OpenWeb complete ✓"]
-  a11 --> i12["v1.2 Apps & interop"]
-  i12 --> later["OMP/2 · interop · ecosystem"]
+  a11 --> ios["v1.2 iOS client"]
+  ios --> apps["v1.3 Apps & interop"]
+  apps --> later["OMP/2 · interop · ecosystem"]
   classDef done fill:#0b1420,stroke:#34d399,color:#e2e8f0
   classDef next fill:#0f1a26,stroke:#38bdf8,color:#e2e8f0
   classDef future fill:#0a121c,stroke:#64748b,color:#cbd5e1
   class core,bb,ai,andr,reg,media,ops,deps,hard,p8,p9,f10,a11 done
-  class i12 next
-  class i12,later future
+  class ios next
+  class apps,later future
 ```
 
 ---
@@ -264,7 +727,7 @@ flowchart LR
 | **OMP/2** | Forward secrecy (ratchets), optional directed routing, gated voice calls | Wire version change: vectors + 6-month migration window; after v1.0 field data |
 | **Interop** | Reticulum/NomadNet bridge, Meshtastic text gateway | Concrete adapters with licence review; no protocol compromises in OMP/1 |
 | **Scale** | Room servers, multi-channel radios, network map API | Depends on stable field mesh and identity registry |
-| **Clients** | iOS, desktop polish, F-Droid/Play | Android first; iOS reuses the shared engine where practical |
+| **Clients** | Desktop polish, F-Droid/Play | Android first; iOS is planned as [v1.2](#v12--ios-client-swiftui--uniffi--ble) ([ADR 0021](adr/0021-ios-client.md)); desktop polish and F-Droid/Play stay later |
 
 ---
 
@@ -295,6 +758,8 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 | Risk / decision | Impact | Mitigation / next step |
 | --- | --- | --- |
 | **No radios on the build host** | Field validation (#4) cannot finish | Hardware-dependent v1.0 gate; simulator + device BLE/USB QA until boards arrive |
+| **iOS without a Mac, and Apple gates** | No local Xcode/simulator; Xcode.xip licensing, signing, TestFlight and review are Apple-gated; background BLE is limited; AGPL vs App Store terms are unresolved | [ADR 0021](adr/0021-ios-client.md): xtool Linux loop (conditional on the Xcode.xip licence review) + macOS CI, TestFlight-first gated on the AGPL/App Store legal decision, owner gates and a Phase 0 spike; macOS-CI/cloud-Mac fallback; Safari PWA interim |
+| **iOS BLE hardware baseline** | A host BLE NUS session is verified only on the T1000-E; the RAK4631 session and the other two boards are open; iPhone-as-central is new | Phase 0 BLE spike + field QA on the target boards; separate firmware fixes if a board fails ([ADR 0021](adr/0021-ios-client.md)) |
 | **Signed APK needs keystore secrets** | Store-ready Android blocked | Owner supplies keystore secrets; CI signing path is already wired |
 | **Pages schema ownership** | Renderer drift across web/Android/TUI | One normative schema + golden page fixtures; [ADR-0013](adr/0013-openweb-pages.md) (accepted 2026-12-14) before v0.8 code |
 | **Cache quotas on repeaters** | Flash wear / storage exhaustion | Opt-in per-site cache, LRU, hard quotas, size telemetry; never cache private pages silently |
@@ -322,7 +787,12 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 3. ~~Mirroring policy.~~ Decided: [ADR-0019](adr/0019-openweb-mirroring.md) accepted 2026-12-15 (opt-in, dedicated key, sanitizer `omp-mirror-html/1`, 30-day takedown grace, off until external review).
 4. ~~Whether pages are served from bridge, room server, repeater or all.~~ Decided: bridge-only
    durable cache in v0.8; client cache for rendered pages; room-server/repeater opt-in v0.9.
-5. WASM app sandbox threat model before v1.1 — deferred to ADR-0020.
+5. WASM app sandbox threat model before the v1.3 apps arc — deferred to ADR-0020.
+6. **iOS start gates:** owner/legal decisions on AGPL/App Store/TestFlight distribution, the
+   Xcode.xip/Apple SDK licence, paid Developer Program timing, minimum iOS version,
+   bridge-over-LAN and OMBK1 scope, plus a test iPhone and a BLE board; Phase 0 (the feasibility
+   spike) is not started until these are answered. [ADR 0021](adr/0021-ios-client.md) is
+   proposed, not accepted, and no iOS code exists yet.
 
 ---
 

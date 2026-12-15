@@ -4,7 +4,7 @@
   [docs/design/pages.md](../design/pages.md)
 * **Date:** 2026-12-13
 * **Decision record:** MADR-style; referenced from
-  [ROADMAP §4](../ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11),
+  [ROADMAP §4](../ROADMAP.md#4-next-openweb-clients-and-apps-v08--v13),
   [PROTOCOL.md §9](../architecture/PROTOCOL.md#9-resources-images-voice-notes-long-text) (reused
   unchanged) and [ARCHITECTURE.md](../architecture/ARCHITECTURE.md) (suggested row: "OpenWeb pages
   | declarative signed page bundles on existing resources | ADR 0013")
@@ -21,7 +21,7 @@
 ## 1. Context
 
 v0.7.2 ships text, tiered images, tiny voice, store-and-forward, a backbone and remote operations.
-The next product arc in [ROADMAP §4](../ROADMAP.md#4-next-openweb--pages-over-the-mesh-v08--v11) is
+The next product arc in [ROADMAP §4](../ROADMAP.md#4-next-openweb-clients-and-apps-v08--v13) is
 **OpenWeb**: mesh-native sites, published once, read from a cache, without streaming a web page
 over LoRa.
 
@@ -163,8 +163,8 @@ site-key/address format.
 
 | Option | Why not |
 | --- | --- |
-| **Stream HTML/CSS/JS (or an SPA) per page** | A 100 KiB page is ≈ 5 min 50 s of airtime and ≈ 58 min wall clock at 10 % duty (computed); it also executes remote code, the exact thing the roadmap refuses. Caching an app shell once still needs a JS/WASM sandbox and a large first load, so it stays a v1.1 decision, not the v0.8 page model. |
-| **Micron/NomadNet passthrough or markup reuse** | Line markup targets 40/80-column terminals; it has no authorship, no per-block integrity, no native tables/images, and relies on a trusted gateway parser. Reusing it as *the* format would compromise renderer parity and tamper-evidence. It stays prior art and a v1.1 import path. |
+| **Stream HTML/CSS/JS (or an SPA) per page** | A 100 KiB page is ≈ 5 min 50 s of airtime and ≈ 58 min wall clock at 10 % duty (computed); it also executes remote code, the exact thing the roadmap refuses. Caching an app shell once still needs a JS/WASM sandbox and a large first load, so it stays a v1.3 decision, not the v0.8 page model. |
+| **Micron/NomadNet passthrough or markup reuse** | Line markup targets 40/80-column terminals; it has no authorship, no per-block integrity, no native tables/images, and relies on a trusted gateway parser. Reusing it as *the* format would compromise renderer parity and tamper-evidence. It stays prior art and a v1.3 import path. |
 | **Add `ResourceKind::Page`** | Edits PROTOCOL §9.1, changes the resource golden vectors and requires a firmware conformance change. The payload is opaque bytes with a MIME type either way; the kind adds no behaviour and creates permanent protocol surface. |
 | **16-byte site-key fingerprint with the full key in the manifest** | Shorter address (32 vs 64 hex chars), but the address no longer authenticates anything until a manifest has been fetched; cached/offline pages cannot be checked against the address alone, a 128-bit fingerprint has a 2^64 birthday bound, and it needs another domain string. The address is not transmitted on air, so the size saving buys nothing. |
 | **Uncompressed JSON as the only page format** | Larger airtime on every page and no canonical byte contract for fixtures; CBOR is already the protocol's plaintext convention. JSON is kept as the authoring/interchange form. |
@@ -255,7 +255,7 @@ site-key/address format.
   labels with units and comparisons, five radio link states, no dead ends. A help topic "Pages and
   sites" must land in `content/help/` + `index.json` in the same change.
 * **Licensing.** Nothing from NomadNet/Reticulum is copied; the Micron model is cited as prior art
-  and any importer (v1.1) must stay within the licence review described in
+  and any importer (v1.3) must stay within the licence review described in
   [research §7.4](../research/nomadnet-bridge.md#74-licensing-obligations). OpenMesh remains
   AGPL-3.0-or-later ([ADR-0008](0008-agpl-3-0-licensing.md)).
 * **Data protection.** Page text is user content: it must not appear in logs, activity entries or
@@ -269,14 +269,14 @@ are 0019 and 0020. Confirm the numbering at merge time.
 | Deferred decision | Milestone | Owner record |
 | --- | --- | --- |
 | Backbone mirroring policy: what may be fetched/rehosted, URL→OMPage sanitisation, provenance labels, takedown path | v0.9 | **ADR-0019 (planned)**; see [ROADMAP §7 item 3](../ROADMAP.md#7-risks-and-open-decisions) |
-| WASM app bundle sandbox: capabilities, signing, runtime limits, threat model | v1.1 | **ADR-0020 (planned)**; see [ROADMAP §7 item 5](../ROADMAP.md#7-risks-and-open-decisions) |
+| WASM app bundle sandbox: capabilities, signing, runtime limits, threat model | v1.3 | **ADR-0020 (planned)**; see [ROADMAP §7 item 5](../ROADMAP.md#7-risks-and-open-decisions) |
 | Block-level deltas and version manifests | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks); contract: [pages-deltas.md](../design/pages-deltas.md) (reuses the v0.8 manifest domain, no wire change) |
 | Site catalog / announce and discovery | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
 | Android Compose renderer parity against the same fixtures | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
 | Image tiers inside bundles and profile-aware "load images" | v0.9 | [ROADMAP v0.9](../ROADMAP.md#v09--pages-at-speed-24-focused-weeks) |
 | Repeater/room-server page cache with per-board quotas and wear data | v0.9 | [ROADMAP §7 item 2/4](../ROADMAP.md#7-risks-and-open-decisions) |
-| Forms, declarative actions, feeds, interactive apps | v1.1 | [ROADMAP v1.1](../ROADMAP.md#v11--apps--interop-24-focused-weeks) |
-| NomadNet/Micron importer | v1.1 | [ROADMAP v1.1](../ROADMAP.md#v11--apps--interop-24-focused-weeks) |
+| Forms, declarative actions, feeds, interactive apps | v1.3 | [ROADMAP v1.3](../ROADMAP.md#v13--apps--interop) |
+| NomadNet/Micron importer | v1.3 | [ROADMAP v1.3](../ROADMAP.md#v13--apps--interop) |
 
 ## 8. Validation plan
 
@@ -321,7 +321,7 @@ The owner approved the proposed defaults. These are decisions, not options:
    encrypted `pages.key` remains a possible later opt-in, not required for v0.8.
 6. **Request policy.** 1 request/s/sender, 60/min/sender, 20 s client timeout, serve-cached-only,
    no proxying.
-7. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.1).
+7. **Deferral ADRs.** ADR-0019 = mirroring policy (v0.9); ADR-0020 = WASM sandbox (v1.3).
    ADR-0018 is the hardware-status-indicators decision.
 8. **MCP scope.** Read-only `pages_get`/`pages_cache` plus confirm-gated `pages_publish` in v0.8;
    help topic titled "Pages and sites".

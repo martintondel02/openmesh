@@ -320,6 +320,14 @@ unsigned release APK; a verified signed release APK is owner-gated. Device/emula
 an owner gate. **Next step:** [Android README](../../apps/android/README.md) ·
 [help: pages and sites](../../content/help/pages.md).
 
+**iOS (planned, not available yet).** There is no iOS app, TestFlight build or App Store listing.
+A native SwiftUI client over the shared Rust engine with a BLE companion link is planned for v1.2
+([ADR 0021](../adr/0021-ios-client.md)), owner-gated on a Phase 0 feasibility spike, the Apple
+Developer Program, the Xcode.xip/Apple SDK licence question, the AGPL/App Store legal decision and
+real-device QA. Until then, the web PWA runs in iOS Safari where a bridge is reachable, but Safari
+has no Web Bluetooth and iOS gives a web page no background mesh, so it cannot replace a phone
+companion app. See the [roadmap](../ROADMAP.md#v12--ios-client-swiftui--uniffi--ble).
+
 ## 13. Troubleshooting map
 
 Run these first; they separate a bridge problem from a mesh problem:
@@ -360,3 +368,5 @@ For a full symptom → check → fix playbook: [troubleshooting guide](troublesh
 * [Help corpus](../../content/help/index.json) — the same topics the app serves offline.
 * [FAQ](faq.md) · [glossary](../glossary.md) · [troubleshooting](troubleshooting.md).
 * [Roadmap](../ROADMAP.md) — what is intentionally deferred.
+* [iOS plan](../ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) · [ADR 0021](../adr/0021-ios-client.md)
+  — planned, not built; explicit non-goals for the first release.

@@ -41,6 +41,7 @@ surface. A feature that is not listed here should not be assumed.
 | OpenWeb pages | ✅ page stack; ✅ in v1.1.0: web/CLI flow-C, message links, catalog MCP; 🟡 mirroring in v1.1.0, off by default | [§7](#7-openweb-pages-catalog-deltas-and-images) |
 | AI & MCP | ✅ 33 tools (17 read + 16 write); 🟡 HTTP/gateways opt-in, read-only default | [§8](#8-ai-agents-and-mcp) |
 | Android | ✅ debug/unsigned APK; 🟡 in v1.1.0: mesh page pipeline (with listed gaps); 🔒 verified signed release | [§9](#9-android) |
+| iOS | 🗺️ Not implemented — planned as v1.2; owner-gated | [ROADMAP §4.4 v1.2](ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) · [ADR 0021](adr/0021-ios-client.md) |
 | Desktop & PWA | ✅ web/PWA; 🟡 Tauri shell source-only | [§10](#10-desktop-and-pwa) |
 | Identity & backup | ✅ OMBK1; 🧪 not externally reviewed; 🟡 at-rest key needed | [§11](#11-identity-and-backup) |
 | Security & regulatory | ✅ encryption/legal defaults; 🧪 no audit; 🔒 field/review gates | [§12](#12-security-privacy-and-regulatory-limits) |
@@ -59,8 +60,8 @@ the regulatory override, and (in v1.1.0) OpenWeb mirroring.
 **Does not exist yet:** external audit, cross-session forward secrecy, a real-radio field report,
 a signed-release APK until the owner configures the keystore, OBB/2 by default, mirroring by
 default (implemented opt-in in v1.1.0, off pending external review), an Android bridge REST
-client / page image fetching / passive page serving, WASM apps/feeds/forms, iOS, and Play
-Store/F-Droid listings.
+client / page image fetching / passive page serving, WASM apps/feeds/forms, a native iOS app
+(planned as v1.2 — no app in the tree), and Play Store/F-Droid listings.
 
 ---
 
@@ -308,7 +309,7 @@ default · 🧪 mirroring and OBB/2 not externally reviewed.**
   no passive page-block ingest (only explicit fetch plus catalog); no serving of cached pages to
   other peers; peer discovery limited to engine-known nodes; no device/instrumentation QA yet.
 * Message links are web-only; Android and CLI still copy/paste the `om://` address.
-* Deliberately no JavaScript, WASM, forms, feeds or declarative actions. Those are v1.1 roadmap
+* Deliberately no JavaScript, WASM, forms, feeds or declarative actions. Those are v1.3 roadmap
   items.
 * Image/asset deltas are not supported; a changed image means republishing the full site.
 * `pages serve` is an authoring preview over loopback, not a public web server.
@@ -403,7 +404,6 @@ keystore is configured) · ✅ in v1.1.0: mesh page pipeline (with listed gaps) 
 * High-tier voice uses AAC/MP4 on platforms without OGG/Opus support.
 * JVM tests run in CI; device/emulator instrumentation and hardware QA are still owner gates.
 * The Android page pipeline is in v1.1.0 and has no device QA yet.
-* No iOS app anywhere in the tree.
 
 **Where the how-to lives:** [user guide §12](guides/user-guide.md#12-android) ·
 [Android README](../apps/android/README.md) · [COMPANION-API.md](architecture/COMPANION-API.md) ·
@@ -429,6 +429,9 @@ keystore is configured) · ✅ in v1.1.0: mesh page pipeline (with listed gaps) 
   without one (demo mode excepted).
 * Offline behaviour is limited to cached pages/help and the bundled map basemap; live mesh data
   needs the bridge.
+* On iOS, the web PWA runs in Safari where a bridge is reachable, but Safari has no Web Bluetooth
+  and no background mesh; a native iOS client is planned as v1.2 and is not built yet
+  ([ROADMAP v1.2](ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) · [ADR 0021](adr/0021-ios-client.md)).
 
 **Where the how-to lives:** [user guide §1–2](guides/user-guide.md#1-install) ·
 [quick start](QUICKSTART.md) · [web README](../apps/web/README.md).
@@ -528,8 +531,8 @@ is not a hidden toggle.
 | **Android bridge REST client, page images and page serving** | The Android page pipeline in v1.1.0 can fetch over flow C, cache, list Public Mesh catalog hints and verify. It still has no bridge REST client (no bridge-connected catalog/mirror/settings), no page image fetch/render UI, no passive page-block ingest, no serving of cached pages to peers, and peer discovery only among engine-known nodes. | [ROADMAP §4.4 v1.1](ROADMAP.md) · [pages guide](guides/pages.md) · [Android README](../apps/android/README.md) |
 | **OpenWeb mirroring by default** | Mirroring is implemented in v1.1.0, opt-in and `enabled=false`, and needs the external review before activation or a default change. It ships in v1.1.0, off by default.  | [ADR 0019](adr/0019-openweb-mirroring.md) · [mirroring contract](design/pages-mirroring.md) |
 | **Mirrored images, JS sites, crawling** | Mirroring is text-only, one mirror site, up to four explicit HTTPS pages, no link following, no public mirror directory, no remote takedown. It ships in v1.1.0, off by default.  | [ADR 0019](adr/0019-openweb-mirroring.md) |
-| **WASM apps, feeds, forms, declarative actions** | Pages are static declarative documents. No executable app bundles, no forms, no feed subscriptions. | v1.1 in [ROADMAP §4.4](ROADMAP.md); ADR-0020 planned |
-| **iOS client** | No iOS app, no App Store build, no shared Swift package. | [ROADMAP §5](ROADMAP.md) |
+| **WASM apps, feeds, forms, declarative actions** | Pages are static declarative documents. No executable app bundles, no forms, no feed subscriptions. | v1.3 in [ROADMAP §4.4](ROADMAP.md); ADR-0020 planned |
+| **iOS client** | No iOS app, no TestFlight/App Store build and no shared Swift package in the tree. A native SwiftUI + UniFFI + BLE companion client is planned for v1.2 and owner-gated (Phase 0 spike, Xcode.xip licence/Apple gates, AGPL/App Store legal decision, real iPhone + radio QA). | [ROADMAP v1.2](ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) · [ADR 0021](adr/0021-ios-client.md) |
 | **Play Store / F-Droid** | Android is sideload-only; no store listing or F-Droid metadata. | [ROADMAP §4.4](ROADMAP.md) |
 | **Hosted service, accounts, cloud backup** | OpenMesh is local-first by design; there is no account, recovery service or cloud sync. | [ARCHITECTURE.md](architecture/ARCHITECTURE.md) |
 | **Regular-web browsing over LoRa** | The mesh does not proxy the web; pages are small signed documents. | [ROADMAP §3](ROADMAP.md) |
