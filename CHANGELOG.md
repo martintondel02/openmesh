@@ -16,15 +16,36 @@ explicitly.
   OMP/1 wire or golden-vector change; engine-side `(src, msg_id)` lookups remain step 2.
 
 ### Added
-- Bridge: opt-in OBB/2 backbone sessions (ADR 0016) behind `protocol: "v1" | "v2" | "auto"`
-  (default `v1`): mutual Ed25519 identity proof over a signed transcript, ephemeral
-  X25519/HKDF-SHA256 per-direction keys, XChaCha20-Poly1305 records with strict monotonic
-  counters (replay/reorder/truncation/tamper rejected), mandatory server pinning, token kept as
-  bootstrap authorization, downgrade refusal and bounded handshakes. In-process duplex tests
-  cover auth, spoofing, pin/token/allowlist failures, replay, counters and config. OBB/1 is
-  byte-identical and the default; OBB/2 is **not externally reviewed, not enabled by default and
-  not wired into the live listener in this build** (a `v2` listener/link refuses explicitly rather
-  than downgrading). No OMP/1 frame, vector or `PROTO_VERSION` change. Contract:
+
+- Bridge/web: portable passphrase-encrypted identity backups (`OMBK1`, v1.0). Export seals the
+  32-byte seed with Argon2id (OWASP defaults m=19456 KiB, t=2, p=1) + XChaCha20-Poly1305 into a
+  versioned envelope with a canonical-CBOR header and AAD-bound bytes; restore verifies it, writes
+  the seed atomically (0600, preserving the ADR-0014 at-rest envelope) and returns
+  `restart_required: true` — the running engine keeps the old identity until restart, so this is
+  **not** a live rotation. New authenticated, confirm-gated, body-bounded and rate-limited routes
+  `POST /api/identity/backup` / `POST /api/identity/restore` (typed 400/401/409/413/429 errors,
+  `no-store`, no seed or passphrase in responses, URLs or the activity log), a Settings identity
+  backup card with export download/restore confirmation and warnings, and a beginner help section.
+  New direct dependency: `argon2` 0.5 (RustCrypto, MIT/Apache-2.0; NOTICE updated). Contract:
+  [`docs/design/identity-backup.md`](docs/design/identity-backup.md); operator note:
+  [`docs/operations/identity-restore.md`](docs/operations/identity-restore.md). Not OMP/1 wire
+  data; no golden-vector or `PROTO_VERSION` change. Format/crypto remain owner- and
+  external-review-gated (see the design doc §10).
+- Bridge: opt-in OBB/2 backbone sessions (ADR 0016) are now wired into the live listener and
+  link path behind `protocol: "v1" | "v2" | "auto"` (default `v1`, plus
+  `openmesh-bridge backbone --protocol`): mutual Ed25519 identity proof over a signed transcript,
+  ephemeral X25519/HKDF-SHA256 per-direction keys, XChaCha20-Poly1305 records with strict
+  monotonic counters (replay/reorder/truncation/tamper rejected), mandatory server pinning, token
+  kept as bootstrap authorization, downgrade refusal and bounded handshakes. The `v2` server
+  performs the OBB/2 handshake and runs sealed sessions; the connector dials v2; `auto` applies the
+  documented migration policy (listener dispatches once from the first hello; client prefers v2
+  and falls back once over OBB/1 only for a peer that does not speak v2). A narrow `BackboneSigner`
+  capability shares the bridge identity without exposing the seed. Tests: in-process duplex
+  (auth, spoofing, pin/token/allowlist, replay/counters/config) plus live two-bridge TCP tests,
+  refusal matrix, auto migration, sealed-session tamper/replay and the REST protocol route. OBB/1
+  stays byte-identical and the default. OBB/2 is **unreviewed, experimental and never enabled by
+  default**; activation still requires external crypto/protocol review and owner acceptance. No
+  OMP/1 frame, vector or `PROTO_VERSION` change. Contract:
   [`docs/architecture/BACKBONE.md` §3b](docs/architecture/BACKBONE.md); status:
   [`docs/adr/0016-obb-2-trust-model.md`](docs/adr/0016-obb-2-trust-model.md).
 
@@ -35,8 +56,17 @@ explicitly.
   production fallback), and atomic store records (per-record magic/epoch/len/CRC payloads plus a
   commit trailer in alternating slots; incomplete/corrupt tails ignored, legacy blobs migrated).
   Host suite 75 cases / 4,463 assertions, all four board builds green. Power-loss injection, flash
-  wear, real-board boot and RNG fault injection remain hardware-QA gates; Android ADR-0017 items
-  stay open.
+  wear, real-board boot and RNG fault injection remain hardware-QA gates.
+- Android: the remaining ADR-0017 data-safety items — sender-scoped Room/cache/attachment keys
+  (schema v2 migration, two senders can reuse an id without overwriting), central log redaction
+  (no bodies/PSKs/seeds/tokens; metadata only), channel invite/engine-state PSK material wrapped
+  with the Keystore helper (legacy plaintext re-wrapped, unwrap failures visible), atomic
+  attachment writes (`.part` + fsync + rename, stale-part cleanup, length/SHA-256 verification on
+  read), one serialized lifecycle state machine for start/stop/reset/demo (second reset rejected,
+  reset restarts exactly once), and lossless control/error events with drop-oldest only for
+  coalescable telemetry. JVM suite 274 tests (+51); lint and debug APK green. Test-only
+  `sqlite-jdbc` dependency for the real-SQLite migration fixture (NOTICE updated). AndroidKeyStore,
+  upgrade-from-v1, process-kill and on-device logcat checks remain device/hardware QA.
 
 ## [0.9.0] - 2026-12-15
 

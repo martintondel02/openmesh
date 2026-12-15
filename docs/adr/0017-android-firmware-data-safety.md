@@ -1,8 +1,7 @@
 # ADR 0017 — Android and firmware data safety, durability and RNG policy
 
-* **Status:** proposed — firmware items implemented in the working tree, pending hardware QA and
-  owner acceptance (v0.9.0 shipped the Android channel-PSK wrapping; the remaining Android items
-  are still open). Scope: sender-scoped Android cache keys, log redaction, atomic attachment writes,
+* **Status:** proposed — firmware and Android items implemented in the working tree, pending
+  device/hardware QA and owner acceptance (v0.9.0 shipped only the Android channel-PSK wrapping). Scope: sender-scoped Android cache keys, log redaction, atomic attachment writes,
   fire-and-forget transport drops and the reset race, plus firmware durable sequence persistence,
   atomic storage and fail-closed RNG. The implemented part is CI-verified: the local dev host has
   no Android SDK/NDK (only a plain JDK), so Android lint/unit-tests/assembly were verified by the
