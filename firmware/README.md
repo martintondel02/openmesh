@@ -1,6 +1,6 @@
 # OpenMesh firmware
 
-**Firmware version:** 0.8.0 · legal-maximum region table, board PA caps and the warning-gated
+**Firmware version:** 0.9.0 · legal-maximum region table, board PA caps and the warning-gated
 regulatory override (see §3.1).
 
 One C++17 codebase for all four reference boards: Seeed SenseCAP T1000-E (nRF52840 + LR1110),
@@ -205,7 +205,7 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ## 3.2 Hardware status indicators
 
-> **Status:** shipped in **v0.8.0**. The firmware version string is `0.8.0`.
+> **Status:** shipped in **v0.9.0**. The firmware version string is `0.9.0`.
 
 The firmware drives the board's notification LED and (where fitted) a buzzer from a small
 non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the
@@ -253,7 +253,7 @@ persisted configuration is loaded, so a saved `ui.quiet=1` keeps the node dark a
 `ui.heartbeat=0` disables only the idle heartbeat (a 10 ms flash every 10 s) and leaves event
 patterns untouched.
 
-**Persistence.** `om_cfg.bin` is **v5** in the v0.9 working tree: after the v4 UI flags byte come
+**Persistence.** `om_cfg.bin` is **v5** in v0.9.0: after the v4 UI flags byte come
 the page-cache keys (enable byte, `u32` `pages.max_bytes`, `u32` `pages.ttl`), then the CRC32. The
 loader accepts **90-byte v2, 91-byte v3, 92-byte v4 and 101-byte v5 files** (total file bytes
 including the 4-byte CRC32; bodies 86/87/88/97 bytes), so older configs survive: the v2–v4 page
@@ -284,9 +284,9 @@ the help topic [Lights, sounds and button feedback](../content/help/hardware-ind
 
 ---
 
-## 3.3 Opt-in repeater / room-server page cache (v0.9 working tree)
+## 3.3 Opt-in repeater / room-server page cache (v0.9.0)
 
-> **Status:** v0.9 working tree. The firmware version string is still `0.8.0`; no wire/vector change.
+> **Status:** shipped in **v0.9.0**. The firmware version string is `0.9.0`; no wire/vector change.
 > Contract: [docs/design/pages-repeater-cache.md](../docs/design/pages-repeater-cache.md).
 
 A repeater or room server can cache public OMPage blocks and signed manifests, and answer flow-C

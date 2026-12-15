@@ -1,6 +1,6 @@
 # OpenMesh hardware support
 
-**Status:** v0.8.0 · normative for the four reference boards
+**Status:** v0.9.0 · normative for the four reference boards
 **Firmware:** `firmware/` (PlatformIO, C++17) · **Flashers:** `apps/flasher/` (web), `tools/flash/` (CLI)
 
 OpenMesh v0.1 supports four reference boards. All four run the same firmware codebase; the board
@@ -38,7 +38,7 @@ store-and-forward on repeaters, USB/BLE companion link, GNSS NMEA parsing, batte
 telemetry and region duty-cycle budgeting. Store-and-forward is enabled by default on repeaters
 and gateways only (it needs the larger flash/queue budget and mains/solar power).
 
-**Opt-in page cache (v0.9 working tree).** The firmware can additionally cache public OMPage
+**Opt-in page cache (v0.9.0).** The firmware can additionally cache public OMPage
 blocks/manifests and answer flow-C requests, but only after `pages.cache=1` is set and never for
 direct or private-channel content. The cache unit is a 2 KiB slot. The compiled ceiling is derived
 from the documented flash size (1/64 of flash, capped at 64 KiB, rounded down to 4 KiB); the runtime
@@ -237,7 +237,7 @@ Source: Heltec schematic and vendor variant definitions.
 
 Source: `firmware/boards/board.h` (the shared capability table the board files copy) and the
 per-board pins above. **Status of this behaviour:** unreleased working-tree change on top of
-v0.8.0 (released). The normative pattern model is
+v0.9.0 (released). The normative pattern model is
 [indicators.md §3](../design/indicators.md).
 
 | Board | Notification LED | Colour | Other LED | Buzzer | Charge-done sense | Indicator defaults |

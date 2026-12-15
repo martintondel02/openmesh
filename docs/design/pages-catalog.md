@@ -489,17 +489,20 @@ contracts. Each requires its own tests and, for REST, `docs/api/openapi.json` pl
 
 ### 10.2 CLI
 
-Proposed verbs (all explicit, no daemon auto-announce):
+Implemented in v0.9.0 (all explicit, no daemon auto-announce):
 
-* `openmesh pages catalog list [--json] [--fresh] [--api …] [--token …]` — list local hints,
-  marked unverified.
-* `openmesh pages catalog export --out <file>` / `openmesh pages catalog import <file>` — canonical
-  catalog CBOR, validated with the same limits; useful for offline sharing.
-* `openmesh pages catalog announce --api … --token … --confirm` — publish the local selected hint
-  list to the Public Mesh through the bridge; prints the canonical id and entry count.
-* `openmesh pages validate --catalog <file>` — decode and report limits, entries and freshness
-  (extends the existing `pages validate` surface; no new network path).
-* `openmesh pages browse --catalog` — TUI list of hints; Enter opens the existing address flow.
+* `openmesh-cli pages catalog list [--fresh] [--json]` — read `GET /api/pages/catalog`, marked
+  unverified; `--json` prints the endpoint body unchanged.
+* `openmesh-cli pages catalog export --out <file>` — rebuilds one canonical catalog document from
+  the fresh hints (refuses overwrite and more than eight entries) and writes pure canonical CBOR;
+  a stdout header states that it is unsigned.
+* `openmesh-cli pages catalog import <file> [--yes]` / `announce <file> [--yes]` — decode with the
+  core limits, then `POST /api/pages/catalog/announce` with an explicit confirm.
+* `openmesh-cli pages catalog clear [--yes]` — `DELETE /api/pages/catalog`; hints only.
+* `openmesh-cli pages validate <bundle> --catalog <file>` — decode/report limits and compare a
+  bundle against a hint as warnings only (hints are never authority).
+* `pages browse --catalog` was not added; `pages browse` keeps the address flow and the web
+  Discover tab owns the hint list UI.
 
 ### 10.3 Web catalog UI
 

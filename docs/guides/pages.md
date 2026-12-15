@@ -1,6 +1,6 @@
 # OpenWeb pages: author, publish and operate sites
 
-Operator and author guide for the **v0.8 Pages MVP**, released in v0.8.0.
+Operator and author guide for the **v0.9 Pages MVP**, released in v0.9.0.
 It covers the OMPage v1 authoring format, the `openmesh-cli pages` commands, the airtime and size
 budget, the bridge page store and its quotas, explicit flow-C pulls, private-page policy and the
 known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path, and
@@ -10,6 +10,8 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 
 * [OMPage v1 design](../design/pages.md) — blocks, canonical CBOR, manifest, address grammar.
 * [ADR-0013](../adr/0013-openweb-pages.md) — decisions and deferrals.
+* [Catalog/announce contract](../design/pages-catalog.md) — hint documents and discovery rules.
+* [Deltas contract](../design/pages-deltas.md) — block-level update documents.
 * [Page fixtures and schema](../../content/pages/README.md) — `content/pages/ompage-v1.schema.json`
   and the five-page `text-site` fixture.
 * [REST contract](../api/openapi.json) — `/api/pages/*`.
@@ -26,9 +28,9 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 
 ---
 
-## 1. What v0.8 includes — and what it does not
+## 1. What v0.9 includes — and what it does not
 
-**Shipped in v0.8.0:**
+**Shipped in v0.9.0:**
 
 * OMPage v1 types, strict limits, canonical CBOR, SHA-256 block ids and Ed25519-signed manifests in
   `openmesh-core`, replayed by the checked-in golden page fixtures.
@@ -38,9 +40,20 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
   `/api/pages/sites/:key/page`; `GET`/`DELETE /api/pages/cache`; the authoring helpers
   `GET /api/pages/authoring-key` and `POST /api/pages/sign`.
 * Explicit flow C through `?fetch=1&peer=<node-id>`, with a 20 s timeout and per-sender rate limits.
-* CLI `pages validate|pack|publish|browse|sites|cache`.
-* Web Pages screen: `om://` address bar, site catalog, device cache, provenance labels, the
-  bundled demo example and a native OMPage renderer.
+* Block-level page deltas and version manifests over the existing resource path (embedded signed
+  target manifest, only changed page blocks carried, fail-closed on base/replay/rollback/tamper).
+* Image tiers inside bundles: manifest `assets`, content-addressed image files, and a bridge
+  `/api/pages/sites/:key/block/:id` read route served only for manifest-referenced blocks.
+* A public-mesh site catalog: bridge hint store + `GET/POST/DELETE /api/pages/catalog` and the
+  `page_catalog` event; CLI catalog verbs; a web Discover tab with unverified-hint labelling.
+* The opt-in repeater/room-server page cache (public-channel only, quotas/LRU, flow-C serving).
+* Android renderer parity: the same golden fixtures render, and manifest/version/block hashes are
+  verified through the Rust core over UniFFI.
+* CLI `pages validate|pack|publish|browse|sites|cache|serve|catalog`.
+* `pages serve` — a loopback-only authoring preview server (escaped static HTML, no remote content).
+* Web Pages screen: `om://` address bar, Discover/Sites tabs, device cache, provenance labels, the
+  bundled demo example and a native OMPage renderer with explicit image loading.
+* Playwright end-to-end coverage of the demo, chat, Pages, help and mobile flows.
 * MCP read tools `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated write tool
   `openmesh_pages_publish` (see [the MCP reference](../agents/mcp.md) for the current table).
 
@@ -48,12 +61,14 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 
 | Gap | Current state |
 | --- | --- |
-| `pages serve` authoring preview server | **Not implemented.** Validate and pack locally, publish to a bridge, then browse/read there. |
-| Images inside bundles | **Supported in v0.9.** `site.json` lists image assets; `pages pack` resolves and verifies the files. The renderer shows a no-download placeholder until the user taps **Load image** (with size and profile-aware airtime). |
 | Opening an `om://` link from a chat message | **No message-to-Pages integration yet.** Copy the address into the Pages bar. |
-| Web/CLI-initiated flow C | The bridge API supports explicit pulls; the v0.8 web reader and `pages browse` only read cached copies. |
-| Android renderer parity | v0.9. v0.8 Android clients ignore page resources gracefully. |
-| Block deltas, repeater cache, mirroring | v0.9. |
+| Web/CLI-initiated flow C | The bridge API supports explicit pulls; the web reader and `pages browse` still read cached copies and do not start pulls. |
+| Android bridge client and page ingest | **Not yet.** Android renders the bundled fixtures with Rust-verified provenance, but has no bridge REST/WS page client and does not ingest page resources from the mesh. |
+| Android image tiers, catalog and rollback cache | Not yet; the renderer shows image placeholders and no discovery list. |
+| Page deltas for image/asset changes | v0.9 deltas are page-level only; publish the full site when assets change. |
+| OpenWeb mirroring (URL → OMPage) | **Not shipped in v0.9.0.** [ADR-0019](../adr/0019-openweb-mirroring.md) and the [mirroring contract](../design/pages-mirroring.md) are proposed; implementation waits for owner sign-off. |
+| Catalog MCP read tool and Android parity | Later slice; the bridge/CLI/web catalog surfaces are live. |
+| Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
 | Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
 
 ---
@@ -248,11 +263,37 @@ prints the page-store accounting; `cache clear --yes` deletes every cached page 
 the session-private area (the REST equivalent is `DELETE /api/pages/cache` with
 `{"confirm": true}`). Clearing never touches messages, contacts or identity.
 
-### 3.6 There is no `pages serve`
+### 3.6 `pages serve` — local authoring preview
 
-The design lists an authoring preview server, but no such subcommand exists in this tree. Use
-`validate`/`pack`, publish to a bridge, and read the result through `browse` or the web Pages
-screen.
+```bash
+openmesh-cli pages serve <site-dir> [--port <PORT>] [--profile <PROFILE>] [--region <REGION>]
+```
+
+Starts a loopback-only preview (`127.0.0.1:<PORT>`, default 4321; `0` picks an ephemeral port) that
+packs the site locally — no bridge, no signing, no identity seed — and serves `/<page>` as escaped
+static HTML plus `/<page>.json`, `/site.json` and `/manifest.json` for tooling. Links stay same-site;
+`om://` targets render as text; image blocks show alt/caption placeholders; the response CSP is
+`default-src 'none'` with no remote references. `--profile/--region` still enforce the attachment
+cap. See `docs/design/pages.md` §10 for the contract row.
+
+### 3.7 `pages catalog` — discovery hints
+
+```bash
+openmesh-cli pages catalog list [--fresh] [--json]
+openmesh-cli pages catalog export --out <catalog.cbor>
+openmesh-cli pages catalog import <catalog.cbor> [--yes]
+openmesh-cli pages catalog announce <catalog.cbor> [--yes]
+openmesh-cli pages catalog clear [--yes]
+openmesh-cli pages validate <bundle-or-site> --catalog <catalog.cbor>
+```
+
+Catalog documents are **canonical-CBOR hint lists** announced on the Public Mesh; they are unsigned
+and never authority — the signed site manifest is the only provenance. `list` reads the bridge
+catalog (`GET /api/pages/catalog`); `export` rebuilds one canonical document from the fresh hints
+and refuses to overwrite; `import`/`announce` validate with the core limits and post to
+`/api/pages/catalog/announce` after an explicit confirm; `clear` deletes hints only (sites, pages
+and cache are untouched); `validate --catalog` cross-checks a bundle against a hint and reports
+stale/expired/version mismatches as warnings.
 
 ---
 
@@ -458,12 +499,12 @@ factory reset clears the page store, including private data.
 
 | Item | Milestone | Notes |
 | --- | --- | --- |
-| Block-level deltas and version manifests | v0.9 | Typical update target 100–800 B; needs delta encoding and stale-block GC |
-| Repeater / room-server page cache | v0.9 | Opt-in, quotas, LRU and flash-wear data per board class |
-| Backbone URL → OMPage mirroring | v0.9 | [ADR-0019](../adr/0019-openweb-mirroring.md); provenance, sanitisation, takedown |
-| Android Compose renderer parity | v0.9 | Same schema and golden fixtures; UniFFI surface |
-| Site catalog / announce discovery | v0.9 | An address is the only entry point in v0.8 |
-| Image tiers inside bundles | v0.9 (implemented) | `site.json` image assets, `pages pack` verification, `/block/:id` reads and profile-aware **Load image** labels |
+| Backbone URL → OMPage mirroring | v0.9.1+ / v1.0 | [ADR-0019](../adr/0019-openweb-mirroring.md) is **proposed**; implementation waits for owner sign-off |
+| Android bridge page client + mesh page ingest | v1.0 | REST/WS reads, page store and rollback cache on device |
+| Android image tiers and catalog parity | v1.0 | Renderer support for image blocks and the Discover list |
+| Deltas for image/asset changes | later | Page-level deltas only in v0.9; full republish for asset changes |
+| Web/CLI-initiated flow C | later | Explicit `?fetch=1&peer=` pulls exist in the bridge API but not in the clients |
+| Message → `om://` link action | later | Copy the address for now |
 | Feeds, forms, declarative actions, signed WASM apps | v1.1 | ADR-0020 (planned); capability sandbox before any code |
 | NomadNet/Micron import | v1.1 | Licence review and mapping to OMPage |
 

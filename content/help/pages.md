@@ -18,9 +18,10 @@ identified by a **site key**.
   published it.
 * **The address** is `om://<site-key>/<page>`. Without a page path it opens the site's start page
   (`index`). Addresses work only inside OpenMesh; your normal browser cannot open `om://`.
-* **The catalog** on the Pages screen lists sites the bridge knows plus pages saved on this device.
-  In demo mode it also includes a bundled example site, so you can try the reader with no radio and
-  no bridge.
+* **Discover** on the Pages screen lists sites announced on the public mesh. Those rows are only
+  **hints**: anyone can announce a title, so nothing is downloaded until you choose **Open**, and
+  the site's signed manifest is what proves it. The **Sites** tab lists pages already saved on this
+  device, plus a bundled example site in demo mode.
 * **A mesh site is not a website.** It cannot run JavaScript, load CSS, fonts, iframes, forms or
   remote images, or follow you with trackers. The app draws the blocks with its own design. Web
   links inside a page stay inert text; only same-site pages and other `om://` addresses can be
@@ -43,6 +44,21 @@ identified by a **site key**.
 
 In v0.8 an `om://` address is copy-and-paste only: clicking a link in a chat message does not open
 the Pages screen yet. Copy the address into the address bar.
+
+## Discover a site
+
+1. Open **Pages** and choose the **Discover** tab. Each row shows the announced title, a short site
+   key, version, page count and size, and an amber **Unverified hint** badge.
+2. Choose **Open** when you want the site. Only then does OpenMesh fetch its signed manifest and
+   start page: the badge changes to **Checked** once the site key, signature and page hashes
+   verify. A hint can never make a page "checked" on its own.
+3. If a hint looks uninteresting or unsafe, choose **Hide** (restorable) or **Block** (filtered;
+   you can unblock later). Both lists stay on this device.
+4. **Refresh** asks the bridge for fresh hints; **Clear bridge catalog** removes the bridge's hint
+   list but leaves saved pages and cached sites alone.
+5. With no bridge, Discover shows hints already received this session and offers the address bar
+   as a way in. If nothing has been announced yet, you can still open an address — a site does not
+   have to be discovered to work.
 
 ## What "checked by the bridge" means
 

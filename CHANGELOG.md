@@ -5,7 +5,14 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-15
+
+Pages at speed: block-level page deltas and version manifests, image tiers inside bundles, the
+public-mesh site catalog with bridge/CLI/web discovery, the opt-in repeater page cache, Android
+renderer parity with Rust-core-verified provenance, `pages serve`, and the Playwright end-to-end
+suite. **No OMP/1 wire change**: golden vectors are byte-identical and pages/catalog/deltas ride
+existing resource paths.
+
 
 ### Added
 - Core: v0.9 block-level page deltas and version manifests — canonical CBOR delta envelope
@@ -42,6 +49,18 @@ explicitly.
   "Load image" renderer with a bounded LRU byte cache; v0.8 manifests without assets still verify
   and page deltas still refuse asset changes. No OMP/1 wire or vector change.
 
+- Bridge: the public-mesh site catalog — durable hint store with replay dedupe, per-entry
+  stale/conflict/newer merge, caps/eviction and per-source + per-site announce limits; only
+  Public-Mesh catalogs are ingested. Adds `GET/DELETE /api/pages/catalog`,
+  `POST /api/pages/catalog/announce`, the `page_catalog` WS event, and `source:"catalog"` marking
+  on cached sites.
+- CLI: `pages catalog list|export|import|announce|clear` (canonical-CBOR export rebuilt from fresh
+  hints, explicit confirm, no invented signatures), `pages validate --catalog` cross-checking hints
+  without treating them as authority, and `pages serve` — a loopback-only authoring preview with
+  escaped static HTML and a no-remote-content CSP. `pages serve` closes the v0.8 gap.
+- Web: Pages gains a Discover tab driven by `GET /api/pages/catalog` and live `page_catalog`
+  events — unverified-hint labelling, explicit-only Open, hide/block persistence, refresh/clear,
+  freshness/source, verified values superseding hints, and demo/offline/no-bridge/empty states.
 - Bridge: v0.9 page-delta ingest — `application/openmesh-page-delta+cbor` resources are verified
   and applied against the cached base (fail-closed on base version/hash, replay, rollback,
   equivocation, tamper, size and quota), carried blocks are written content-addressed, the target
