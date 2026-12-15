@@ -69,11 +69,48 @@ describe('OMPage native renderer', () => {
     expect(html).not.toContain('<iframe');
   });
 
-  it('shows the image as an inert placeholder and never fetches it', () => {
+  it('shows an unlisted image as an inert placeholder and never fetches it', () => {
     expect(html).toContain('A map of the ridge');
     expect(html).toContain('Ridge map');
-    expect(html).toContain('Images are not available in this version, so nothing was downloaded.');
+    expect(html).toContain('signed asset list');
     expect(html).not.toContain('<img');
+    expect(html).not.toContain('Load image');
+  });
+
+  it('offers an explicit load-image action with size and airtime for a listed asset', () => {
+    const block = 'a'.repeat(64);
+    const listed = renderToStaticMarkup(
+      <PageRenderer
+        document={fixtureDocument()}
+        imageAssets={[{ block, mime: 'image/png', size: 5_000 }]}
+        profileId="MEDIUM_FAST"
+        onLoadImage={async () => ({
+          site: 'a'.repeat(64),
+          block,
+          mime: 'image/png',
+          size: 5_000,
+          dataUrl: 'data:image/png;base64,AA==',
+          fromCache: false,
+          hashChecked: true,
+        })}
+      />,
+    );
+    expect(listed).toContain('Load image');
+    expect(listed).toContain('4.9 KiB');
+    expect(listed).toContain('radio time');
+    expect(listed).toContain('Nothing is downloaded until you ask.');
+    expect(listed).not.toContain('<img');
+    expect(listed).not.toMatch(/<img[^>]+src="https?:/);
+  });
+
+  it('explains the no-loader case without a dead end', () => {
+    const block = 'a'.repeat(64);
+    const listed = renderToStaticMarkup(
+      <PageRenderer document={fixtureDocument()} imageAssets={[{ block, mime: 'image/png', size: 100 }]} />,
+    );
+    expect(listed).toContain('Open this page through a bridge to load its images.');
+    expect(listed).not.toContain('Load image');
+    expect(listed).not.toContain('<img');
   });
 
   it('renders blocked links as text with an explanation and no anchor', () => {
@@ -102,7 +139,7 @@ describe('OMPage native renderer', () => {
     const advanced = renderToStaticMarkup(<PageRenderer document={fixtureDocument()} advanced />);
     expect(basic).not.toContain('unreadable block');
     expect(advanced).toContain('1 unreadable block');
-    expect(advanced).toContain('block aaaaaaaaaaaaaaaa…');
+    expect(advanced).toContain(`block ${'a'.repeat(64)}`);
     expect(advanced).toContain('target: https://example.com');
   });
 });

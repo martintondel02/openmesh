@@ -43,8 +43,9 @@ import { BackboneRestClient } from '../lib/backbone-api';
 import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, mergeBackboneConfig, normalizeBackboneConfig, normalizeBackboneSetup } from '../lib/backbone';
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
-import type { BridgePagesCacheReport, PageDocument, PageFailure, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import type { BridgePagesCacheReport, PageDocument, PageFailure, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
 import { PagesCache } from '../lib/pages/cache';
+import { PagesImageCache } from '../lib/pages/images';
 import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent } from '../lib/pages/api';
 import { DemoPagesSource } from '../lib/pages/demo';
 import { PagesRepository, pageAddress } from '../lib/pages/repository';
@@ -524,6 +525,7 @@ export interface AppState {
   openPages: (address?: string | null, focusAddress?: boolean) => void;
   openPageAddress: (input: string) => Promise<void>;
   openPageAt: (site: string, path: string) => Promise<void>;
+  loadPageImage: (site: string, block: string) => Promise<PageLoadedImage>;
   loadPagesSites: () => Promise<void>;
   refreshPagesPage: () => Promise<void>;
   checkPagesUpdate: () => Promise<void>;
@@ -596,23 +598,30 @@ function opsRestClient(settings: AppSettings): OpsRestClient {
 /* ------------------------------------------------------------------ */
 
 let pagesCacheRef: PagesCache | null = null;
+let pagesImageCacheRef: PagesImageCache | null = null;
 
 function pagesCache(): PagesCache {
   if (!pagesCacheRef) pagesCacheRef = new PagesCache();
   return pagesCacheRef;
 }
 
+function pagesImageCache(): PagesImageCache {
+  if (!pagesImageCacheRef) pagesImageCacheRef = new PagesImageCache();
+  return pagesImageCacheRef;
+}
+
 function pagesRepository(settings: AppSettings, mode: TransportMode): PagesRepository {
   const cache = pagesCache();
+  const images = pagesImageCache();
   if (mode === 'demo') {
-    return new PagesRepository({ source: new DemoPagesSource(), cache });
+    return new PagesRepository({ source: new DemoPagesSource(), cache, images });
   }
   const client = new PagesRestClient({
     baseUrl: settings.bridgeUrl,
     token: settings.token || null,
     timeoutMs: 8000,
   });
-  return new PagesRepository({ source: client, cache, getBridgeCache: () => client.getCache() });
+  return new PagesRepository({ source: client, cache, images, getBridgeCache: () => client.getCache() });
 }
 
 function sortPagesCatalog(entries: PagesCatalogEntry[]): PagesCatalogEntry[] {
@@ -1370,6 +1379,15 @@ export const useAppStore = create<AppState>()((set, get) => ({
     }
   },
 
+  loadPageImage: async (site, block) => {
+    const active = get().pagesActiveSite;
+    const detail = active?.site === site ? active : pagesCache().siteDetail(site);
+    return pagesRepository(get().settings, get().mode).loadImage(site, block, {
+      assets: detail?.assets ?? [],
+      private: detail?.private ?? false,
+    });
+  },
+
   loadPagesSites: async () => {
     if (get().pagesSitesLoading) return;
     const cache = pagesCache();
@@ -1566,6 +1584,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
   clearPagesCache: () => {
     const cache = pagesCache();
     const cleared = cache.clear();
+    pagesImageCache().clear();
     const state = get();
     set({
       pagesCache: cache.report(),

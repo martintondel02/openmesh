@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   AlertCircle,
@@ -6,23 +7,28 @@ import {
   BookOpen,
   Code2,
   ImageOff,
+  Image as ImageIcon,
   Info,
+  Loader2,
   Lightbulb,
   Link2,
   MessageCircleWarning,
   ShieldAlert,
 } from 'lucide-react';
-import type { PageBlock, PageDocument } from '../../types/pages';
+import type { PageAssetSummary, PageBlock, PageDocument, PageLoadedImage } from '../../types/pages';
 import { blockedLinkReason } from '../../lib/pages/address';
+import { DEFAULT_PROFILE_ID, DEFAULT_REGION_ID, estimateAttachment } from '../../lib/airtime';
+import { formatBytes, formatSeconds } from '../../lib/utils';
 import { cn } from '../../lib/utils';
 
 /**
  * Native renderer for OMPage v1 (docs/design/pages.md §4).
  *
  * Every page string becomes a React text node. There is no `dangerouslySetInnerHTML`,
- * no remote stylesheet/script/iframe and no content fetch: unknown blocks degrade to a
- * readable "newer block" placeholder, blocked links stay inert text, and images are a
- * placeholder in v0.8 (the manifest may reference them; they are not downloaded).
+ * no remote stylesheet/script/iframe and no automatic content fetch: unknown blocks degrade to a
+ * readable "newer block" placeholder, blocked links stay inert text, and an image block stays an
+ * inert placeholder until the user explicitly asks to load it. Images are fetched only from the
+ * bridge's verified per-block route (v0.9) and rendered from local bytes.
  */
 
 export interface PageRendererProps {
@@ -33,6 +39,16 @@ export interface PageRendererProps {
   /** `om://` link to another site. The screen asks for confirmation first. */
   onOpenMeshAddress?: (address: string) => void;
   onOpenHelp?: (topic: string) => void;
+  /** Signed manifest image assets, used for the size and airtime label before loading. */
+  imageAssets?: PageAssetSummary[];
+  /** Current radio profile/region for the explicit "load image" airtime estimate. */
+  profileId?: string | null;
+  regionId?: string | null;
+  /**
+   * Explicit image-block loader. Omitted for a source with no block route (for example the demo
+   * fixture); the renderer then shows an unavailable state instead of inventing bytes.
+   */
+  onLoadImage?: (block: string) => Promise<PageLoadedImage>;
   className?: string;
 }
 
@@ -87,6 +103,10 @@ export function PageRenderer({
   onOpenSameSite,
   onOpenMeshAddress,
   onOpenHelp,
+  imageAssets,
+  profileId,
+  regionId,
+  onLoadImage,
   className,
 }: PageRendererProps) {
   const unknownTotal = document.unknownBlocks;
@@ -132,6 +152,10 @@ export function PageRenderer({
             onOpenSameSite={onOpenSameSite}
             onOpenMeshAddress={onOpenMeshAddress}
             onOpenHelp={onOpenHelp}
+            imageAssets={imageAssets}
+            profileId={profileId}
+            regionId={regionId}
+            onLoadImage={onLoadImage}
           />
         ))}
       </div>
@@ -157,6 +181,148 @@ function SpanIcon({ Icon }: { Icon: typeof Info }) {
   return <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />;
 }
 
+function ImageBlock({
+  block,
+  advanced,
+  asset,
+  profileId,
+  regionId,
+  onLoadImage,
+  onOpenHelp,
+}: {
+  block: Extract<PageBlock, { type: 'image' }>;
+  advanced: boolean;
+  asset: PageAssetSummary | null;
+  profileId?: string | null;
+  regionId?: string | null;
+  onLoadImage?: (block: string) => Promise<PageLoadedImage>;
+  onOpenHelp?: (topic: string) => void;
+}) {
+  const [loaded, setLoaded] = useState<PageLoadedImage | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const profile = profileId ?? DEFAULT_PROFILE_ID;
+  const estimate = asset && asset.size > 0 ? estimateAttachment(asset.size, profile, regionId ?? DEFAULT_REGION_ID) : null;
+  const sizeLabel = asset ? formatBytes(asset.size) : null;
+  const airtimeLabel = estimate && estimate.airtimeMs > 0 ? `≈${formatSeconds(estimate.airtimeMs)} radio time` : null;
+  const listed = Boolean(asset);
+  const canLoad = listed && Boolean(onLoadImage) && !loading;
+
+  const load = async () => {
+    if (!onLoadImage || !asset) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const image = await onLoadImage(block.block);
+      setLoaded(image);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The image could not be loaded.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (loaded) {
+    return (
+      <figure className="overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.02]">
+        <img
+          src={loaded.dataUrl}
+          alt={block.alt}
+          className="block max-h-[32rem] w-full object-contain"
+          referrerPolicy="no-referrer"
+          decoding="async"
+        />
+        <figcaption className="space-y-1 px-3 py-2 text-2xs text-slate-500">
+          {block.caption ? <p className="text-slate-400">{block.caption}</p> : null}
+          <p>
+            {loaded.mime} · {formatBytes(loaded.size)}
+            {loaded.fromCache ? ' · saved on this device' : ''}
+            {loaded.hashChecked ? ' · hash checked' : ''}
+          </p>
+        </figcaption>
+      </figure>
+    );
+  }
+
+  return (
+    <figure className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
+      <div className="flex items-start gap-3">
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-white/[0.07] bg-white/[0.03] text-slate-500">
+          {loading ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : error ? (
+            <ImageOff className="h-4 w-4 text-amber-300" aria-hidden="true" />
+          ) : (
+            <ImageIcon className="h-4 w-4" aria-hidden="true" />
+          )}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-medium text-slate-300">{block.alt}</p>
+          {!listed ? (
+            <p className="mt-0.5 text-2xs leading-relaxed text-slate-500">
+              This image is not in the site&apos;s signed asset list, so it was not loaded. The rest of
+              the page still works.
+            </p>
+          ) : error ? (
+            <div role="alert" className="mt-0.5 space-y-1 text-2xs leading-relaxed text-amber-100/85">
+              <p>The image could not be loaded. Nothing else on the page is affected.</p>
+              <p className="text-amber-100/60">{error}</p>
+            </div>
+          ) : (
+            <p className="mt-0.5 text-2xs leading-relaxed text-slate-500">
+              Nothing is downloaded until you ask. The bridge serves the exact signed block and the
+              page checks it again before showing it.
+            </p>
+          )}
+          {!loading && !error && listed && onLoadImage ? (
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="focus-ring mt-2 inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/25 bg-emerald-400/10 px-2.5 py-1 text-2xs font-medium text-emerald-200 hover:bg-emerald-400/15 disabled:cursor-not-allowed disabled:opacity-60"
+              disabled={!canLoad}
+            >
+              <ImageIcon className="h-3 w-3" aria-hidden="true" />
+              Load image
+              {sizeLabel || airtimeLabel ? (
+                <span className="font-normal text-emerald-100/60">
+                  {[sizeLabel, airtimeLabel].filter(Boolean).join(' · ')}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+          {!loading && !error && listed && !onLoadImage ? (
+            <p className="mt-1 text-2xs text-slate-500">
+              Open this page through a bridge to load its images.
+            </p>
+          ) : null}
+          {error ? (
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="focus-ring mt-2 rounded text-2xs font-medium text-amber-200 underline-offset-2 hover:underline"
+            >
+              Try again
+            </button>
+          ) : null}
+          {advanced ? (
+            <p className="mt-1 break-all font-mono text-3xs text-slate-600">
+              block {block.block}
+              {asset ? ` · ${asset.mime} · ${asset.size} B` : ''}
+              {estimate ? ` · ~${estimate.airtimeMs} ms on ${estimate.profileId}` : ''}
+            </p>
+          ) : null}
+          <div className="mt-1">
+            <HelpButton topic="pages" onOpenHelp={onOpenHelp}>
+              How images work
+            </HelpButton>
+          </div>
+        </div>
+      </div>
+      {block.caption ? <figcaption className="mt-2 text-2xs text-slate-500">{block.caption}</figcaption> : null}
+    </figure>
+  );
+}
+
 function RenderedBlock({
   block,
   advanced,
@@ -165,6 +331,10 @@ function RenderedBlock({
   onOpenSameSite,
   onOpenMeshAddress,
   onOpenHelp,
+  imageAssets,
+  profileId,
+  regionId,
+  onLoadImage,
 }: {
   block: PageBlock;
   advanced: boolean;
@@ -173,6 +343,10 @@ function RenderedBlock({
   onOpenSameSite?: (path: string) => void;
   onOpenMeshAddress?: (address: string) => void;
   onOpenHelp?: (topic: string) => void;
+  imageAssets?: PageAssetSummary[];
+  profileId?: string | null;
+  regionId?: string | null;
+  onLoadImage?: (block: string) => Promise<PageLoadedImage>;
 }) {
   // Runtime junk (corrupted persisted cache, a newer block shape) falls through to
   // the same placeholder instead of throwing: the renderer never crashes a page.
@@ -252,28 +426,15 @@ function RenderedBlock({
       );
     case 'image':
       return (
-        <figure className="rounded-xl border border-white/[0.07] bg-white/[0.02] p-4">
-          <div className="flex items-start gap-3">
-            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-white/[0.07] bg-white/[0.03] text-slate-500">
-              <ImageOff className="h-4 w-4" aria-hidden="true" />
-            </span>
-            <div className="min-w-0">
-              <p className="text-xs font-medium text-slate-300">{block.alt}</p>
-              <p className="mt-0.5 text-2xs leading-relaxed text-slate-500">
-                Images are not available in this version, so nothing was downloaded.
-              </p>
-              {advanced ? (
-                <p className="mt-1 break-all font-mono text-3xs text-slate-600">block {block.block.slice(0, 16)}…</p>
-              ) : null}
-              <div className="mt-1">
-                <HelpButton topic="media" onOpenHelp={onOpenHelp}>
-                  Why no image?
-                </HelpButton>
-              </div>
-            </div>
-          </div>
-          {block.caption ? <figcaption className="mt-2 text-2xs text-slate-500">{block.caption}</figcaption> : null}
-        </figure>
+        <ImageBlock
+          block={block}
+          advanced={advanced}
+          asset={imageAssets?.find((asset) => asset.block === block.block) ?? null}
+          profileId={profileId}
+          regionId={regionId}
+          onLoadImage={onLoadImage}
+          onOpenHelp={onOpenHelp}
+        />
       );
     case 'link':
       return (

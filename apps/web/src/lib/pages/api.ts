@@ -14,6 +14,7 @@
 
 import type {
   BridgePagesCacheReport,
+  PageBlockBytes,
   PageSiteDetail,
   PageSiteSummary,
   PageSourcePage,
@@ -370,13 +371,16 @@ export class PagesRestClient implements PagesSource {
     }
   }
 
-  private async requestBytes(path: string): Promise<{ bytes: Uint8Array; contentType: string; headers: Headers }> {
+  private async requestBytes(
+    path: string,
+    accept = 'application/openmesh-page+cbor, application/openmesh-page+json, application/json',
+  ): Promise<{ bytes: Uint8Array; contentType: string; headers: Headers }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const response = await this.fetchImpl(joinUrl(this.baseUrl, path), {
         headers: {
-          Accept: 'application/openmesh-page+cbor, application/openmesh-page+json, application/json',
+          Accept: accept,
           'X-OpenMesh-Client': 'web',
           ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         },
@@ -504,6 +508,46 @@ export class PagesRestClient implements PagesSource {
       sizeBytes: response.bytes.length,
       cachedAtMs: null,
       blockHashChecked: false,
+    };
+  }
+
+  /**
+   * Fetch one manifest-referenced block (`GET /api/pages/sites/:key/block/:id`).
+   *
+   * This is only called after an explicit "Load image" action. The bridge is the verifier; the
+   * repository adds a client-side size/hash display guard on top. The response is raw bytes, never
+   * a remote URL, and must not be a redirect to another origin (fetch follows same-origin only for
+   * this API).
+   */
+  async getBlock(siteKey: string, block: string): Promise<PageBlockBytes> {
+    if (!isValidSiteKey(siteKey) || !/^[0-9a-f]{64}$/.test(block)) {
+      throw new PagesApiError('That image block id is not valid.', 400, 'bad_request');
+    }
+    const response = await this.requestBytes(
+      `/api/pages/sites/${encodeURIComponent(siteKey)}/block/${block}`,
+      'image/png, image/jpeg, image/webp, image/avif',
+    );
+    const mime = (response.contentType.split(';')[0] ?? '').trim().toLowerCase();
+    if (!/^image\/(png|jpeg|webp|avif)$/.test(mime)) {
+      throw new PagesApiError('The bridge returned an unsupported image type.', 502, 'invalid_page');
+    }
+    const headerSite = (response.headers.get('x-openmesh-site') ?? siteKey).trim().toLowerCase();
+    if (headerSite !== siteKey) {
+      throw new PagesApiError('The image did not match the site in the address.', 409, 'wrong_site');
+    }
+    const headerBlock = (response.headers.get('x-openmesh-block') ?? block).trim().toLowerCase();
+    if (headerBlock !== block) {
+      throw new PagesApiError('The image did not match the requested block.', 409, 'wrong_block');
+    }
+    const declaredSize = Number(response.headers.get('x-openmesh-size') ?? '');
+    if (Number.isFinite(declaredSize) && declaredSize > 0 && declaredSize !== response.bytes.length) {
+      throw new PagesApiError('The bridge returned an image of the wrong size.', 502, 'invalid_page');
+    }
+    return {
+      site: siteKey,
+      block,
+      mime,
+      bytes: response.bytes,
     };
   }
 

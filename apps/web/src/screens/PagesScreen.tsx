@@ -44,6 +44,7 @@ export function PagesScreen() {
   const uiMode = useAppStore((state) => state.uiMode);
   const mode = useAppStore((state) => state.mode);
   const connection = useAppStore((state) => state.connection);
+  const config = useAppStore((state) => state.config);
   const sites = useAppStore((state) => state.pagesSites);
   const sitesLoading = useAppStore((state) => state.pagesSitesLoading);
   const sitesFailure = useAppStore((state) => state.pagesSitesFailure);
@@ -63,6 +64,7 @@ export function PagesScreen() {
 
   const openPageAddress = useAppStore((state) => state.openPageAddress);
   const openPageAt = useAppStore((state) => state.openPageAt);
+  const loadPageImage = useAppStore((state) => state.loadPageImage);
   const loadPagesSites = useAppStore((state) => state.loadPagesSites);
   const checkPagesUpdate = useAppStore((state) => state.checkPagesUpdate);
   const updatePagesSite = useAppStore((state) => state.updatePagesSite);
@@ -524,6 +526,10 @@ export function PagesScreen() {
                 onOpenSameSite={(path) => void openPageAt(activeSite.site, path)}
                 onOpenMeshAddress={(address) => setConfirmAddress(address)}
                 onOpenHelp={openHelp}
+                imageAssets={activeSite.assets}
+                profileId={config?.radio.profile}
+                regionId={config?.radio.region}
+                onLoadImage={(block) => loadPageImage(activeSite.site, block)}
               />
 
               <footer className="mx-auto w-full max-w-2xl border-t border-white/[0.06] px-4 py-4 text-3xs text-slate-600 sm:px-6">

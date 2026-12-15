@@ -13,6 +13,7 @@
  */
 
 import type {
+  PageAssetSummary,
   PageDocument,
   PageSiteDetail,
   PageSiteSummary,
@@ -58,6 +59,8 @@ export interface CachedSiteEntry {
   updatedMs: number | null;
   index: string;
   pages: PageSummary[];
+  /** Signed image assets, kept so an offline page still knows its image sizes/MIMEs. */
+  assets: PageAssetSummary[];
   verified: boolean;
   private: boolean;
   demo?: boolean;
@@ -138,6 +141,16 @@ function sanitizeSummary(raw: unknown): PageSummary | null {
   return { path: raw.path, title, block, size, ...(available === undefined ? {} : { available }) };
 }
 
+function sanitizeAsset(raw: unknown): PageAssetSummary | null {
+  if (!isRecord(raw)) return null;
+  const block = typeof raw.block === 'string' && /^[0-9a-f]{64}$/.test(raw.block) ? raw.block : null;
+  if (!block) return null;
+  const mime = typeof raw.mime === 'string' ? raw.mime.toLowerCase() : '';
+  if (!/^image\/(png|jpeg|webp|avif)$/.test(mime)) return null;
+  const size = typeof raw.size === 'number' && Number.isFinite(raw.size) && raw.size >= 0 ? raw.size : 0;
+  return { block, mime, size };
+}
+
 function stringList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.filter((value): value is string => typeof value === 'string' && isValidPagePath(value)))];
@@ -169,6 +182,9 @@ function sanitizeSite(raw: unknown): CachedSiteEntry | null {
   const pages = Array.isArray(raw.pages)
     ? raw.pages.map(sanitizeSummary).filter((page): page is PageSummary => page !== null)
     : [];
+  const assets = Array.isArray(raw.assets)
+    ? raw.assets.map(sanitizeAsset).filter((asset): asset is PageAssetSummary => asset !== null)
+    : [];
   return {
     site,
     title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : 'Mesh site',
@@ -176,6 +192,7 @@ function sanitizeSite(raw: unknown): CachedSiteEntry | null {
     updatedMs: typeof raw.updatedMs === 'number' && Number.isFinite(raw.updatedMs) ? raw.updatedMs : null,
     index,
     pages,
+    assets,
     verified: raw.verified === true,
     private: false,
     demo: raw.demo === true,
@@ -354,7 +371,7 @@ export class PagesCache {
       cachedAtMs: entry.cachedAtMs,
       demo: entry.demo,
       pages: entry.pages.map((page) => ({ ...page })),
-      assets: [],
+      assets: entry.assets.map((asset) => ({ ...asset })),
       bodyHash: entry.bodyHash ?? null,
       fromCache: true,
     };
@@ -448,6 +465,7 @@ export class PagesCache {
       updatedMs: detail.updatedMs,
       index: detail.index,
       pages: detail.pages.map((page) => ({ ...page })),
+      assets: detail.assets.map((asset) => ({ ...asset })),
       verified: detail.verified,
       private: detail.private,
       demo: detail.demo,
@@ -575,6 +593,7 @@ export class PagesCache {
       updatedMs: offered.updatedMs,
       index: offered.index,
       pages: offered.pages.map((page) => ({ ...page })),
+      assets: offered.assets.map((asset) => ({ ...asset })),
       verified: offered.verified,
       private: offered.private,
       demo: offered.demo,
@@ -661,6 +680,7 @@ export class PagesCache {
       updatedMs: page.updatedMs,
       index: page.index,
       pages: [{ path: page.path, title: page.title, block: page.block ?? null, size: page.sizeBytes ?? null }],
+      assets: [],
       verified: page.verified,
       private: page.private,
       demo: page.demo,

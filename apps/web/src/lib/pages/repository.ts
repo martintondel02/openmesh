@@ -8,8 +8,10 @@
 
 import type {
   BridgePagesCacheReport,
+  PageAssetSummary,
   PageCachedCopy,
   PageFailure,
+  PageLoadedImage,
   PageOpenResult,
   PageProvenance,
   PageSiteDetail,
@@ -23,6 +25,7 @@ import type {
 } from '../../types/pages';
 import { formatOmAddress, isValidPagePath, isValidSiteKey, parseOmAddress, shortSiteKey } from './address';
 import { PagesCache, cachedSiteSummaries } from './cache';
+import { PagesImageCache, MAX_PAGE_IMAGE_BYTES, bytesToDataUrl, isPageImageMime, sha256Hex } from './images';
 import type { PagesCacheClearResult } from './cache';
 import { PagesApiError } from './api';
 import {
@@ -48,6 +51,8 @@ export interface PagesRepositoryOptions {
   now?: () => number;
   /** Optional bridge cache diagnostics (`GET /api/pages/cache`). */
   getBridgeCache?: () => Promise<BridgePagesCacheReport>;
+  /** Bounded image-byte cache. Defaults to a session-only cache (tests never touch storage). */
+  images?: PagesImageCache;
 }
 
 export interface OpenPageOptions {
@@ -62,12 +67,14 @@ export class PagesRepository {
   private readonly cache: PagesCache;
   private readonly now: () => number;
   private readonly getBridgeCache?: () => Promise<BridgePagesCacheReport>;
+  private readonly images: PagesImageCache;
 
   constructor(options: PagesRepositoryOptions) {
     this.source = options.source;
     this.cache = options.cache;
     this.now = options.now ?? (() => Date.now());
     this.getBridgeCache = options.getBridgeCache;
+    this.images = options.images ?? new PagesImageCache({ storage: null });
   }
 
   /** Merge bridge-known sites with the local catalog; fall back to cache when offline. */
@@ -697,8 +704,74 @@ export class PagesRepository {
     }
   }
 
+  /**
+   * Load one image block after an explicit user action.
+   *
+   * Fetch path: the bridge's per-block route (`GET /api/pages/sites/:key/block/:id`). The bridge
+   * verifies the signed manifest and block hashes; this method additionally checks the asset's
+   * declared size/MIME and re-hashes the bytes with WebCrypto when available (a display guard, not
+   * a second trust anchor). The result is a local `data:` URL, never a remote URL, and is kept in
+   * the bounded LRU image cache (session-only for private sites).
+   */
+  async loadImage(
+    site: string,
+    block: string,
+    options: { assets?: PageAssetSummary[]; private?: boolean } = {},
+  ): Promise<PageLoadedImage> {
+    if (!isValidSiteKey(site) || !/^[0-9a-f]{64}$/.test(block)) {
+      throw new PagesApiError('That image block id is not valid.', 400, 'bad_request');
+    }
+    const cached = this.images.get(site, block);
+    if (cached) return this.images.toLoadedImage(cached);
+
+    const detail = this.cache.siteDetail(site);
+    const asset = (options.assets ?? detail?.assets ?? []).find((entry) => entry.block === block);
+    if (asset && !isPageImageMime(asset.mime)) {
+      throw new PagesApiError('The signed page list marks this asset as a non-image type.', 502, 'invalid_page');
+    }
+    if (!this.source.getBlock) {
+      throw new PagesApiError(
+        'This page source has no image blocks. Open the site through a bridge to load images.',
+        501,
+        'unsupported',
+      );
+    }
+    const raw = await this.source.getBlock.call(this.source, site, block);
+    const mime = raw.mime.split(';')[0]!.trim().toLowerCase();
+    if (!isPageImageMime(mime)) {
+      throw new PagesApiError('The bridge returned an unsupported image type.', 502, 'invalid_page');
+    }
+    if (asset?.mime && asset.mime.toLowerCase() !== mime) {
+      throw new PagesApiError('The image MIME did not match the signed page list.', 409, 'tamper');
+    }
+    if (asset?.size && raw.bytes.length !== asset.size) {
+      throw new PagesApiError('The image size did not match the signed page list.', 409, 'tamper');
+    }
+    if (raw.bytes.length > MAX_PAGE_IMAGE_BYTES) {
+      throw new PagesApiError('The image is too large to display safely.', 413, 'too_large');
+    }
+    const hash = await sha256Hex(raw.bytes);
+    if (hash && hash !== block) {
+      throw new PagesApiError('The image failed its hash check and was not displayed.', 409, 'hash_mismatch');
+    }
+    const dataUrl = bytesToDataUrl(mime, raw.bytes);
+    const isPrivate = options.private ?? detail?.private ?? false;
+    this.images.put(site, block, mime, raw.bytes.length, dataUrl, isPrivate);
+    return {
+      site,
+      block,
+      mime,
+      size: raw.bytes.length,
+      dataUrl,
+      fromCache: false,
+      hashChecked: hash === block,
+    };
+  }
+
   clearCache(): PagesCacheClearResult {
-    return this.cache.clear();
+    const result = this.cache.clear();
+    this.images.clear();
+    return result;
   }
 
   /* ---------------- helpers ---------------- */

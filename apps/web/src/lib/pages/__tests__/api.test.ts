@@ -88,6 +88,48 @@ describe('pages REST client', () => {
     expect(site.verified).toBe(true);
   });
 
+  it('reads one verified image block and checks the site/block/size headers', async () => {
+    const block = 'e'.repeat(64);
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const { calls, impl } = fakeFetch(
+      () =>
+        new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'X-OpenMesh-Site': SITE,
+            'X-OpenMesh-Block': block,
+            'X-OpenMesh-Size': String(bytes.length),
+          },
+        }),
+    );
+    const image = await new PagesRestClient({ baseUrl: BASE, token: TOKEN, fetchImpl: impl }).getBlock(SITE, block);
+    expect(image).toMatchObject({ site: SITE, block, mime: 'image/png' });
+    expect([...image.bytes]).toEqual([...bytes]);
+    expect(calls[0]!.url).toBe(`${BASE}/api/pages/sites/${SITE}/block/${block}`);
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers.Accept).toContain('image/png');
+    expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it('refuses an image block whose response headers belong to another site/block', async () => {
+    const block = 'e'.repeat(64);
+    const { impl } = fakeFetch(
+      () =>
+        new Response(new Uint8Array([1]), {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'X-OpenMesh-Site': 'f'.repeat(64),
+            'X-OpenMesh-Block': block,
+          },
+        }),
+    );
+    await expect(
+      new PagesRestClient({ baseUrl: BASE, fetchImpl: impl }).getBlock(SITE, block),
+    ).rejects.toMatchObject({ status: 409, code: 'wrong_site' });
+  });
+
   it('rejects a site response whose key does not match the address', async () => {
     const { impl } = fakeFetch(() => json({ site: { ...SITE_SUMMARY, site: 'f'.repeat(64) } }));
     const error = await new PagesRestClient({ baseUrl: BASE, fetchImpl: impl }).getSite(SITE).catch((cause: unknown) => cause);

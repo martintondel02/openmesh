@@ -78,6 +78,27 @@ export interface PageSiteSummary {
   demo?: boolean;
 }
 
+/** Exact bytes of one manifest-referenced block returned by the bridge block route. */
+export interface PageBlockBytes {
+  site: string;
+  block: string;
+  mime: string;
+  bytes: Uint8Array;
+}
+
+/** One image block after the client display guard (size + hash) and device cache. */
+export interface PageLoadedImage {
+  site: string;
+  block: string;
+  mime: string;
+  size: number;
+  /** Local `data:` URL built from the verified bytes; never a remote URL. */
+  dataUrl: string;
+  fromCache: boolean;
+  /** True when this client re-hashed the bytes; the bridge remains the verifier. */
+  hashChecked: boolean;
+}
+
 export interface PageSiteDetail extends PageSiteSummary {
   pages: PageSummary[];
   assets: PageAssetSummary[];
@@ -297,4 +318,10 @@ export interface PagesSource {
   listSites(): Promise<PageSiteSummary[]>;
   getSite(siteKey: string): Promise<PageSiteDetail>;
   getPage(siteKey: string, path: string): Promise<PageSourcePage>;
+  /**
+   * Optional per-block read (`GET /api/pages/sites/:key/block/:id`). A source without it (for
+   * example the bundled demo fixture, which has no images) renders an explicit unavailable state
+   * instead of inventing bytes.
+   */
+  getBlock?(siteKey: string, block: string): Promise<PageBlockBytes>;
 }

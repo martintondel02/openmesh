@@ -542,9 +542,9 @@ export const HELP_TIPS: Record<string, HelpTipContent> = {
     topic: 'security',
   },
   'pages.image': {
-    what: 'The page refers to an image, but images are not part of pages in this version.',
-    why: 'Nothing is downloaded and no radio time is spent. The text of the page still works.',
-    topic: 'media',
+    what: 'A page can include an image as a signed, content-addressed block. It stays unloaded until you tap “Load image”.',
+    why: 'Nothing is downloaded automatically and no radio time is spent before you ask. The button shows the image size and an airtime estimate for your radio profile; the bridge verifies the block and the page checks it again before displaying it. The text of the page always works without it.',
+    topic: 'pages',
   },
   'pages.airtime': {
     what: 'Reading a saved page uses no radio time; opening a page that is not saved asks the mesh for it.',
