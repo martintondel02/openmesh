@@ -24,6 +24,7 @@ use openmesh_core::{
 };
 
 use crate::attachments::AttachmentStore;
+use crate::catalog::{CatalogAnnounce, CatalogStore, is_catalog_mime};
 use crate::gateway::{AttachmentMeta, GatewayManager, GatewayMessage};
 use crate::json::*;
 use crate::pages::{
@@ -238,6 +239,12 @@ pub enum CommandKind {
         path: Option<PagePath>,
         peer: NodeId,
     },
+    /// Announce one canonical site catalog on the built-in Public Mesh channel
+    /// (pages-catalog.md §6/§10.1).
+    PublishCatalog {
+        /// Exact canonical `application/openmesh-page-catalog+cbor` bytes.
+        catalog: Vec<u8>,
+    },
     /// Inbound gateway webhook message (gateways, remote-operations.md §2).
     GatewayInbound(GatewayInboundData),
 }
@@ -399,6 +406,8 @@ pub struct Shared {
     pub attachments: Arc<AttachmentStore>,
     /// OpenWeb page bundle store (pages.md §8).
     pub pages: Arc<PageStore>,
+    /// OpenWeb site-catalog hint store (pages-catalog.md §10.1).
+    pub catalog: Arc<CatalogStore>,
     /// Bridge authoring key capability: public site key + manifest signatures, never the seed.
     pub authoring: Arc<PageAuthoring>,
     pub events: broadcast::Sender<Arc<str>>,
@@ -428,6 +437,7 @@ pub struct CoreRuntime {
     pub store: Arc<Store>,
     pub attachments: Arc<AttachmentStore>,
     pub pages: Arc<PageStore>,
+    pub catalog: Arc<CatalogStore>,
     pub snapshot: Arc<RwLock<Snapshot>>,
     pub events: broadcast::Sender<Arc<str>>,
     pub config: RuntimeConfig,
@@ -1082,6 +1092,41 @@ impl CoreRuntime {
         public: bool,
         now: u64,
     ) {
+        // A catalog is a hint document, not a page document or a signed manifest: branch on its
+        // MIME before the delta/manifest/block checks so it is never stored as a page block. A
+        // catalog is public by construction; direct and private-channel resources are rejected
+        // here exactly like private page resources (pages-catalog.md §6.1/§6.4).
+        if is_catalog_mime(&manifest.mime) {
+            if !public {
+                tracing::debug!(
+                    %peer,
+                    bytes = data.len(),
+                    "rejected catalog resource outside the Public Mesh channel"
+                );
+                return;
+            }
+            match self.catalog.ingest(peer, data, now) {
+                Ok(ingest) => tracing::debug!(
+                    %peer,
+                    id = %ingest.id,
+                    entries = ingest.entries,
+                    added = ingest.added,
+                    updated = ingest.updated,
+                    unchanged = ingest.unchanged,
+                    stale = ingest.stale,
+                    conflicts = ingest.conflicts,
+                    expired = ingest.expired,
+                    duplicate = ingest.duplicate,
+                    rate_limited = ingest.rate_limited,
+                    stored = ingest.stored,
+                    "catalog resource ingested"
+                ),
+                Err(error) => {
+                    tracing::debug!(%peer, bytes = data.len(), error = %error, "catalog resource rejected")
+                }
+            }
+            return;
+        }
         // A page delta is a container, not a content-addressed block: branch on its MIME before
         // the manifest/block checks so its own hash is never stored as a page block.
         if is_delta_mime(&manifest.mime) {
@@ -1654,6 +1699,10 @@ impl CoreRuntime {
             CommandKind::Announce => self.cmd_announce(now).await,
             CommandKind::PageFetch { site, path, peer } => {
                 self.cmd_page_fetch(id.as_deref(), site, path, peer, &reply, now)
+                    .await
+            }
+            CommandKind::PublishCatalog { catalog } => {
+                self.cmd_publish_catalog(id.as_deref(), catalog, &reply, now)
                     .await
             }
             CommandKind::GatewayInbound(data) => {
@@ -2958,6 +3007,76 @@ impl CoreRuntime {
             self.process(processed, now).await;
             self.last_announce_ms = now;
         }
+        Ok(())
+    }
+
+    /// Announce one canonical site catalog as an attachment resource on the built-in Public
+    /// Mesh channel (pages-catalog.md §6.1). No chat message is created: the catalog is a
+    /// standalone resource transfer that receivers may ignore. The request is confirm-gated,
+    /// size-bounded and rate-limited by the REST layer; this command only owns the transfer.
+    async fn cmd_publish_catalog(
+        &mut self,
+        id: Option<&str>,
+        bytes: Vec<u8>,
+        reply: &mpsc::UnboundedSender<Arc<str>>,
+        now: u64,
+    ) -> Result<()> {
+        let document = match openmesh_core::pages_catalog::CatalogDocument::decode(&bytes) {
+            Ok(document) => document,
+            Err(error) => {
+                reply_error(reply, id, "bad_request", &error.to_string());
+                return Ok(());
+            }
+        };
+        let catalog_id = match document.id() {
+            Ok(catalog_id) => catalog_id.to_hex(),
+            Err(error) => {
+                reply_error(reply, id, "bad_request", &error.to_string());
+                return Ok(());
+            }
+        };
+        let limit = self.attachment_limit();
+        if bytes.len() > limit {
+            reply_error(
+                reply,
+                id,
+                "too_large",
+                &format!(
+                    "catalog is {} bytes; this radio profile allows at most {limit}",
+                    bytes.len()
+                ),
+            );
+            return Ok(());
+        }
+        let target = Target::Channel(public_channel::PUBLIC_CHANNEL.id);
+        let msg_id = self.new_msg_id();
+        let res_id = self.fresh_resource_id();
+        let processed = match self.engine.send_resource(
+            target,
+            msg_id,
+            res_id,
+            ResourceKind::Attachment,
+            openmesh_core::pages_catalog::MIME_PAGE_CATALOG_CBOR,
+            &bytes,
+            now,
+        ) {
+            Ok(processed) => processed,
+            Err(error) => {
+                reply_error(reply, id, error_code(&error), &error.to_string());
+                return Ok(());
+            }
+        };
+        self.process(processed, now).await;
+        self.send_reply(
+            reply,
+            "catalog_published",
+            id,
+            CatalogAnnounce {
+                id: catalog_id,
+                entries: document.entries.len(),
+                published: true,
+            },
+        );
         Ok(())
     }
 

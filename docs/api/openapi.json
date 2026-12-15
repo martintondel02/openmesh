@@ -4,7 +4,7 @@
     "title": "OpenMesh Bridge API",
     "version": "0.8.0",
     "summary": "Local REST control API for an OpenMesh bridge (v0.8.0, OpenWeb pages + Public Mesh + hardening).",
-    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).\n\nv0.7.2 ships the post-v0.7.1 audit hardening (identity seed at rest, bounded HTTP/TCP/MCP resources, secret redaction), the Public Mesh channel with a confirmed factory reset, and the AVIF/WebP image tiers.\n\nv0.8 adds the OpenWeb page surface (`/api/pages/*`): token-authenticated, confirm-gated publish of signed OMPage bundles, cached site/page reads, cache accounting/clearing and explicit flow-C pulls (`?fetch=1&peer=<node-id>`). The OMP/1 wire format and `protocol/vectors/` are unchanged.",
+    "description": "The bridge daemon owns identity, radios, the message store and backbone mode. This document is normative for the REST surface; the WebSocket catalog (`/api/ws`) is documented in docs/architecture/WEBSOCKET-API.md and backbone protocol details in docs/architecture/BACKBONE.md.\n\nAuthentication: every route except `GET /api/health` (and the HMAC-signed inbound gateway webhook `POST /api/gateways/{id}/inbound`) requires `Authorization: Bearer <token>` (token file `~/.config/openmesh/bridge-token`, mode 0600). The WebSocket also accepts `?token=` because browsers cannot set headers. The API is loopback-only by default; do not bind it to a network interface.\n\nAttribution: mutating calls may send `X-OpenMesh-Agent: <name>` (MCP does this automatically) or `X-OpenMesh-Client: web|cli`; the bridge records them in `GET /api/activity`. Read calls are not logged. Errors are JSON with `error`, `code`, `message` and a `help_topic` slug.\n\nv0.7.0 adds authenticated webhook gateways (`/api/gateways*`, `remote-operations.md` §2) and multiple outbound backbone links (`/api/backbone/links*`, `remote-operations.md` §3).\n\nv0.7.2 ships the post-v0.7.1 audit hardening (identity seed at rest, bounded HTTP/TCP/MCP resources, secret redaction), the Public Mesh channel with a confirmed factory reset, and the AVIF/WebP image tiers.\n\nv0.8 adds the OpenWeb page surface (`/api/pages/*`): token-authenticated, confirm-gated publish of signed OMPage bundles, cached site/page reads, cache accounting/clearing and explicit flow-C pulls (`?fetch=1&peer=<node-id>`). The OMP/1 wire format and `protocol/vectors/` are unchanged.\n\nv0.9 adds the OpenWeb site-catalog hint surface (`/api/pages/catalog*`): untrusted, clearable hints learned from `application/openmesh-page-catalog+cbor` attachment resources on the built-in Public Mesh channel. It adds no OMP/1 frame, resource kind, signature domain or firmware change.",
     "license": {
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
@@ -3474,6 +3474,11 @@
           "persisted": {
             "type": "boolean",
             "description": "False for session-only private sites."
+          },
+          "source": {
+            "type": "string",
+            "const": "catalog",
+            "description": "Present when a stored catalog hint matches this site. Discovery hint only: the site manifest is still the sole provenance."
           }
         }
       },
@@ -4010,6 +4015,164 @@
             }
           }
         ]
+      },
+      "PageCatalogEntry": {
+        "type": "object",
+        "required": [
+          "site_key",
+          "version",
+          "title",
+          "pages",
+          "bytes",
+          "updated_ms",
+          "source",
+          "first_seen_ms",
+          "last_seen_ms",
+          "fresh"
+        ],
+        "properties": {
+          "site_key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Full 32-byte Ed25519 site key from the hint."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Author-asserted manifest version; 0 means unknown. Never verified by the catalog."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Untrusted publisher title. Render escaped and never with a verified badge."
+          },
+          "pages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65536
+          },
+          "updated_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Author-asserted site update time; display/sort only."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional author-asserted expiry. Expiry never invalidates a signed manifest."
+          },
+          "channel": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Optional public home-channel hint; never a private channel id."
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 160,
+            "description": "Optional untrusted description; render escaped."
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "announce",
+              "manual"
+            ],
+            "description": "`announce` for a Public Mesh catalog, `manual` for a locally announced selection."
+          },
+          "first_seen_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_seen_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fresh": {
+            "type": "boolean",
+            "description": "Not expired and within the seven-day default freshness window. A display hint only."
+          }
+        }
+      },
+      "PageCatalogList": {
+        "type": "object",
+        "required": [
+          "updated_ms",
+          "entries"
+        ],
+        "properties": {
+          "updated_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Newest last_seen_ms across the tracked hints, or 0 when empty."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageCatalogEntry"
+            }
+          }
+        }
+      },
+      "PageCatalogAnnounceRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "catalog"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Explicit confirmation for this announce."
+          },
+          "catalog": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Canonical CBOR `application/openmesh-page-catalog+cbor` bytes (at most 2 KiB)."
+          }
+        }
+      },
+      "PageCatalogAnnounceResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "entries",
+          "published"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Canonical document id (SHA-256 of the canonical bytes). Not a signature."
+          },
+          "entries": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "published": {
+            "type": "boolean",
+            "description": "True once the resource transfer is queued on the built-in Public Mesh channel."
+          }
+        }
+      },
+      "PageCatalogClearResult": {
+        "type": "object",
+        "required": [
+          "cleared"
+        ],
+        "properties": {
+          "cleared": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of catalog hints removed. Cached sites and pages are never touched."
+          }
+        }
       }
     }
   },
@@ -8134,6 +8297,194 @@
           },
           "401": {
             "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/catalog": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "List tracked OpenWeb site-catalog hints",
+        "description": "Untrusted hints learned from `application/openmesh-page-catalog+cbor` resources on the built-in Public Mesh channel (plus locally announced selections). Entries are sorted by `last_seen_ms` descending, then by site key. `?fresh=1` keeps only unexpired hints within the seven-day default freshness window; `?limit=N` caps the response (default 50, maximum 200). A hint is never authority: opening a site still fetches and verifies its signed manifest. The list is a clearable public hint cache, not browsing history.",
+        "parameters": [
+          {
+            "name": "fresh",
+            "in": "query",
+            "required": false,
+            "description": "`1`/`true`/`yes` returns only fresh hints.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum entries (positive integer; values above 200 are clamped).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tracked catalog hints",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageCatalogList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Clear the local OpenWeb site-catalog hints",
+        "description": "Drops every tracked catalog hint and the bounded processed-document table. Cached sites, blocks and the page store are never touched and no announce is sent. Returns the number of hints removed.",
+        "responses": {
+          "200": {
+            "description": "Catalog hints cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageCatalogClearResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/catalog/announce": {
+      "post": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Announce one OpenWeb site catalog on the Public Mesh",
+        "description": "Confirm-gated publish of one canonical `application/openmesh-page-catalog+cbor` document as a single attachment resource on the built-in Public Mesh channel. No chat message, no acknowledgment and no automatic timer: the user explicitly selected public sites. The bridge decodes with the core limits, refuses stale or same-version-different entries against a tracked hint (`409`), applies the per-site announce limiter (burst 2, one per five minutes; `429` with `retry_after_ms`), and enforces this radio profile's attachment cap. `202` means the transfer was queued; it is not proof of receipt. `401` without a token; `400` malformed/limit/missing confirm; `413` oversize document/body.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageCatalogAnnounceRequest"
+              },
+              "example": {
+                "confirm": true,
+                "catalog": "pWF2AWdlbnRyaWVzga..."
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Catalog resource queued on the Public Mesh channel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageCatalogAnnounceResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body/document, unsupported catalog version, limit violation or missing confirmation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stale or same-version-different entry against a tracked hint (equivocation rejected)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Document over the 2 KiB catalog bound, announce body over its HTTP cap, or over this radio profile's attachment cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-site announce limiter denied the announce; `retry_after_ms` is a lower-bound wait",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The protocol engine is not running (`--api-only`), so nothing can be published",
             "content": {
               "application/json": {
                 "schema": {

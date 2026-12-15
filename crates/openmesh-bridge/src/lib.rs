@@ -18,6 +18,7 @@
 
 pub mod activity;
 pub mod attachments;
+pub mod catalog;
 pub mod demo;
 mod fsutil;
 pub mod gateway;
@@ -43,6 +44,7 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use openmesh_core::{Engine, Identity, util};
 
 use attachments::AttachmentStore;
+use catalog::{CatalogStore, CatalogStoreConfig};
 use http::HttpState;
 use json::{NodeSelfJson, RadioJson, StoreCountsJson};
 use pages::{PageRequestLimiter, PageStore};
@@ -194,6 +196,11 @@ impl Bridge {
         let pages = Arc::new(PageStore::open(
             &options.data_dir,
             config.page_store_config(),
+            Some(events.clone()),
+        )?);
+        let catalog = Arc::new(CatalogStore::open(
+            &options.data_dir,
+            CatalogStoreConfig::default(),
             Some(events.clone()),
         )?);
         let snapshot = Arc::new(RwLock::new(Snapshot::default()));
@@ -372,6 +379,7 @@ impl Bridge {
             store: store.clone(),
             attachments: attachments.clone(),
             pages: pages.clone(),
+            catalog: catalog.clone(),
             authoring: authoring.clone(),
             events: events.clone(),
             commands: commands_tx.clone(),
@@ -390,6 +398,7 @@ impl Bridge {
                 store.clone(),
                 attachments.clone(),
                 pages.clone(),
+                catalog.clone(),
                 snapshot.clone(),
                 events.clone(),
                 config.clone(),
@@ -518,6 +527,7 @@ async fn core_task(
     store: Arc<Store>,
     attachments: Arc<AttachmentStore>,
     pages: Arc<PageStore>,
+    catalog: Arc<CatalogStore>,
     snapshot: Arc<RwLock<Snapshot>>,
     events: broadcast::Sender<Arc<str>>,
     config: RuntimeConfig,
@@ -535,6 +545,7 @@ async fn core_task(
         store,
         attachments,
         pages,
+        catalog,
         snapshot,
         events,
         config,

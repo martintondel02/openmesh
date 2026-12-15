@@ -19,6 +19,9 @@ use tokio::sync::watch;
 
 use crate::activity::{self, ActivityLog};
 use crate::attachments::{MAX_ATTACHMENT_BYTES, validate_mime};
+use crate::catalog::{
+    CatalogError, DEFAULT_LIST_LIMIT, MAX_ANNOUNCE_BODY_BYTES, MAX_LIST_LIMIT, decode_catalog,
+};
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
 use crate::pages::{
@@ -629,8 +632,22 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
         ("POST", "/api/pages/sign") => sign_pages(request, state),
         ("POST", "/api/pages/publish") => publish_pages(request, state).await,
         ("POST", "/api/pages/delta") => apply_page_delta(request, state),
+        ("GET", "/api/pages/catalog") => catalog_list_route(request, state),
+        ("POST", "/api/pages/catalog/announce") => announce_catalog(request, state).await,
+        ("DELETE", "/api/pages/catalog") => clear_catalog(state),
         ("GET", "/api/pages/sites") => match state.shared.pages.list_sites() {
-            Ok(sites) => HttpResponse::json(200, serde_json::json!({ "sites": sites })),
+            Ok(mut sites) => {
+                let hints = match state.shared.catalog.hinted_sites() {
+                    Ok(hints) => hints,
+                    Err(e) => return catalog_error_response(e),
+                };
+                for site in &mut sites {
+                    if hints.contains(&site.site) {
+                        site.source = Some("catalog".to_string());
+                    }
+                }
+                HttpResponse::json(200, serde_json::json!({ "sites": sites }))
+            }
             Err(e) => page_error_response(e),
         },
         ("GET", _) if path.starts_with("/api/pages/sites/") => {
@@ -1058,6 +1075,10 @@ fn summarize_activity(request: &HttpRequest) -> String {
         ("POST", "/api/pages/delta") => {
             format!("apply page delta ({} bytes)", request.body.len())
         }
+        ("POST", "/api/pages/catalog/announce") => {
+            format!("announce page catalog ({} bytes)", request.body.len())
+        }
+        ("DELETE", "/api/pages/catalog") => "clear page catalog".to_string(),
         ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
@@ -1655,6 +1676,140 @@ fn page_content_response(content: crate::pages::PageContent) -> HttpResponse {
     response
 }
 
+/// Map a catalog-store error onto the documented REST error envelope.
+fn catalog_error_response(error: CatalogError) -> HttpResponse {
+    let status = error.status();
+    let code = error.code();
+    let retry_after_ms = match &error {
+        CatalogError::RateLimited { retry_after_ms } => Some(*retry_after_ms),
+        _ => None,
+    };
+    let mut value = serde_json::json!({
+        "error": code,
+        "code": code,
+        "message": error.to_string(),
+        "help_topic": "getting-started",
+    });
+    if let Some(retry_after_ms) = retry_after_ms {
+        value["retry_after_ms"] = serde_json::json!(retry_after_ms);
+    }
+    HttpResponse::json(status, value)
+}
+
+/// `GET /api/pages/catalog?fresh=1&limit=50`: untrusted site hints, newest seen first.
+fn catalog_list_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    let fresh_only = request
+        .query_param("fresh")
+        .map(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false);
+    let limit = match request.query_param("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(limit) if limit > 0 => limit.min(MAX_LIST_LIMIT),
+            _ => return bad_request("limit must be a positive integer"),
+        },
+        None => DEFAULT_LIST_LIMIT,
+    };
+    match state
+        .shared
+        .catalog
+        .list(fresh_only, limit, openmesh_core::util::now_ms())
+    {
+        Ok(list) => HttpResponse::json(
+            200,
+            serde_json::to_value(list).unwrap_or_else(|_| serde_json::json!({})),
+        ),
+        Err(error) => catalog_error_response(error),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PageCatalogAnnounceBody {
+    #[serde(default)]
+    confirm: bool,
+    catalog: String,
+}
+
+/// `POST /api/pages/catalog/announce`: confirm-gated publish of one catalog on the Public Mesh.
+///
+/// A catalog is a hint list, not a signed page bundle: the request is the exact canonical CBOR
+/// (base64 in JSON), bounded to the core 2 KiB catalog limit and to this radio profile's
+/// attachment cap. Stale/equal-version-different entries against a tracked hint are `409`; the
+/// per-site announce limiter is `429`; the resource is sent as one attachment on the built-in
+/// Public Mesh channel with no chat message. `202` means the transfer was queued.
+async fn announce_catalog(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_ANNOUNCE_BODY_BYTES {
+        return HttpResponse::error(413, "too_large");
+    }
+    let body: PageCatalogAnnounceBody = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(&format!("invalid catalog announce body: {error}")),
+    };
+    if !body.confirm {
+        return confirmation_required("confirm must be true to announce a site catalog");
+    }
+    let Some(bytes) = crate::json::b64_decode(&body.catalog) else {
+        return bad_request("catalog must be base64 of the canonical catalog CBOR bytes");
+    };
+    let document = match decode_catalog(&bytes) {
+        Ok(document) => document,
+        Err(error) => return catalog_error_response(error),
+    };
+    // The on-air payload is always the canonical form: a tolerated non-canonical input is
+    // normalized once here so every receiver computes the same content id.
+    let Ok(canonical) = document.canonical_bytes() else {
+        return bad_request("catalog could not be re-encoded as canonical CBOR");
+    };
+    let now = openmesh_core::util::now_ms();
+    if let Err(error) = state.shared.catalog.prepare_announce(&document, now) {
+        return catalog_error_response(error);
+    }
+    match runtime::run_command(
+        &state.shared,
+        CommandKind::PublishCatalog { catalog: canonical },
+    )
+    .await
+    {
+        Ok(_) => match state.shared.catalog.record_announce(&document, now) {
+            Ok(outcome) => HttpResponse::json(
+                202,
+                serde_json::to_value(outcome).unwrap_or_else(|_| serde_json::json!({})),
+            ),
+            Err(error) => catalog_error_response(error),
+        },
+        Err(error) if error.code == "too_large" => HttpResponse::json(
+            413,
+            serde_json::json!({
+                "error": "too_large",
+                "code": "too_large",
+                "message": error.message,
+                "help_topic": "getting-started",
+            }),
+        ),
+        Err(error) if matches!(error.code.as_str(), "unavailable" | "timeout") => {
+            HttpResponse::json(
+                503,
+                serde_json::json!({
+                    "error": "unavailable",
+                    "code": "unavailable",
+                    "message": "the bridge engine is not running; start the bridge (not --api-only) to announce",
+                    "help_topic": "getting-started",
+                }),
+            )
+        }
+        Err(error) => bad_request(&error.message),
+    }
+}
+
+/// `DELETE /api/pages/catalog`: drop every local hint (never cached sites or pages).
+fn clear_catalog(state: &Arc<HttpState>) -> HttpResponse {
+    match state.shared.catalog.clear() {
+        Ok(cleared) => HttpResponse::json(200, serde_json::json!({ "cleared": cleared })),
+        Err(error) => catalog_error_response(error),
+    }
+}
+
 fn clear_pages_cache(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
     let confirmed = if request.body.is_empty() {
         request
@@ -1858,6 +2013,7 @@ async fn read_request(
                         Some("/api/pages/publish") => MAX_PUBLISH_BODY_BYTES,
                         Some("/api/pages/delta") => MAX_DELTA_BODY_BYTES,
                         Some("/api/pages/sign") => MAX_SIGN_BODY_BYTES,
+                        Some("/api/pages/catalog/announce") => MAX_ANNOUNCE_BODY_BYTES,
                         _ => MAX_JSON_BODY,
                     };
                     if content_length > body_cap

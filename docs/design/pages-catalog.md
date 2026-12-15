@@ -470,6 +470,23 @@ contracts. Each requires its own tests and, for REST, `docs/api/openapi.json` pl
   tracked-but-not-cached sites (or a parallel catalog list); the UI must still show them as
   unverified until the manifest is fetched.
 
+> **Bridge implementation note (v0.9 slice, this tree).** The shapes above are implemented in
+> `crates/openmesh-bridge/src/catalog.rs` (hint store), `runtime.rs` (Public Mesh resource ingest
+> and the announce transfer) and `http/mod.rs` (REST). Storage is a **durable, clearable** redb
+> table at `<data-dir>/pages/catalog.redb`, separate from the page store; a hint list can be
+> re-announced, but persisting it keeps discovery stable across a restart and matches §8's
+> "clearable public list". The merge applies the §6.3 rules per entry via the core
+> `CatalogEntry`/`CatalogDocument` helpers, remembers canonical document ids for replay dedupe,
+> and keeps 256 hints (32 per source origin, 512 remembered documents). Ingest is accepted only
+> for resources whose channel is the built-in Public Mesh channel; direct and private-channel
+> catalogs are dropped before decode. The bridge-side ingest limiter (one catalog per source per
+> five minutes, twelve per hour) is separate from the core per-site `AnnounceLimiter`, which gates
+> `POST /api/pages/catalog/announce` (burst 2, one per five minutes; `429` with
+> `retry_after_ms`). Entries learned from the mesh carry `source:"announce"`; a local confirmed
+> announce stores its own selection as `source:"manual"`. `DELETE /api/pages/catalog` clears
+> hints only. No OMP/1 frame, `ResourceKind`, manifest field, vector or firmware change is
+> involved; this note records the implementation, it does not change the contract.
+
 ### 10.2 CLI
 
 Proposed verbs (all explicit, no daemon auto-announce):

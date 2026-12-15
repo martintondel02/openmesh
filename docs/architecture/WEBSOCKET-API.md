@@ -330,6 +330,34 @@ Same shape as `GET /api/pages/cache`; metadata only.
 } }
 ```
 
+### 3.18 `page_catalog`
+
+Emitted when a validated `application/openmesh-page-catalog+cbor` attachment resource is
+accepted on the built-in Public Mesh channel (`docs/design/pages-catalog.md` §6/§10.1). A catalog
+is a list of **unverified hints**, never authority: direct-message and private-channel catalogs are
+rejected and emit nothing, and a document whose canonical id was already processed is dropped
+without a second event. `entries` uses the same hint shape as `GET /api/pages/catalog` (optional
+`expires_ms`, `channel` and `description` appear only when present; `source` is `announce` for a
+Public Mesh catalog and `manual` for the bridge's own confirmed announce):
+
+```json
+{ "v":1, "type":"page_catalog", "data": {
+  "id": "4b577ad6fa3aed883e7a75337d7c68f746ce4f0eabdf5456d2ddcb15a916035d",
+  "received_ms": 1767500000000,
+  "entries": [
+    { "site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+      "version": 7, "title": "Trail notes (TEST catalog hint)", "pages": 5, "bytes": 1794,
+      "updated_ms": 1767225600000, "source": "announce",
+      "first_seen_ms": 1767500000000, "last_seen_ms": 1767500000000, "fresh": true }
+  ]
+} }
+```
+
+The event never carries page content, source-node ids or internal document bookkeeping, and it
+never triggers a fetch: opening a hint is the explicit `om://` flow that verifies the signed
+manifest. `fresh` is a display filter over the author-asserted `updated_ms` and optional
+`expires_ms`, not a security property.
+
 ---
 
 ## 4. Client → server commands
@@ -455,10 +483,13 @@ address, and is not returned by the API.
 | POST | `/api/pages/sign` | Sign one canonical OMPage manifest body with the bridge node identity. JSON `{ "confirm": true, "manifest_body": "<base64 canonical ManifestBody>" }`; returns `{ "site_key", "signature": "<base64 64-byte Ed25519>", "envelope": "<base64 canonical ManifestEnvelope>" }`. `400` malformed/unsupported/missing confirm, `401` unauthenticated, `409` manifest site ≠ authoring key, `413` oversize. Deterministic and idempotent; never returns or logs the seed. |
 | POST | `/api/pages/publish` | Publish a signed OMPage bundle (JSON; `confirm:true`). Verifies signature and every block hash before storing; `409` for rollback/equivocation, `413` for oversize. |
 | POST | `/api/pages/delta` | Apply one base64 canonical OMPage delta to the cached base: JSON `{ "confirm": true, "delta": "<base64 PageDelta CBOR>" }` → `{ "ok":true, "site", "version", "index", "applied": { "updated", "added", "removed", "reused", "stale" }, "bytes" }`. The embedded target manifest is verified and bound to the stored base; old blocks keep the normal grace period and a private site stays session-private by default. `400` malformed/tampered/missing confirm, `401` unauthenticated, `409` wrong base version/hash, rollback, replay, equivocation, no cached base or incomplete cache, `413` delta/body over 4 KiB/16 KiB or quota. |
-| GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. |
+| GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. A site that matches a stored catalog hint gains `"source": "catalog"`; the hint is unverified and never changes the signed site record. |
 | GET | `/api/pages/sites/:key` | Cached site metadata, page list, MIME and reader diagnostics. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest (flow C, `202`). |
 | GET | `/api/pages/sites/:key/page?path=<page-path>` | Exact page document bytes with its page MIME; omit `path` for the manifest index. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest/block (`202`). |
 | GET | `/api/pages/sites/:key/block/:id` | Exact bytes of one block referenced by the site's signed manifest: an image asset (`image/png`, `image/jpeg`, `image/webp` or `image/avif`) or a page document. Returns the signed MIME plus `X-OpenMesh-Site`, `X-OpenMesh-Block`, `X-OpenMesh-Version`, `X-OpenMesh-Size`, `X-OpenMesh-Asset` and `X-OpenMesh-Private`; the bridge re-hashes before serving. Token-authenticated; `404` unknown site/unreferenced/not-cached block, `400` non-64-hex id. This is the explicit image-tier read for the profile-aware "load image" action; it never accepts a URL or path. |
+| GET | `/api/pages/catalog?fresh=1&limit=50` | Tracked Public Mesh catalog hints: `{ "updated_ms", "entries": [ { "site_key", "version", "title", "pages", "bytes", "updated_ms", "expires_ms"?, "channel"?, "description"?, "source", "first_seen_ms", "last_seen_ms", "fresh" } ] }`, sorted by `last_seen_ms` descending then site key. `fresh=1` keeps only unexpired hints within seven days; `limit` defaults to 50 and is capped at 200. Hints are unverified and clearable; opening one still verifies the signed manifest. |
+| POST | `/api/pages/catalog/announce` | Confirm-gated publish of one canonical catalog: JSON `{ "confirm": true, "catalog": "<base64 canonical catalog CBOR>" }` → `202 { "id", "entries", "published": true }`. The document is sent as one attachment resource on the Public Mesh channel with no chat message. `400` malformed/limit/missing confirm, `401` unauthenticated, `409` stale or same-version-different entry against a tracked hint, `413` document/body/profile cap, `429` per-site announce limiter (`retry_after_ms`), `503` engine not running. |
+| DELETE | `/api/pages/catalog` | Clear local catalog hints only → `{ "cleared": N }`; cached sites, blocks and pages are untouched. |
 | GET | `/api/pages/cache` | Page-store bytes/sites/blocks, quotas, LRU evictions and session-private accounting. |
 | DELETE | `/api/pages/cache` | Clear the page store; requires `{"confirm":true}` (or `?confirm=true`). |
 | GET | `/api/events` | Server-Sent Events stream (optional convenience; WS preferred). |

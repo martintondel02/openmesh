@@ -412,6 +412,9 @@ pub struct SiteSummary {
     pub last_used_ms: u64,
     /// False when the site only exists in the private session cache.
     pub persisted: bool,
+    /// `"catalog"` when a stored catalog hint matches this site (unverified discovery).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Serialisable detailed site view for `GET /api/pages/sites/:key`.
@@ -2568,6 +2571,7 @@ impl PageStore {
                 pinned: record.pinned,
                 last_used_ms: record.last_used_ms,
                 persisted,
+                source: None,
             });
         }
         out.sort_by(|a, b| {
