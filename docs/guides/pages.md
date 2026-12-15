@@ -57,7 +57,7 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 * MCP read tools `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated write tool
   `openmesh_pages_publish` (see [the MCP reference](../agents/mcp.md) for the current table).
 
-**Not in v0.8 — do not promise these:**
+**Not yet — do not promise these:**
 
 | Gap | Current state |
 | --- | --- |
@@ -66,9 +66,8 @@ known gaps. OMP/1 is unchanged: pages ride the existing attachment resource path
 | Android bridge client and page ingest | **Not yet.** Android renders the bundled fixtures with Rust-verified provenance, but has no bridge REST/WS page client and does not ingest page resources from the mesh. |
 | Android image tiers, catalog and rollback cache | Not yet; the renderer shows image placeholders and no discovery list. |
 | Page deltas for image/asset changes | v0.9 deltas are page-level only; publish the full site when assets change. |
-| OpenWeb mirroring (URL → OMPage) | **Not shipped in v0.9.0.** [ADR-0019](../adr/0019-openweb-mirroring.md) and the [mirroring contract](../design/pages-mirroring.md) are proposed; implementation waits for owner sign-off. |
+| OpenWeb mirroring (URL → OMPage) | **Accepted (ADR-0019), landing on `main` for the next release.** Opt-in and `enabled=false`, one mirror site with up to four text-only pages, labelled provenance; not in a tagged release and needs the external security review before activation. See the [mirroring contract](../design/pages-mirroring.md). |
 | Catalog MCP read tool and Android parity | Later slice; the bridge/CLI/web catalog surfaces are live. |
-| Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
 | Forms, actions, feeds, signed WASM apps | v1.1, with their own ADRs. |
 
 ---
@@ -490,7 +489,7 @@ factory reset clears the page store, including private data.
 | Old bridge, web page blank, or 404 on `/api/pages/*` | Version mismatch between web bundle and bridge | Upgrade both from the same release; pages are additive and require both. |
 | `pages cache` shows evictions | Global/per-site quota or site-count cap reached | Clear the cache; raise the quota; pin only author sites you need. |
 | Image block renders as a placeholder | The image is not loaded until you tap **Load image**; the bridge may not have the block cached, or the page is a v0.8 site with no image assets | The placeholder consumes no airtime. Tap **Load image** when you want it; if the bridge cannot serve it, the page text and links still work. |
-| `om://` link in a chat does nothing | No message-to-Pages integration in v0.8 | Copy the full address into the Pages bar. |
+| `om://` link in a chat does nothing | No message-to-Pages integration yet | Copy the full address into the Pages bar. |
 | `pages serve` is unknown | The authoring preview server is not implemented | Publish to a bridge and read from there. |
 
 ---
@@ -499,9 +498,9 @@ factory reset clears the page store, including private data.
 
 | Item | Milestone | Notes |
 | --- | --- | --- |
-| Backbone URL → OMPage mirroring | v0.9.1+ / v1.0 | [ADR-0019](../adr/0019-openweb-mirroring.md) is **proposed**; implementation waits for owner sign-off |
-| Android bridge page client + mesh page ingest | v1.0 | REST/WS reads, page store and rollback cache on device |
-| Android image tiers and catalog parity | v1.0 | Renderer support for image blocks and the Discover list |
+| OpenWeb mirroring activation review | next release | [ADR-0019](../adr/0019-openweb-mirroring.md) is **accepted**; the feature is implemented opt-in/off by default and waits for the external security review before activation |
+| Android bridge page client + mesh page ingest | v1.1 | REST/WS reads, page store and rollback cache on device |
+| Android image tiers and catalog parity | v1.1 | Renderer support for image blocks and the Discover list |
 | Deltas for image/asset changes | later | Page-level deltas only in v0.9; full republish for asset changes |
 | Web/CLI-initiated flow C | later | Explicit `?fetch=1&peer=` pulls exist in the bridge API but not in the clients |
 | Message → `om://` link action | later | Copy the address for now |
@@ -522,5 +521,5 @@ behaviour were checked against
 wire object or golden vector changes for pages.
 
 Related: [Pages and sites help topic](../../content/help/pages.md) ·
-[Roadmap](../ROADMAP.md) · [Troubleshooting](troubleshooting.md) ·
+[User guide](user-guide.md) · [Roadmap](../ROADMAP.md) · [Troubleshooting](troubleshooting.md) ·
 [Advanced cookbook](advanced-cookbook.md).

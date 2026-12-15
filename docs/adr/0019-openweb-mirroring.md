@@ -1,7 +1,10 @@
 # ADR 0019 — OpenWeb mirroring: opt-in URL → OMPage copies with signed provenance
 
-* **Status:** **proposed** for v0.9 — contract and threat model only; no implementation in this
-  change. The normative details are in [pages-mirroring.md](../design/pages-mirroring.md).
+* **Status:** **accepted** (2026-12-15). All eight open decisions in §9 and the design's §13 were
+  confirmed with their recommended answers by the owner, who delegated the choice to the agent
+  team with the instruction to pick what is best for users. Implementation proceeds behind the
+  opt-in `enabled=false` default; activation still needs the external security review in §9 item 8.
+  Normative details: [pages-mirroring.md](../design/pages-mirroring.md).
 * **Date:** 2026-12-15
 * **Decision record:** MADR-style; amends [ADR 0013](0013-openweb-pages.md) with one optional,
   additive manifest key (`mirror`) and a v0.9 bridge policy. It does **not** change OMP/1, the
@@ -298,10 +301,11 @@ Mirroring combines six risks that the v0.8 page design did not have to answer:
   fetch tests use a local HTTPS server, and airtime numbers remain computed estimates until
   the v1.0 field gate.
 
-## 9. Open owner decisions
+## 9. Owner decisions (confirmed 2026-12-15)
 
-These are the choices to confirm before implementation; the contract's recommended answer is
-in parentheses.
+The owner confirmed **every recommended answer below** on 2026-12-15 (decision delegated to the
+agent team, "take whatever will be best for users"). Implementation follows these unless a
+security review requires a change.
 
 1. **Optional `mirror` manifest key.** Approve the additive v1 body key (recommended) or keep
    provenance out of the signed manifest and rely on the mandatory callout + bridge metadata.
@@ -320,3 +324,7 @@ in parentheses.
    (`pages_mirror`) ship in the first slice; every route needs OpenAPI coverage.
 8. **Review gate.** Whether the sanitizer/fetch client needs an external security review
    before the default flips from `enabled=false` (the v0.9 default stays off regardless).
+   **Confirmed:** external review is required before the default flips; the feature ships
+   opt-in/off, and the review packet is prepared in
+   [docs/operations/security-review-packet.md](../operations/security-review-packet.md) and the
+   field plan in [docs/operations/field-qa.md](../operations/field-qa.md).

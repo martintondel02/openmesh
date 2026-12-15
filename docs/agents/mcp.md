@@ -274,7 +274,7 @@ token in `args` (visible in process lists); use `OPENMESH_TOKEN_FILE` or the cli
 ## 4. Tool catalog
 
 The table is the contract (AI-NATIVE.md §1.1) and matches `tools/list` (v0.8 adds the OpenWeb page
-tools). All read tools are always available; write tools are hidden and rejected when
+tools; v0.9 adds the read-only mirror status tool and its confirm-gated refresh). All read tools are always available; write tools are hidden and rejected when
 `OPENMESH_MCP_READ_ONLY=1`. ⚠ marks destructive tools that require `"confirm": true` in their
 arguments.
 
@@ -297,6 +297,7 @@ arguments.
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
 | `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
 | `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
+| `openmesh_pages_mirror` | — | mirror policy summary, operator, mirror site key, allowlist and per-entry refresh metadata (no page text or source bodies) |
 
 ### 4.2 Write tools
 
@@ -317,6 +318,7 @@ arguments.
 | `openmesh_rotate_backbone_token` ⚠ | `confirm`, `kick_peers?` | rotate token, returns it **once** |
 | `openmesh_kick_backbone_peer` ⚠ | `node_id`, `confirm` | disconnect a peer |
 | `openmesh_pages_publish` ⚠ | `manifest`, `blocks?`, `public?`, `pinned?`, `confirm` | publish a signed OMPage bundle (base64 envelope + blocks); returns site/version/page summary |
+| `openmesh_pages_mirror_refresh` ⚠ | `entry?`, `confirm` | request a manual refresh of one configured mirror entry, or all due entries; the bridge applies its rate limits and only signs a changed page set |
 
 ### 4.3 Tool contract rules
 
@@ -338,7 +340,7 @@ arguments.
 | URI | Content | MIME |
 | --- | --- | --- |
 | `openmesh://help/index` | Help topic index (JSON) | `text/markdown` |
-| `openmesh://help/{slug}` | One help topic (all 17 topics are listed, e.g. `openmesh://help/getting-started`) | `text/markdown` |
+| `openmesh://help/{slug}` | One help topic (all 20 topics are listed, e.g. `openmesh://help/getting-started`) | `text/markdown` |
 | `openmesh://status` | Current bridge status JSON | `application/json` |
 | `openmesh://nodes` | Known nodes JSON | `application/json` |
 | `openmesh://config` | Configuration JSON with secrets redacted | `application/json` |
@@ -365,7 +367,7 @@ For "look, don't touch" assistants (dashboards, triage, remote hands), launch wi
 "env": { "OPENMESH_MCP_READ_ONLY": "1", "OPENMESH_AGENT_NAME": "triage" }
 ```
 
-* `tools/list` contains only the 15 read tools.
+* `tools/list` contains only the 16 read tools.
 * Any write `tools/call` is refused before it reaches the bridge.
 * The web panel's Agents page shows the read-only state and the activity log; a "connected agent"
   badge appears after the first agent write (read-only agents do not appear as writers).

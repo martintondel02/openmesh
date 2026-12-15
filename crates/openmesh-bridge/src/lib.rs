@@ -27,6 +27,7 @@ pub mod http;
 pub mod identity_backup;
 pub mod json;
 pub mod mcp;
+pub mod mirror;
 pub mod pages;
 pub mod runtime;
 pub mod setup;
@@ -48,6 +49,7 @@ use attachments::AttachmentStore;
 use catalog::{CatalogStore, CatalogStoreConfig};
 use http::HttpState;
 use json::{NodeSelfJson, RadioJson, StoreCountsJson};
+use mirror::MirrorManager;
 use pages::{PageRequestLimiter, PageStore};
 use runtime::{CoreRuntime, EngineInput, RuntimeConfig, Shared, Snapshot};
 use store::Store;
@@ -93,6 +95,11 @@ pub struct BridgeOptions {
     pub backbone_overrides: ConfigOverrides,
     /// Outbound link to dial (`openmesh-bridge join <url>`).
     pub backbone_join: Option<JoinTarget>,
+    /// Optional injected mirror source fetcher (tests; defaults to the real rustls client).
+    pub mirror_fetcher: Option<Arc<dyn mirror::fetch::MirrorFetcher>>,
+    /// Operator key file used to seal/open the dedicated mirror key (tests; defaults to
+    /// `OPENMESH_IDENTITY_KEY_FILE`).
+    pub mirror_operator_key_path: Option<PathBuf>,
 }
 
 impl Default for BridgeOptions {
@@ -121,6 +128,8 @@ impl Default for BridgeOptions {
             backbone_enabled: false,
             backbone_overrides: ConfigOverrides::default(),
             backbone_join: None,
+            mirror_fetcher: None,
+            mirror_operator_key_path: None,
         }
     }
 }
@@ -380,6 +389,27 @@ impl Bridge {
         let activity = Arc::new(crate::activity::ActivityLog::new());
         let gateways = gateway::GatewayManager::new(options.data_dir.clone(), activity.clone());
 
+        // OpenWeb mirroring is opt-in and off by default. It has its own key/state and never
+        // reuses the node identity seed (ADR-0019 §2.4).
+        let operator_key_path = options.mirror_operator_key_path.clone().or_else(|| {
+            std::env::var_os(mirror::state::OPERATOR_KEY_FILE_ENV)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        let mirror_fetcher = options
+            .mirror_fetcher
+            .clone()
+            .unwrap_or_else(|| Arc::new(mirror::fetch::ReqwestFetcher::new()));
+        let mirror = MirrorManager::load(
+            options.data_dir.clone(),
+            pages.clone(),
+            activity.clone(),
+            events.clone(),
+            mirror_fetcher,
+            config.name.clone(),
+            operator_key_path,
+        );
+
         let shared = Arc::new(Shared {
             snapshot: snapshot.clone(),
             store: store.clone(),
@@ -393,6 +423,7 @@ impl Bridge {
             backbone: backbone.clone(),
             backbone_envelopes: backbone_envelopes.clone(),
             gateways: gateways.clone(),
+            mirror: mirror.clone(),
         });
 
         if options.api_only {
@@ -415,6 +446,7 @@ impl Bridge {
                 backbone.clone(),
                 backbone_envelopes.clone(),
                 gateways.clone(),
+                mirror.clone(),
                 options.identity_seed_path.clone(),
             );
             task_handles.push(tokio::spawn(engine_task));
@@ -515,6 +547,7 @@ impl Bridge {
         let _ = self.shutdown.send(true);
         self.backbone.shutdown().await;
         self.gateways.shutdown().await;
+        self.shared.mirror.shutdown().await;
         let tasks = self.tasks;
         let join_all = futures_util::future::join_all(tasks);
         if tokio::time::timeout(std::time::Duration::from_secs(3), join_all)
@@ -544,6 +577,7 @@ async fn core_task(
     backbone: Arc<BackboneManager>,
     backbone_envelopes: Arc<AtomicUsize>,
     gateways: Arc<gateway::GatewayManager>,
+    mirror: Arc<MirrorManager>,
     identity_seed_path: std::path::PathBuf,
 ) {
     let mut runtime = CoreRuntime {
@@ -566,6 +600,7 @@ async fn core_task(
         backbone,
         backbone_envelopes,
         gateways,
+        mirror,
         gateway_echo: std::collections::HashSet::new(),
         page_pending: std::collections::HashMap::new(),
         page_request_limiter: PageRequestLimiter::new(),

@@ -1,7 +1,8 @@
 # ADR 0015 — Composite storage keys and message-id ambiguity
 
-* **Status:** proposed — bridge step 1 (schema v2) and engine step 2 implemented; owner acceptance
-  still pending. Scope: replace the msg_id-only bridge store with composite `(sender, msg_id)`
+* **Status:** **accepted** (2026-12-15) — bridge step 1 (schema v2) and engine step 2 implemented
+  and covered by tests; owner accepted the design and the compatibility policy. The engine keeps a
+  compatibility layer for old FFI callers (ADR §5 item 3) indefinitely for now. Scope: replace the msg_id-only bridge store with composite `(sender, msg_id)`
   keys plus a resumable migration and an explicit ambiguity policy for the msg_id-only REST/WS
   mutations.
 * **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; bridge step 1 and engine step 2 implemented

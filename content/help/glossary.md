@@ -58,7 +58,7 @@ over several paths is shown once.
 **Tracker** — a low-power node that mostly beacons position/telemetry.
 
 **Store-and-forward** — a relay keeping an encrypted envelope for an offline recipient and
-offering it when they reappear (default TTL 72 h, capacity 64 envelopes).
+offering it when they reappear (default TTL 72 h; the Rust engine holds 64 envelopes by default, flash-constrained boards fewer).
 
 **Envelope** — the stored form of a message destined for an absent node; ciphertext only.
 
@@ -125,7 +125,12 @@ token.
 **Backbone** — an always-on bridge with a public TCP listener that links distant meshes.
 
 **OBB/1** — the backbone transport protocol: token-authenticated, length-prefixed TCP carrying OMP
-frames. Plaintext in v0.3.0; wrap in VPN/TLS for hostile networks.
+frames. It authenticates peers but does not encrypt the TCP stream; wrap it in VPN/TLS for
+hostile networks.
+
+**OBB/2** — the opt-in backbone revision with mutual Ed25519 authentication and encrypted,
+replay-checked records (`--protocol v2` or `auto`). Implemented behind a flag, default `v1`, not
+externally reviewed; do not treat `auto` as a security upgrade.
 
 **Backbone token** — the shared OBB/1 secret stored in `<data-dir>/backbone.json` (0600), printed
 once on first run; peers prove it with HMAC-SHA256.
@@ -133,7 +138,7 @@ once on first run; peers prove it with HMAC-SHA256.
 **API token** — the bridge's local REST/WebSocket bearer token (`bridge-token`, 0600); what the
 panel, CLI and agents use. Different from the backbone token.
 
-**Peer** — another bridge connected over OBB/1; shown with direction, RTT, counters and auth mode.
+**Peer** — another bridge connected over OBB/1 or OBB/2; shown with direction, RTT, counters and auth mode.
 
 **RTT** — round-trip time measured by backbone pings; `null` until the first ping (30 s default).
 
@@ -156,8 +161,8 @@ code, table, image reference, link, divider, callout). Presentation comes from t
 carry structure and text only.
 
 **Page manifest** — the signed list of a site's pages, versions, paths and block hashes, plus its
-optional home-channel hint and (currently empty) asset list. The signature covers the exact body
-bytes, so a page, path or version cannot be changed without detection.
+optional home-channel hint and optional asset list (image blocks, v0.9). The signature covers the
+exact body bytes, so a page, path or version cannot be changed without detection.
 
 **Block** — a page document or asset addressed by the SHA-256 hash of its exact transported bytes.
 Blocks are content-addressed and deduplicated; unreferenced blocks are ignored.
@@ -173,6 +178,26 @@ timed out after 20 s; there is no crawling, prefetching or following page links.
 **Checked** — a page state meaning the manifest signature matched the site key and every block
 hash matched the signed list. It proves who signed the content, not that the content is true or
 safe.
+
+**Mirrored copy** — a text-only mesh page made by a bridge from one configured public web page.
+It is a new site signed by the mirror operator's key, never by the source; it is labelled
+“Mirrored copy”, names the source host and may be out of date.
+
+**Mirror operator** — the person or organisation running the bridge that fetched and signed a
+mirrored copy. The label and signed provenance name them; they chose the content and are
+responsible for having the right to rehost it.
+
+**Mirror key** — the dedicated Ed25519 key a bridge uses to sign its mirror site. It is separate
+from the node identity key and from any source key, and losing it means a new mirror site
+address.
+
+**Provenance** — signed attribution carried by a mirrored page: the source URL, operator label
+and sanitizer profile. It proves which mirror produced the copy, not that the source authorised
+or endorses it.
+
+**Sanitizer profile** — the fixed mapping that turns HTML into text-only OMPage blocks
+(`omp-mirror-html/1`). It drops scripts, styles, forms, iframes, SVG, media and external links;
+the same input and profile must produce the same output.
 
 ## App, API and agents
 

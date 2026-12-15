@@ -160,7 +160,7 @@ the previous identity file unchanged.
 
 Both routes require `Authorization: Bearer <token>`, are confirm-gated and body-bounded. The
 machine-readable schemas live in [`docs/api/openapi.json`](../api/openapi.json); the human summary
-is in [`WEBSOCKET-API.md` §5.3](../architecture/WEBSOCKET-API.md#53-identity-backup-and-restore-v10).
+is in [`WEBSOCKET-API.md` §5.3](../architecture/WEBSOCKET-API.md#54-identity-backup-and-restore-v10).
 
 ### `POST /api/identity/backup`
 

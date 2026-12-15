@@ -54,6 +54,28 @@ were studied as prior art and for hardware pin-map facts, and are credited here.
   (<https://aomedia.org/license/patent-license/>); this is noted for downstream distributors and
   is not legal advice.
 
+### OpenWeb mirror sanitizer — `html5ever` / `markup5ever_rcdom`
+
+- `html5ever` 0.40, `markup5ever` 0.40 and `markup5ever_rcdom` 0.40 (Servo,
+  <https://github.com/servo/html5ever>) — **MIT OR Apache-2.0**. Used only as a bounded,
+  scripting-disabled HTML5 tokenizer/tree builder for the opt-in mirror sanitizer
+  (`omp-mirror-html/1`, ADR-0019); it never executes scripts, loads resources or fetches URLs.
+  Transitive crates are permissive: `tendril` (MIT/Apache-2.0), `web_atoms` and `string_cache`
+  (MIT/Apache-2.0), `phf*` (MIT), `utf-8` (MIT/Apache-2.0), `futf`, `mac`, `precomputed-hash`
+  and `new_debug_unreachable` (MIT/Apache-2.0), `smallvec` (MIT/Apache-2.0) and `cfg-if`
+  (MIT/Apache-2.0).
+- `unicode-normalization` 0.1 (Unicode-rs, <https://github.com/unicode-rs/unicode-normalization>)
+  — **(MIT OR Apache-2.0) AND Unicode-3.0**; used for deterministic NFC normalization of
+  mirrored text.
+- `encoding_rs` 0.8 (Henri Sivonen, <https://github.com/hsivonen/encoding_rs>) —
+  **(Apache-2.0 OR MIT) AND BSD-3-Clause**; used to decode a declared source charset and fail
+  closed on unknown/invalid input. No encoding tables are modified.
+- `url` 2.5 and `percent-encoding` 2.3 (Servo, <https://github.com/servo/rust-url>) —
+  **MIT OR Apache-2.0**; used for source URL parsing/canonicalization and redirect resolution.
+
+All are dynamically linked into the bridge binary only when the mirror feature is built (it is
+always compiled in, but performs no fetch while `enabled=false`). No source files are modified.
+
 Rust crates are licensed under their respective terms (Apache-2.0/MIT/BSD), listed in each
 crate's Cargo metadata. The identity-backup KDF uses `argon2` 0.5 (RustCrypto,
 Apache-2.0/MIT, <https://github.com/RustCrypto/password-hashes>) with its permissive transitive

@@ -1,11 +1,12 @@
 # OpenWeb mirroring (URL → OMPage) — v0.9 contract
 
-**Status:** proposed for v0.9 · **Applies to:** `openmesh-core` (optional manifest `mirror`
+**Status:** accepted 2026-12-15 (ADR-0019, all recommended defaults); implemented as an
+opt-in, off-by-default bridge feature · **Applies to:** `openmesh-core` (optional manifest `mirror`
 field), `openmesh-bridge` (fetch client, sanitizer, mirror key/state, publish/refresh, REST/CLI),
 `apps/web` (provenance labels and mirror states), `content/pages/fixtures/mirror-html/` (golden
 fixtures), `docs/api/openapi.json` (implementation slice only), `content/help/` and
 `docs/guides/pages.md` (implementation slice only).
-**Decision record:** [ADR-0019](../adr/0019-openweb-mirroring.md) (proposed).
+**Decision record:** [ADR-0019](../adr/0019-openweb-mirroring.md) (accepted 2026-12-15).
 **Related:** [pages.md](pages.md) (v0.8 OMPage contract — unchanged except one additive optional
 manifest key), [pages-deltas.md](pages-deltas.md) (v0.9 deltas — reused for updates),
 [ADR-0013](../adr/0013-openweb-pages.md) (v0.8 pages decision), [ADR-0009](../adr/0009-backbone-mode.md)
@@ -1069,9 +1070,11 @@ estimates; proposed limits are product choices; fixture byte counts are checked-
 
 ---
 
-## 13. Open decisions
+## 13. Owner decisions — confirmed 2026-12-15
 
-The owner should confirm these before slice 1. Recommended answers are in parentheses.
+All recommended answers below were confirmed by the owner on 2026-12-15 (delegated to the agent
+team to choose what is best for users). Implementation follows them; the feature stays opt-in and
+`enabled=false` until the external security review in item 8 is complete.
 
 1. **Optional `mirror` manifest key.** Approve the additive v1 body key (recommended), or keep
    provenance only in the mandatory callout + bridge metadata. The key is the only way a v0.9
@@ -1092,3 +1095,105 @@ The owner should confirm these before slice 1. Recommended answers are in parent
    write tool. Every REST route needs OpenAPI coverage in the same change.
 8. **External review.** Whether the fetch client + sanitizer need an external security review
    before the feature leaves `enabled=false` (the v0.9 default stays off regardless).
+
+---
+
+## 14. Implementation note — bridge slice (2026-12-15)
+
+This note records what landed for the bridge half of ADR-0019. It does not change §1–§13; where
+the implementation needed a concrete choice inside the contract, the choice is stated here.
+
+### 14.1 Files and dependency boundary
+
+* `crates/openmesh-bridge/src/mirror/{mod,config,fetch,sanitize,state}.rs` — manager/scheduler/
+  publisher, config validation, HTTPS fetch client, `omp-mirror-html/1` sanitizer and config/key/
+  state persistence.
+* `lib.rs` constructs the manager and passes it through `Shared`/`CoreRuntime`; `runtime.rs`
+  drives [`MirrorManager::tick`] from the existing 1 Hz tick. `http/mod.rs` adds the §7.5 routes
+  only.
+* `crates/openmesh-bridge/src/pages.rs` gained two small additive methods:
+  `publish_bundle_with_source` (the existing `publish_bundle` delegates with `"publish"`) so a
+  mirror site record carries `source: "mirror"`, and `delete_site` for the confirmed immediate
+  purge (content-addressed blocks shared with another site are kept). No page wire format, block
+  type, limit or signing domain changed.
+* `crates/openmesh-bridge/tests/mirror.rs` and
+  `content/pages/fixtures/mirror-html/{text-article,dropped-active,tables,links,limits,
+  text-safety,provenance}/` — checked-in HTML → expected canonical-CBOR fixtures. The fixture
+  test only reads them; changing `expected.cbor` is a profile change.
+* HTML parsing uses `html5ever` + `markup5ever_rcdom` (MIT/Apache-2.0), `unicode-normalization`
+  (NFC), `encoding_rs` (declared charset) and `url`/`percent-encoding`. All are recorded in
+  `NOTICE`; `cargo audit` is unchanged apart from the new permissive crates.
+
+### 14.2 Config and state format
+
+`<data-dir>/pages-mirror.json` (0600) holds the §2.1 config object at the top level and a
+`state` object alongside it, matching §7.1's "config + state" line:
+
+```json
+{ "version": 1, "enabled": false, "operator": "…", "contact": "", "allow_hosts": [],
+  "entries": [], "limits": { "…": "…" },
+  "state": { "state_version": 1, "mirror_site_key": null, "version_counter": 0,
+             "published": null, "previous": null, "entries": {}, "takedown": null,
+             "manual_refresh_history_ms": [] } }
+```
+
+`published`/`previous` retain at most `limits.max_versions` (≤ 2) signed manifest records as
+`{version, updated_ms, body_hash, body_hex, envelope_hex, page_count, page_bytes, stored_ms}`;
+`envelope_hex` is the exact signed envelope, so a cache clear republishes the same version and
+`updated_ms` without re-signing. The `state` object never contains page text or source HTML.
+`version_counter` is persisted here, not in the page store, and survives `DELETE /api/pages/cache`.
+A malformed config/state is rejected as a whole; at startup the manager stays disabled with a
+`load_error` until a valid `PUT` replaces it. A state file whose counter is missing is recovered
+from a cached mirror site's version at load.
+
+The dedicated key is `<data-dir>/pages-mirror.key` (0600, atomic write). It uses the ADR-0014
+XChaCha20-Poly1305 construction with the operator key file (`OPENMESH_IDENTITY_KEY_FILE`): HKDF-
+SHA256, 16-byte salt, 24-byte nonce, header as AAD, 32-byte seed + 16-byte tag. The magic is
+`OMMIRROR` and the KDF info is `openmesh/v1/mirror-kek` (domain-separated from the identity seed
+envelope); the public key is a normal Ed25519 site key and only that 64-hex value is exposed.
+Creation without an operator key fails closed (`operator_key_required`); an unsealed/plaintext or
+wrong-key file is rejected. There is no key-rotation route in §7.5; rotating means replacing the
+file and re-adding entries, which yields a new `om://` address as §2.4 requires.
+
+### 14.3 REST shapes and statuses
+
+The exact operations are in `docs/api/openapi.json` and the WEBSOCKET-API §5.4 summary. Additive
+convenience fields exist for the CLI/web clients: `GET /api/pages/mirror` also returns top-level
+`enabled`, `mirror_site_key`, `version_counter` and `operator`; `PUT` accepts either
+`{"confirm":true,"config":{…}}` or the config fields at the top level with `confirm`; `POST
+refresh` accepts `id` or the `entry` alias and returns `{ok, manual, queued, changed, unchanged,
+failed, results[]}`; `DELETE …?purge=true&confirm=true` returns `{ok, id, removed, purge,
+takedown: true|false, takedown_state?, site_purged?}`. Statuses: `400` confirmation/invalid
+config, `401` unauthenticated, `404` unknown entry, `409` disabled/key-required/index conflict/
+busy, `413` body over 64 KiB, `429` manual-refresh limit with `Retry-After`.
+
+### 14.4 Fetch, scheduler and versioning choices inside the contract
+
+* The fetch trait is per-hop and redirects are handled by the caller, so every hop is revalidated
+  (scheme/port/userinfo/query/fragment/allowlist/path) and resolved; the real client rejects if
+  **any** DNS answer is non-global, pins `resolve_to_addrs` to the checked addresses and does not
+  expose the connected peer address (the contract's "where the client exposes it" case).
+  `HTTP(S)_PROXY` is ignored with `no_proxy`; no cookies/auth/Referer/client certificate.
+* A refresh run batches all entries fetched in that run into **one** publish, and a publish fills
+  in any enabled configured entry that has no page yet, so a first enable or a new entry cannot
+  create a partial version followed immediately by another bump.
+* A 304 updates check/success times and validators without a version bump. A 200 whose sanitized
+  page set is byte-identical to the retained body (titles, paths, provenance included) also does
+  not bump. Dropped-content-only changes therefore do not churn the mesh.
+* After `DELETE /api/pages/cache`, the retained envelope is republished at the same version and
+  `updated_ms` with deterministically re-sanitized blocks. Because §2.3 forbids fetching a
+  disabled entry, a recovery publish omits a disabled entry whose blocks are gone and bumps the
+  version; enabled entries are refetched. The counter itself is never reset.
+* Takedown removes the entry from the config, publishes one courtesy version (a tombstone at
+  `index` when the last entry is removed) and stores `takedown {since_ms, purge_after_ms,
+  source_url, version}`. The runtime tick purges when due. `?purge=true` deletes the site record
+  and unreferenced blocks immediately. A source 404/410 only sets `source_gone`; it never deletes.
+* `PageStore::publish_bundle_with_source` records `source: "mirror"`; the `page_site` event is the
+  only WS emission (no new event type). The signed `mirror` map remains the authoritative
+  provenance; the first page block is always the "Mirrored copy" callout.
+* The sanitizer parses with html5ever (scripting disabled) and enforces the 100 000-node/64-depth
+  caps during its own traversal because the source body is already capped at 256 KiB. It maps
+  the §4.2 allowlist, drops §4.3 subtrees, rewrites same-site links to configured page paths,
+  emits external links as inert text, flattens nested lists, treats the first all-`th` table row
+  as column names (otherwise empty column names), and appends the explicit "Shortened copy"
+  callout when the output cap or a block limit shortens the page.

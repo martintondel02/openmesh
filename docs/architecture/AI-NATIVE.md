@@ -68,6 +68,7 @@ Read-only tools (always available):
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
 | `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
 | `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
+| `openmesh_pages_mirror` | — | mirror policy summary, operator, mirror site key, allowlist and per-entry refresh metadata (no page text or source bodies) |
 
 Write tools (hidden when `OPENMESH_MCP_READ_ONLY=1`; ⚠ = requires `"confirm": true`):
 
@@ -88,6 +89,7 @@ Write tools (hidden when `OPENMESH_MCP_READ_ONLY=1`; ⚠ = requires `"confirm": 
 | `openmesh_rotate_backbone_token` ⚠ | `confirm`, `kick_peers?` | rotate token, returns it **once** |
 | `openmesh_kick_backbone_peer` ⚠ | `node_id`, `confirm` | disconnect a peer |
 | `openmesh_pages_publish` ⚠ | `manifest`, `blocks?`, `public?`, `pinned?`, `confirm` | publish a signed OMPage bundle (base64 envelope + blocks); returns site/version/page summary |
+| `openmesh_pages_mirror_refresh` ⚠ | `entry?`, `confirm` | request a manual refresh of one configured mirror entry, or all due entries; the bridge applies its rate limits and only signs a changed page set |
 
 Tool contract rules:
 

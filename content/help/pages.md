@@ -42,7 +42,7 @@ identified by a **site key**.
    whether it is saved or was fetched a moment ago. The full key and the block details are in **Site
    info** (advanced mode shows more).
 
-In v0.8 an `om://` address is copy-and-paste only: clicking a link in a chat message does not open
+Today an `om://` address is copy-and-paste only: clicking a link in a chat message does not open
 the Pages screen yet. Copy the address into the address bar.
 
 ## Discover a site
@@ -76,6 +76,33 @@ Version rules are also enforced. A bridge will not silently replace your saved c
 version (a rollback), and if a site publishes two different manifests with the same version number
 it refuses both rather than choose one. The "site says updated …" date is the author's claim, not a
 timestamp the network verified.
+
+## Mirrored pages (opt-in, off by default)
+
+A **mirrored page** is a copy of one public web page, converted by a bridge into a text-only mesh
+page and published as its own small site. It is not the source website and it is not signed by the
+source: the bridge signs the copy with a **separate mirror key**, and the page carries the source
+host and the mirror operator as visible provenance.
+
+* **The label is mandatory.** A mirrored page starts with a "Mirrored copy" callout naming the
+  source host and the operator; newer clients also show the signed provenance in **Site info**.
+  Older clients that do not understand the extra metadata still show the callout, so the page is
+  never presented as authored content.
+* **"Checked" on a mirror means signed by the mirror key** and every block hash matched. It does
+  **not** mean the source is official, correct, current or safe. The source may have changed or
+  disappeared, so a mirror can be out of date; the operator controls when it is refreshed.
+* **It is off by default.** The operator must enable mirroring and list the exact HTTPS URLs; there
+  is no crawl, no link following and no reader-triggered fetch. It is limited to one mirror site and
+  at most four pages, text only (no images, JavaScript, forms, CSS or SVG), with quotas and a
+  takedown/purge path.
+* **It is not in v1.0.2.** Mirroring is landing on `main` for the next release behind
+  `enabled=false`; it stays off until an external security review signs off. A mirror is not a
+  general web proxy, a search engine or a guarantee that a copy cached by someone else disappears
+  when the operator removes it.
+
+You read a mirrored page exactly like any other mesh page. If you do not trust the operator, do not
+open their mirror — the source URL is displayed as text, not as a clickable link, and OpenMesh will
+not open the regular web from a mesh page.
 
 ## First read, saved copy and cost
 
@@ -151,8 +178,9 @@ with the `pages.cache_private` setting.
 * A page uses format version 1. A reader that does not implement that version refuses the page
   instead of guessing; unknown *blocks* are skipped and counted, and the rest of the page still
   renders. Block fingerprints are SHA-256 hashes of the exact transported bytes.
-* Images are defined by the schema but **v0.8 packers reject them**, and there are no image assets
-  inside bundles. An image block renders as a labelled placeholder with no download.
+* Images are supported in v0.9 and later bundles as content-addressed blocks. The page names the
+  image and MIME in its asset list; the reader shows a placeholder until you tap **Load image**,
+  and the page stays readable if the bytes are not cached.
 
 ### Cache quotas and clearing
 
@@ -185,7 +213,7 @@ public sites it actually has, at most **one request per second per sender** and 
 minute per sender**; the requester times out after **20 s**. Private sites are never served. Flow-C
 control messages are hidden from chat.
 
-In v0.8 this pull is a bridge-API operation. The web reader shows sites the bridge already has; it
+Today this pull is a bridge-API operation. The web reader shows sites the bridge already has; it
 does not send the fetch request, and a chat link does not trigger one. The CLI `pages browse` also
 reads only cached pages.
 
@@ -193,18 +221,18 @@ reads only cached pages.
 
 | What you see | Likely cause | What to do |
 | --- | --- | --- |
-| "This bridge has no saved copy of …" | The site was never published to this bridge, or the bridge lost its copy | Check the full 64-character address; ask the owner to publish it to your bridge or open it where it is already cached. The v0.8 web reader does not pull from a peer by itself. |
+| "This bridge has no saved copy of …" | The site was never published to this bridge, or the bridge lost its copy | Check the full 64-character address; ask the owner to publish it to your bridge or open it where it is already cached. The web reader does not pull from a peer by itself. |
 | "This site's content failed its security check" | Signature, site key or block hash did not match; the copy was refused | Keep any saved copy shown below; ask the owner to re-publish and repack. Do not trust text from the failed copy. |
 | "The copy you have is newer" | The node offered an older manifest version (rollback) | Keep the saved copy; ask the owner to publish a higher version. |
 | "Two versions with the same number" | Same-version equivocation; the bridge refused both | Keep the saved copy and ask the owner to publish a clearly higher version. |
 | "This page uses a block this app does not support" | The page has a newer block type | The rest of the page still works; update the OpenMesh app to read the new part. |
 | "This page needs a newer version of OpenMesh" | The document's format version is newer than the reader | Update the app; the page is not rendered partially. |
 | "This page is not saved yet" or "block_missing" | Neither the device nor the bridge has the page bytes | Reconnect the bridge, open it where it is cached, or ask the owner to publish it to your bridge. |
-| "This bridge cannot serve mesh sites yet" | Bridge is older than v0.8 or the pages feature is absent | Update the bridge, then retry. |
+| "This bridge cannot serve mesh sites yet" | Bridge is older than the pages feature (v0.8) or it is absent | Update the bridge, then retry. |
 | "No space" / quota or eviction messages | Page store is at its global or per-site quota | Clear the bridge cache with `pages cache clear --yes`; raise `pages.max_bytes`/`pages.per_site_bytes` in the config API if the disk allows. |
 | `pages pack` says the bridge authoring key is unavailable | No bridge is reachable at `--api`/`--token`, or the token is wrong | Start the bridge, then retry `pages pack` with the correct `--api` and token. Production signing uses the bridge identity; never put a real seed in `site.json`. |
-| An image is only a placeholder | Images are not part of v0.8 bundles | Use text; image tiers are a later milestone. The placeholder costs no airtime. |
-| A link in a chat message will not open Pages | There is no message-to-`om://` link integration in v0.8 | Copy the address into the Pages address bar. |
+| An image is only a placeholder | The image block is not loaded until you tap **Load image**; the bridge may not have the bytes cached | Tap **Load image**; if the bridge cannot serve it, the page text and links still work. The placeholder costs no airtime. |
+| A link in a chat message will not open Pages | There is no message-to-`om://` link integration yet | Copy the address into the Pages address bar. |
 
 ## Related topics
 

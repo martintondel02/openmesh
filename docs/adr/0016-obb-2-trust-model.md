@@ -1,8 +1,10 @@
 # ADR 0016 — OBB/2 backbone trust model
 
-* **Status:** **implemented and wired behind the opt-in `protocol` flag; default stays v1;
-  activation pending owner acceptance + external crypto review.** The implementation is not
-  externally reviewed and MUST NOT be enabled by default.
+* **Status:** **design accepted (2026-12-15); implemented and wired behind the opt-in `protocol`
+  flag; default stays v1.** Owner accepted the architecture and the migration policy
+  (`v2` opt-in now, `auto` for the migration window, `v1` default until an external crypto/protocol
+  review completes). The implementation is not externally reviewed and MUST NOT be enabled by
+  default; activation requires that review.
 * **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; implementation note added 2026-12-15;
   live-wiring note added 2026-12-15)
 * **Decision record:** supersedes the trust section of [ADR 0009](0009-backbone-mode.md) for the

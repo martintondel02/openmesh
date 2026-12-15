@@ -388,6 +388,8 @@ fn base_options(args: &Args) -> BridgeOptions {
         backbone_enabled: false,
         backbone_overrides: ConfigOverrides::default(),
         backbone_join: None,
+        mirror_fetcher: None,
+        mirror_operator_key_path: None,
     }
 }
 

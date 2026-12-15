@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Compass,
   FlaskConical,
+  Globe2,
   HardDrive,
   Inbox,
   Loader2,
@@ -26,12 +27,14 @@ import { HelpLink, HelpTip } from '../components/ui/help';
 import { CopyButton } from '../components/ui/signals';
 import { PageRenderer } from '../components/pages/PageRenderer';
 import { PageProvenanceBar } from '../components/pages/PageProvenance';
+import { MirrorStatusCard } from '../components/pages/MirrorStatusCard';
 import { CatalogDiscovery } from '../components/pages/CatalogDiscovery';
 import { formatOmAddress, parseOmAddress, shortSiteKey } from '../lib/pages/address';
-import { EXAMPLE_SITE_EXPLANATION, VERIFICATION_EXPLANATION } from '../lib/pages/failures';
+import { reconcileMirrorProvenance, mirrorProvenanceFromStatus } from '../lib/pages/mirror';
+import { EXAMPLE_SITE_EXPLANATION, MIRRORED_COPY_EXPLANATION, VERIFICATION_EXPLANATION } from '../lib/pages/failures';
 import { DEMO_FIXTURE_TEST_KEY_NOTE, DEMO_SITE_INDEX, DEMO_SITE_KEY } from '../lib/pages/demo';
 import { cn } from '../lib/utils';
-import type { PageFailure, PageSiteSummary } from '../types/pages';
+import type { PageFailure, PageMirrorProvenance, PageSiteSummary } from '../types/pages';
 
 /**
  * OpenWeb Pages screen (v0.8).
@@ -69,6 +72,10 @@ export function PagesScreen() {
   const catalogClearing = useAppStore((state) => state.pagesCatalogClearing);
   const catalogHidden = useAppStore((state) => state.pagesCatalogHidden);
   const catalogBlocked = useAppStore((state) => state.pagesCatalogBlocked);
+  const mirror = useAppStore((state) => state.pagesMirror);
+  const mirrorLoading = useAppStore((state) => state.pagesMirrorLoading);
+  const mirrorFailure = useAppStore((state) => state.pagesMirrorFailure);
+  const mirrorRefreshing = useAppStore((state) => state.pagesMirrorRefreshing);
 
   const openPageAddress = useAppStore((state) => state.openPageAddress);
   const loadPagesCatalog = useAppStore((state) => state.loadPagesCatalog);
@@ -77,6 +84,8 @@ export function PagesScreen() {
   const unhideAllCatalogHints = useAppStore((state) => state.unhideAllCatalogHints);
   const unblockCatalogHint = useAppStore((state) => state.unblockCatalogHint);
   const clearBridgeCatalog = useAppStore((state) => state.clearBridgeCatalog);
+  const loadPagesMirror = useAppStore((state) => state.loadPagesMirror);
+  const refreshPagesMirror = useAppStore((state) => state.refreshPagesMirror);
   const openPageAt = useAppStore((state) => state.openPageAt);
   const loadPageImage = useAppStore((state) => state.loadPageImage);
   const loadPagesSites = useAppStore((state) => state.loadPagesSites);
@@ -109,6 +118,12 @@ export function PagesScreen() {
     void loadPagesCache();
     void loadPagesCatalog();
   }, [connection, mode, loadPagesSites, loadPagesCache, loadPagesCatalog]);
+
+  // Mirror status is bridge-local metadata: read it only while a live bridge is
+  // connected, and never in demo mode (demo content is Example, not a mirror).
+  useEffect(() => {
+    if (connection === 'connected' && mode !== 'demo') void loadPagesMirror();
+  }, [connection, mode, loadPagesMirror]);
 
   // Deep link (?site=<key>&path=<page>) or the bundled demo example, once per visit.
   useEffect(() => {
@@ -143,6 +158,32 @@ export function PagesScreen() {
   const contentFailure = pageFailure && !addressFailure ? pageFailure : null;
   const activeUpdate = activeSite ? pagesUpdates[activeSite.site] ?? null : null;
   const activeUpdateAvailable = activeUpdate?.status === 'update-available';
+
+  // Signed provenance is authoritative. The live bridge mirror registry is a documented
+  // fallback while a bridge build does not expose the signed map on site detail; when both
+  // are present they must agree, or the page is labelled "Provenance could not be verified".
+  const registryMirror = useMemo<PageMirrorProvenance | null>(
+    () => (mirror ? mirrorProvenanceFromStatus(mirror, activeSite?.site ?? '', activePage?.path) : null),
+    [activeSite?.site, activePage?.path, mirror],
+  );
+  const reconciledMirror = reconcileMirrorProvenance(activeSite?.mirror, registryMirror);
+  const mirrorMismatch = reconciledMirror.mismatch;
+  const activeMirror = reconciledMirror.mirror;
+  const displayProvenance = provenance
+    ? {
+        ...provenance,
+        mirror: activeMirror,
+        mirrorUnverified: provenance.mirrorUnverified === true || mirrorMismatch,
+      }
+    : null;
+  const activeMirrorPage =
+    activeMirror && activePage
+      ? (activeMirror.pages.find((entry) => entry.path === activePage.path) ?? null)
+      : null;
+  const activeMirrorState =
+    activeMirror && mirror && mirror.siteKey === activeSite?.site && activePage
+      ? (mirror.entries.find((entry) => entry.path === activePage.path) ?? null)
+      : null;
 
   const updateAvailableFor = (site: string): { update: boolean; stalePages: number } => {
     const fromState = pagesUpdates[site]?.status === 'update-available';
@@ -405,6 +446,20 @@ export function PagesScreen() {
           )}
         </div>
 
+        {mode !== 'demo' && connection === 'connected' ? (
+          <MirrorStatusCard
+            status={mirror}
+            loading={mirrorLoading}
+            failure={mirrorFailure}
+            refreshing={mirrorRefreshing}
+            advanced={advanced}
+            onRetry={() => void loadPagesMirror()}
+            onRefresh={(entryId) => void refreshPagesMirror(entryId)}
+            onOpenHelp={openHelp}
+            onOpenSettings={() => setScreen('settings')}
+          />
+        ) : null}
+
         <div className="border-t border-white/[0.06] px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
             <p className="flex items-center gap-1 text-3xs font-medium uppercase tracking-[0.12em] text-slate-500">
@@ -515,13 +570,14 @@ export function PagesScreen() {
         </form>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {activeDocument && activeSite && activePage && provenance ? (
+          {activeDocument && activeSite && activePage && provenance && displayProvenance ? (
             <>
               <PageProvenanceBar
-                provenance={provenance}
+                provenance={displayProvenance}
                 advanced={advanced}
                 refreshing={pageLoading}
                 update={activeUpdate}
+                mirrorState={activeMirrorState}
                 onOpenSiteInfo={() => setSiteInfoOpen(true)}
                 onCheckForNewer={() => void checkPagesUpdate()}
                 onUpdate={() => void updatePagesSite()}
@@ -750,6 +806,11 @@ export function PagesScreen() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {activeMirror ? (
+                <Badge tone="sky" icon={Globe2}>
+                  Mirrored copy
+                </Badge>
+              ) : null}
               {activeSite.verified ? (
                 <Badge tone="accent" icon={CheckCircle2}>
                   Checked
@@ -780,12 +841,71 @@ export function PagesScreen() {
               ) : null}
             </div>
             <p className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-2.5 py-2 text-2xs leading-relaxed text-slate-400">
-              {activeSite.verified
-                ? VERIFICATION_EXPLANATION
-                : activeSite.demo
-                  ? `${EXAMPLE_SITE_EXPLANATION} ${DEMO_FIXTURE_TEST_KEY_NOTE}`
-                  : 'This copy was not signature-checked. Treat it as untrusted text; nothing from it was used to authorise an action.'}
+              {activeMirror
+                ? MIRRORED_COPY_EXPLANATION
+                : activeSite.mirrorUnverified
+                  ? 'This copy claims to be mirrored, but its signed source could not be verified. Do not treat it as an authored site; treat its text as untrusted.'
+                  : activeSite.verified
+                    ? VERIFICATION_EXPLANATION
+                    : activeSite.demo
+                      ? `${EXAMPLE_SITE_EXPLANATION} ${DEMO_FIXTURE_TEST_KEY_NOTE}`
+                      : 'This copy was not signature-checked. Treat it as untrusted text; nothing from it was used to authorise an action.'}
             </p>
+
+            {activeMirror ? (
+              <div className="rounded-lg border border-sky-400/20 bg-sky-400/[0.04] px-2.5 py-2">
+                <p className="flex flex-wrap items-center gap-2 text-2xs text-slate-300">
+                  <Globe2 className="h-3 w-3 text-sky-300" aria-hidden="true" />
+                  Mirrored by <span className="font-medium text-slate-100">{activeMirror.operator}</span>
+                  {activeMirrorPage?.sourceHost ? (
+                    <>
+                      from <span className="font-mono text-slate-300">{activeMirrorPage.sourceHost}</span>
+                    </>
+                  ) : null}
+                  <span className="text-3xs text-slate-500">
+                    {activeMirror.sourceGone
+                      ? 'source gone — the saved copy still works'
+                      : activeMirror.stale
+                        ? 'source unavailable — showing the saved copy'
+                        : 'this copy may be out of date'}
+                  </span>
+                </p>
+                {advanced ? (
+                  <div className="mt-1.5 space-y-1 font-mono text-3xs text-slate-500">
+                    <p>sanitizer {activeMirror.sanitizer}</p>
+                    {activeMirror.lastCheckedMs ? <p>last checked {formatDate(activeMirror.lastCheckedMs)}</p> : null}
+                    {activeMirror.lastSuccessMs ? <p>last success {formatDate(activeMirror.lastSuccessMs)}</p> : null}
+                    {activeMirror.lastError ? <p className="break-all text-amber-200/70">last error {activeMirror.lastError}</p> : null}
+                    {activeMirror.consecutiveFailures ? (
+                      <p>{activeMirror.consecutiveFailures} consecutive failure(s)</p>
+                    ) : null}
+                    {activeMirror.sourceSha256 ? (
+                      <p className="break-all">source sha256 {activeMirror.sourceSha256}</p>
+                    ) : null}
+                  </div>
+                ) : null}
+                {activeMirrorPage ? (
+                  <div className="mt-1.5 flex items-start gap-2">
+                    <span className="min-w-0 flex-1 break-all rounded border border-white/[0.06] bg-ink-950/50 px-2 py-1 font-mono text-3xs text-slate-400">
+                      {activeMirrorPage.sourceUrl}
+                    </span>
+                    <CopyButton value={activeMirrorPage.sourceUrl} label="Copy source address" variant="surface" />
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-3xs text-slate-500">
+                    The signed source address for this page is not available.
+                  </p>
+                )}
+                <p className="mt-1.5 text-3xs leading-relaxed text-slate-500">
+                  The source address is text only. This app never opens a mirrored source as a web link.
+                </p>
+              </div>
+            ) : activeSite.mirrorUnverified ? (
+              <div className="rounded-lg border border-amber-400/20 bg-amber-400/[0.05] px-2.5 py-2 text-2xs leading-relaxed text-amber-100/80">
+                Provenance could not be verified, so no source is claimed. Open a saved copy or check the bridge’s mirror
+                state; nothing here is treated as authored content.
+              </div>
+            ) : null}
 
             <div>
               <p className="text-3xs font-medium uppercase tracking-[0.12em] text-slate-500">Pages ({activeSite.pages.length})</p>

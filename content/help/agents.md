@@ -1,6 +1,6 @@
 # Use your AI agent
 
-OpenMesh v0.3.0 is **AI-native**: a local Model Context Protocol (MCP) server lets Claude, Cursor,
+OpenMesh is **AI-native**: a local Model Context Protocol (MCP) server lets Claude, Cursor,
 DSH or any MCP client read your mesh, send messages and apply safe presets — with your node
 staying in control. This topic covers setup, permissions and guardrails.
 
@@ -18,6 +18,9 @@ staying in control. This topic covers setup, permissions and guardrails.
 * **Resources and prompts** — help topics, status, nodes and config are exposed as MCP resources;
   ready-made prompts (`manage_my_mesh`, `set_up_my_node`, `troubleshoot_mesh`, `set_up_backbone`,
   `invite_someone`) guide an agent through common jobs.
+* **Remote HTTP (opt-in)** — the bridge can expose the same MCP surface at `/mcp`, but it is
+  disabled by default (`<data-dir>/mcp-http.json`, `/mcp` returns 404), read-only by default, and
+  should stay on loopback or a tunnel. Prefer stdio unless you need a remote agent.
 * **Activity log** — every write from an agent is attributed (`X-OpenMesh-Agent: <name>`) and
   visible in the panel's Agents → Activity table. Read calls are not logged.
 
@@ -31,7 +34,7 @@ dangerous calls, and an audit trail anyone can inspect.
 
 ## Quick start
 
-1. Install OpenMesh v0.3.0 and make sure the bridge is running (`curl http://127.0.0.1:8787/api/health`).
+1. Install OpenMesh and make sure the bridge is running (`curl http://127.0.0.1:8787/api/health`).
 2. Print a ready-made client config:
 
    ```sh

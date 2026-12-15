@@ -15,6 +15,7 @@
 import type {
   PageAssetSummary,
   PageDocument,
+  PageMirrorProvenance,
   PageSiteDetail,
   PageSiteSummary,
   PageSiteUpdate,
@@ -25,6 +26,7 @@ import type {
   PagesCacheSiteVersion,
 } from '../../types/pages';
 import { isValidPagePath, isValidSiteKey } from './address';
+import { parsePageMirror } from './api';
 import { diffSitePages } from './versions';
 
 export interface PageCacheStorage {
@@ -72,6 +74,10 @@ export interface CachedSiteEntry {
   manifestComplete?: boolean;
   /** A verified newer manifest whose changed saved bodies are not replaced yet. */
   pending?: CachedSitePendingUpdate | null;
+  /** Signed mirror provenance, kept so a mirrored page still says so offline. */
+  mirror?: PageMirrorProvenance | null;
+  /** A mirror map was present but could not be verified/read safely. */
+  mirrorUnverified?: boolean;
 }
 
 export interface CachedPageEntry {
@@ -185,6 +191,12 @@ function sanitizeSite(raw: unknown): CachedSiteEntry | null {
   const assets = Array.isArray(raw.assets)
     ? raw.assets.map(sanitizeAsset).filter((asset): asset is PageAssetSummary => asset !== null)
     : [];
+  const verified = raw.verified === true;
+  const parsedMirror = parsePageMirror(
+    raw.mirror,
+    pages.length > 0 ? pages.map((page) => page.path) : undefined,
+  );
+  const mirror = verified && parsedMirror.valid ? parsedMirror.mirror : null;
   return {
     site,
     title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : 'Mesh site',
@@ -201,6 +213,8 @@ function sanitizeSite(raw: unknown): CachedSiteEntry | null {
     bodyHash: typeof raw.bodyHash === 'string' && /^[0-9a-f]{64}$/.test(raw.bodyHash) ? raw.bodyHash : null,
     manifestComplete: raw.manifestComplete === true,
     pending: sanitizePending(raw.pending),
+    mirror,
+    mirrorUnverified: parsedMirror.present && (mirror === null || !parsedMirror.valid),
   };
 }
 
@@ -373,6 +387,8 @@ export class PagesCache {
       pages: entry.pages.map((page) => ({ ...page })),
       assets: entry.assets.map((asset) => ({ ...asset })),
       bodyHash: entry.bodyHash ?? null,
+      mirror: entry.mirror ? { ...entry.mirror, pages: entry.mirror.pages.map((page) => ({ ...page })) } : null,
+      mirrorUnverified: entry.mirrorUnverified === true,
       fromCache: true,
     };
   }
@@ -474,6 +490,8 @@ export class PagesCache {
       bodyHash: detail.bodyHash ?? null,
       manifestComplete: true,
       pending: null,
+      mirror: detail.mirror ?? null,
+      mirrorUnverified: detail.mirrorUnverified === true,
     };
     if (detail.private) {
       this.privateSites.set(entry.site, entry);
@@ -602,6 +620,8 @@ export class PagesCache {
       bodyHash: offered.bodyHash ?? null,
       manifestComplete: true,
       pending,
+      mirror: offered.mirror ?? null,
+      mirrorUnverified: offered.mirrorUnverified === true,
     };
     if (offered.private) this.privateSites.set(offered.site, entry);
     else this.sites.set(offered.site, entry);
@@ -689,6 +709,8 @@ export class PagesCache {
       bodyHash: null,
       manifestComplete: false,
       pending: null,
+      mirror: null,
+      mirrorUnverified: false,
     };
     if (page.private) this.privateSites.set(entry.site, entry);
     else {

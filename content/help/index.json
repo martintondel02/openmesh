@@ -88,7 +88,7 @@
     {
       "slug": "pages",
       "title": "Pages and sites",
-      "summary": "Read signed mesh sites at om:// addresses, understand what “checked” proves, and publish your own with the CLI.",
+      "summary": "Read signed mesh sites at om:// addresses, understand what “checked” proves, recognise mirrored copies, and publish your own with the CLI.",
       "audience": "both",
       "minutes": 10,
       "related": [

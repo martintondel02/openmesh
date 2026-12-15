@@ -48,6 +48,8 @@ async fn start_bridge(dir: &Path, mcp_config: Option<Value>) -> Bridge {
         backbone_enabled: false,
         backbone_overrides: ConfigOverrides::default(),
         backbone_join: None,
+        mirror_fetcher: None,
+        mirror_operator_key_path: None,
     };
     Bridge::start(options).await.expect("bridge starts")
 }
@@ -246,7 +248,7 @@ async fn initialize_tools_list_session_and_read_tool() {
     assert_eq!(list.status, 200);
     assert_eq!(list.session_id(), Some(session.as_str()));
     let tools = list.json()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 30, "full MCP tool catalog stays visible");
+    assert_eq!(tools.len(), 32, "full MCP tool catalog stays visible");
     assert!(tools.iter().any(|tool| tool["name"] == "openmesh_status"));
 
     let status = post(

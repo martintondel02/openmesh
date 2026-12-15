@@ -296,7 +296,11 @@ cached site). Data is manifest metadata only — **never page text**:
 
 `private:true` sites are session-only unless `pages.cache_private` is enabled. `pinned:true`
 marks a locally published/author site. Reader diagnostics (`unsupported_blocks`, `blocked_links`,
-`parse_error`) never fail a page.
+`parse_error`) never fail a page. `source` is `"publish"` for authored bundles and `"mirror"` for
+the opt-in OpenWeb mirror; the signed manifest's optional `mirror` map remains the authoritative
+provenance (the first page block is the mandatory "Mirrored copy" callout). There is no separate
+mirror WS event: clients compare the mirror site key from `GET /api/pages/mirror` with the
+`page_site` site key and read `GET /api/pages/mirror/state` for check/stale/takedown metadata.
 
 ### 3.16 `page_fetch_progress`
 
@@ -481,8 +485,8 @@ address, and is not returned by the API.
 | GET | `/api/health` | Public liveness probe. |
 | GET | `/api/status` | Same payload as the `status` event. |
 | POST | `/api/admin/reset` | **Confirmed factory reset** (authenticated): clears messages/contacts/channels/nodes/attachments and activity, keeps the API token + radio config, optionally rotates the bridge identity, re-creates Public Mesh, announces and returns counts + the new node id. Body `{ "confirm": "WIPE", "new_identity": true }`; see §5.1. |
-| POST | `/api/identity/backup` | **Export the node identity** (authenticated, `confirm: true`): returns `{ format: "OMBK1", backup: "<base64>", node_id, created_ms, kdf }`. Passphrase-encrypted (Argon2id + XChaCha20-Poly1305), `Cache-Control: no-store`, never returns or logs the seed. Body `{ "confirm": true, "passphrase": "…", "label"?: "…" }`; see §5.3. |
-| POST | `/api/identity/restore` | **Restore a backup** (authenticated, `confirm: true`): verifies the passphrase/envelope, writes the seed atomically (0600) and returns `202 { ok: true, node_id, restart_required: true }`. The running engine keeps the old identity until restart; there is no live rotation. Body `{ "confirm": true, "passphrase": "…", "backup": "<base64>" }`; `409` wrong passphrase/tamper/version; see §5.3. |
+| POST | `/api/identity/backup` | **Export the node identity** (authenticated, `confirm: true`): returns `{ format: "OMBK1", backup: "<base64>", node_id, created_ms, kdf }`. Passphrase-encrypted (Argon2id + XChaCha20-Poly1305), `Cache-Control: no-store`, never returns or logs the seed. Body `{ "confirm": true, "passphrase": "…", "label"?: "…" }`; see §5.4. |
+| POST | `/api/identity/restore` | **Restore a backup** (authenticated, `confirm: true`): verifies the passphrase/envelope, writes the seed atomically (0600) and returns `202 { ok: true, node_id, restart_required: true }`. The running engine keeps the old identity until restart; there is no live rotation. Body `{ "confirm": true, "passphrase": "…", "backup": "<base64>" }`; `409` wrong passphrase/tamper/version; see §5.4. |
 | GET | `/api/config` | Same as the `config` event. |
 | GET | `/api/nodes` | Array of node objects. |
 | GET | `/api/nodes/:id` | One node. |
@@ -505,7 +509,12 @@ address, and is not returned by the API.
 | POST | `/api/pages/catalog/announce` | Confirm-gated publish of one canonical catalog: JSON `{ "confirm": true, "catalog": "<base64 canonical catalog CBOR>" }` → `202 { "id", "entries", "published": true }`. The document is sent as one attachment resource on the Public Mesh channel with no chat message. `400` malformed/limit/missing confirm, `401` unauthenticated, `409` stale or same-version-different entry against a tracked hint, `413` document/body/profile cap, `429` per-site announce limiter (`retry_after_ms`), `503` engine not running. |
 | DELETE | `/api/pages/catalog` | Clear local catalog hints only → `{ "cleared": N }`; cached sites, blocks and pages are untouched. |
 | GET | `/api/pages/cache` | Page-store bytes/sites/blocks, quotas, LRU evictions and session-private accounting. |
-| DELETE | `/api/pages/cache` | Clear the page store; requires `{"confirm":true}` (or `?confirm=true`). |
+| DELETE | `/api/pages/cache` | Clear the page store; requires `{"confirm":true}` (or `?confirm=true`). A cache clear is not a mirror takedown and does not reset the mirror version/counter. |
+| GET | `/api/pages/mirror` | Opt-in OpenWeb mirror status: redacted config, public mirror site key (`site_key`, `address`), effective enabled flag and metadata-only summary. The seed is never returned. |
+| PUT | `/api/pages/mirror` | Replace the mirror config (`{"confirm":true,"config":{…}}`). Validates the allowlist, URL policy, entries, index page and limits; keeps the previous config on failure. `400` invalid/missing confirm, `401` unauthenticated, `409` operator key required or index-removal conflict, `413` body over 64 KiB. |
+| POST | `/api/pages/mirror/refresh` | Refresh one entry (`{"confirm":true,"id":"…"}`) or all enabled entries (`{"confirm":true}`) → `202` metadata-only per-entry results. Rate-limited per entry (60 s) and per hour (10 by default); `429` with `Retry-After`. |
+| GET | `/api/pages/mirror/state` | Per-entry last check/success/next check, version, consecutive failures, stale/source-gone flags, local source SHA-256, byte counts and validator presence. Never page text, source HTML or ETag/Last-Modified values. |
+| DELETE | `/api/pages/mirror/entries/{id}` | Remove one entry. Requires `?confirm=true` (or `{"confirm":true}`); publishes a courtesy takedown version and purges after `takedown_grace_days` (30 days default). `?purge=true` deletes the site and its unreferenced blocks immediately. `400` missing confirm, `404` unknown entry, `409` index conflict or operator key required. |
 | GET | `/api/events` | Server-Sent Events stream (optional convenience; WS preferred). |
 | GET | `/` | Serves the built web app (`apps/web/dist`) when present. |
 | GET | `/api/gateways` | Webhook gateway connectors with redacted config + delivery/inbound status. |
@@ -586,7 +595,72 @@ bodies or quota violations. A request with `fetch=1` for an uncached site/page r
 `page_fetch_progress`.
 
 
-### 5.3 Identity backup and restore (v1.0)
+### 5.3 OpenWeb URL mirroring (v0.9, opt-in)
+
+Mirroring (ADR-0019, `docs/design/pages-mirroring.md` §7.5) is a bridge operator feature, off by
+default. It is not a browser or proxy: one configured HTTPS URL per OMPage page, at most four
+pages, one dedicated mirror site key, no crawling and no arbitrary-URL fetch endpoint. The mirror
+site is stored in the existing page store (`source: "mirror"`, pinned by default) and served by
+the existing page read/flow-C paths. The mirror config/state is `<data-dir>/pages-mirror.json`
+(0600); the sealed key is `<data-dir>/pages-mirror.key` (0600, ADR-0014 envelope, never the node
+identity seed).
+
+```json
+GET /api/pages/mirror
+{ "config": { "version": 1, "enabled": true, "operator": "oslo-backbone", "contact": "",
+              "allow_hosts": ["example.org"],
+              "entries": [ { "id": "index", "path": "index",
+                             "source_url": "https://example.org/", "enabled": true,
+                             "refresh_s": 86400 } ],
+              "limits": { "max_pages": 4, "max_source_bytes": 262144,
+                          "max_output_bytes": 4096, "timeout_ms": 20000,
+                          "max_redirects": 3, "max_concurrent_fetches": 2,
+                          "min_refresh_s": 900, "default_refresh_s": 86400,
+                          "max_versions": 2, "manual_refresh_min_interval_s": 60,
+                          "max_manual_refreshes_per_hour": 10,
+                          "takedown_grace_days": 30, "pin": true } },
+  "mirror": { "site_key": "<64 hex>", "address": "om://<64 hex>",
+              "sanitizer": "omp-mirror-html/1", "enabled": true, "key_present": true,
+              "pinned": true, "version_counter": 3, "published_version": 3,
+              "published_body_hash": "<64 hex>", "published_pages": 1,
+              "published_bytes": 2140, "takedown": null,
+              "load_error": null, "key_error": null },
+  "summary": { "entries": 1, "enabled_entries": 1, "last_checked_ms": 1767225600000,
+               "next_check_ms": 1767312000000, "stale_entries": 0,
+               "source_gone_entries": 0, "source_bytes": 1200,
+               "output_bytes": 2140, "published_version": 3, "version_counter": 3 } }
+```
+
+`PUT /api/pages/mirror` returns the same status shape. The status payload also carries top-level
+`enabled`, `mirror_site_key`, `version_counter` and `operator` aliases for CLI/web clients; `PUT`
+accepts both `{"confirm":true,"config":{…}}` and the config fields at the top level (plus
+`confirm`). `POST /api/pages/mirror/refresh` accepts `id` (or the `entry` alias) and returns
+`202 { "ok": true, "manual": true, "queued": 1, "changed": 0, "unchanged": 1, "failed": 0,
+"results": [ { "id", "path", "status": "published"|"unchanged"|"not_modified"|"failed",
+"version"?, "error"?, "source_bytes", "output_bytes", "duration_ms" } ] }`. A version is bumped
+only when the signed
+page set (page bytes, titles, paths or provenance map) changes; `304` or a source change confined
+to dropped content leaves the version unchanged. `version_counter` survives `DELETE
+/api/pages/cache`; a cache-clear republish reuses the same version/`updated_ms` envelope.
+
+`GET /api/pages/mirror/state` adds `mirror_site_key`, `address`, `version_counter`,
+`published_*`, `takedown` and per-entry `entries` with the fields above plus `version`,
+`consecutive_failures`, `stale`, `source_gone`, `last_error`, `source_sha256`, `etag_present` and
+`last_modified_present`. All values are metadata; page text, source HTML and validator values are
+never returned. `DELETE /api/pages/mirror/entries/{id}` returns
+`{ "ok": true, "id", "removed": true, "purge": false, "version": N, "takedown": true,
+"takedown_state": { "since_ms", "purge_after_ms", "source_url", "version" } }` or
+`{ "ok": true, "id", "removed": true, "purge": true, "takedown": false,
+"site_purged": true }`.
+
+Fetch policy (all rechecked on every redirect): HTTPS only, port 443, no userinfo/query/fragment,
+exact host allowlist, resolve immediately before connect and reject any non-global/private/
+link-local/loopback address, pin the client to the checked addresses, no proxy environment,
+cookies, credentials, Referer or client certificate, `Accept-Encoding: identity`, 256 KiB streamed
+cap, 20 s total deadline and at most three redirects. The sanitizer is text-only
+(`omp-mirror-html/1`); it never executes or fetches anything.
+
+### 5.4 Identity backup and restore (v1.0)
 
 Both routes are token-authenticated, confirm-gated (`"confirm": true`, a boolean), body-bounded
 (8 KiB) and rate-limited to 8 attempts per rolling minute per bridge process; a `429` carries

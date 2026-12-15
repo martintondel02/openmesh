@@ -1,10 +1,10 @@
 # Troubleshooting guide
 
-A symptom → check → fix playbook for OpenMesh v0.3.0. Start at the top and work down; most mesh
+A symptom → check → fix playbook for OpenMesh v1.0.x. Start at the top and work down; most mesh
 problems are one of: bridge down, wrong token, radio/region/profile mismatch, out of range, or a
 message too expensive for the link.
 
-Related: [advanced cookbook](advanced-cookbook.md) · in-app help topics
+Related: [user guide](user-guide.md) · [advanced cookbook](advanced-cookbook.md) · in-app help topics
 [troubleshooting](../../content/help/troubleshooting.md), [radio & region](../../content/help/radio-and-region.md),
 [messaging](../../content/help/messaging.md), [backbone](../../content/help/backbone.md),
 [agents](../../content/help/agents.md).

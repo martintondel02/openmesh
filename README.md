@@ -10,17 +10,18 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Protocol: OMP/1](https://img.shields.io/badge/protocol-OMP%2F1-success.svg)](docs/architecture/PROTOCOL.md)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
-[![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)](docs/ROADMAP.md)
+[![Status: engineering-complete](https://img.shields.io/badge/status-engineering--complete%20%C2%B7%20owner%20QA%20pending-blue.svg)](docs/FEATURES.md)
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v1.0.2** · next: **owner QA/review + Apps & interop** (v1.1) →
-> [visual roadmap & milestones](docs/ROADMAP.md)
-
-**Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
-[Architecture](docs/architecture/ARCHITECTURE.md) · [Protocol](docs/architecture/PROTOCOL.md) ·
-[Hardware](docs/hardware/boards.md) · [AI agents (MCP)](docs/agents/mcp.md) ·
-[Pages guide](docs/guides/pages.md) · [Roadmap](docs/ROADMAP.md)
+> **Status:** shipped through **v1.0.2** — engineering-complete, with **owner field QA, a signed
+> Android release and an external security review still pending**. Not yet "recommended for real
+> use". Roadmap and owner gates: [docs/ROADMAP.md](docs/ROADMAP.md).
+>
+> **Start here:** [What it can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) ·
+> [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
+> [Flash a radio](docs/guides/flashing.md) · [Pages](docs/guides/pages.md) ·
+> [AI agents](docs/agents/mcp.md) · [Help corpus](content/help/index.json)
 
 </div>
 
@@ -28,34 +29,32 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ## What is OpenMesh?
 
-OpenMesh is a from-scratch alternative to Meshtastic, built around two things the existing LoRa
-mesh ecosystem does badly: **sending pictures and voice notes** over links that carry a few
-hundred bytes per second, and **clients that people actually enjoy using**.
+OpenMesh is a from-scratch, self-hosted alternative to Meshtastic, built around two things the LoRa
+mesh ecosystem does badly: **sending pictures and voice notes** over links that carry a few hundred
+bytes per second, and **clients people actually enjoy using**.
 
-It is a complete stack: a new encrypted mesh protocol (**OMP/1**), firmware for real off-the-shelf
-LoRa boards, repeater nodes that extend range and store messages for people who are offline, a
-local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
-sharing, media, and an AI-native control plane.
+It is a complete stack: an encrypted mesh protocol (**OMP/1**), firmware for four off-the-shelf LoRa
+boards, repeaters that extend range and hold messages for people who are offline, a local bridge
+daemon, and web/desktop/Android clients with chat, channels, a live map, media, signed mesh pages and
+an AI-native control plane. Relays and backbones only ever see ciphertext and routing metadata.
 
 **What you get today (v1.0.2):**
 
-- 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
-  store-and-forward repeaters and golden-vector conformance between Rust and C++.
-- 🌐 **Public Mesh** — a built-in, clearly-labelled public channel for first contact and local
-  coordination, plus a confirmed factory reset that wipes identity and stored messages.
-- 🖼️ **Media that fits the channel** — Tiny/Medium/High/Original image tiers (AVIF-preferred with
-  WebP fallback at the smaller tiers) and **Codec2 tiny voice** (8 s ≈ 1.4 KiB) alongside Opus,
-  with measured size and airtime shown before sending, cancel/retry and duty-aware pacing.
+- 🔐 **Encrypted text and channels** over a 240-byte-frame protocol, with ACKs, retries,
+  store-and-forward repeaters and byte-identical golden vectors between Rust and C++ firmware.
+- 🌐 **Public Mesh** — a built-in, clearly-labelled public channel for first contact, plus a
+  confirmed factory reset that wipes identity and stored messages.
+- 🖼️ **Media that fits the channel** — Tiny/Medium/High/Original images (AVIF preferred, WebP
+  fallback) and **Codec2 tiny voice** (8 s ≈ 1.4 KiB), with measured size and estimated airtime shown
+  before sending, cancel/retry and duty-aware pacing.
 - 📡 **Your own infrastructure** — authenticated `OBB/1` backbone relays, multiple backbone links
-  per node, Openflare/WireGuard/Tailscale exposure guidance, and a live control panel.
-- 📱 **Web, desktop and native Android** clients — PWA/Tauri, on-device Rust engine over UniFFI,
-  BLE/USB radios, QR invites, offline help.
-- 📖 **Mesh pages (v0.8)** — signed OMPage sites at `om://` addresses, bridge and device caches for
-  instant offline reads, and CLI validate/pack/publish; production signing uses the local bridge
-  identity.
-- 🧭 **Beginner-first UX with real depth** — guided secure setup, beginner/advanced modes, 20 help
-  topics, legal-maximum region defaults and a warning-gated emergency override.
-- 🤖 **AI-native operations** — 30-tool MCP server over stdio or opt-in HTTP, signed webhook
+  per node, and guidance for Openflare/WireGuard/Tailscale exposure.
+- 📱 **Web/PWA and Android clients** — a browser client, an installable PWA, a Tauri 2 desktop
+  shell in the source tree, and a native Android app with an on-device Rust engine, BLE/USB radios,
+  QR invites and offline help.
+- 📖 **Mesh pages (v0.9)** — signed OMPage sites at `om://` addresses, a catalog, deltas, image
+  blocks, bridge/device/repeater caches, and CLI validate/pack/publish/serve/catalog.
+- 🤖 **AI-native operations** — a 32-tool MCP server over stdio or opt-in HTTP, signed webhook
   gateways, an activity log attributing every write, and OpenAPI 3.1 for everything else.
 
 ### What it looks like
@@ -68,114 +67,138 @@ sharing, media, and an AI-native control plane.
 | --- | --- |
 | ![Backbone with peers, traffic and store-forward](docs/assets/screenshots/backbone.jpg) | ![Image tiers with measured size and cost](docs/assets/screenshots/media-tiers.jpg) |
 
-| Gateways (signed webhooks) | Android app |
-| --- | --- |
-| ![Webhook gateways management](docs/assets/screenshots/gateways.jpg) | ![Android chats and channels](docs/assets/screenshots/android-chats.jpg) |
-
 Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 `pnpm --dir apps/web dev` then visit `http://localhost:5173/?demo=1`.
 
 ---
 
-## Feature status (v1.0.2)
+## What OpenMesh does not do yet
 
-| Area | Status |
-| --- | --- |
-| **OMP/1 protocol** — wire, crypto, announces, managed flooding, dedup | ✅ implemented + byte-identical golden vectors |
-| **Messaging** — direct + group encrypted messages, built-in deliberately-public Public Mesh channel, ACKs, retries | ✅ |
-| **Media** — images (Tiny/Medium/High/Original, AVIF-preferred WebP fallback), Codec2 1.3/3.2 kbps + Opus voice | ✅ measured airtime, cancel/retry |
-| **Position + map** — location sharing, live node map, telemetry | ✅ |
-| **Store-and-forward** — repeaters hold encrypted envelopes for offline peers | ✅ protocol + firmware |
-| **Backbone** — authenticated TCP relay, live panel, installer, multiple links | ✅ OBB/1 + v0.7 links |
-| **Remote operations** — opt-in MCP over HTTP (`/mcp`), HMAC webhook gateways | ✅ read-only MCP default, audited |
-| **Pages (OpenWeb)** — signed OMPage sites, `om://` reader, catalog discovery, deltas, images, bridge/device/repeater cache, CLI pack/publish/serve/catalog | ✅ v0.9; first-load target is a computed estimate, field check pending |
-| **Beginner UX** — guided secure setup, beginner/advanced modes, 20 help topics | ✅ |
-| **AI-native** — 30 MCP tools, activity log, OpenAPI 3.1, agent prompts | ✅ stdio + HTTP |
-| **Android** — on-device Rust engine, BLE/USB, media, QR, notifications | ✅ APK in every release |
-| **Desktop/PWA** — React + MapLibre web client, Tauri 2 shell | ✅ web; Tauri needs system WebView deps |
-| **Firmware** — T1000-E, RAK4631 solar, SenseCAP Solar P1, Heltec Tracker | ✅ source + CI matrix, field QA pending |
-| **Flashers** — browser (WebSerial/UF2) + Linux CLI, per-release UF2/merged images + checksums | ✅ [flashing guide](docs/guides/flashing.md) |
-| **Pages at speed (v0.9)** — block deltas/version manifests, image tiers, public-mesh catalog, repeater cache, Android renderer parity | ✅ v0.9.0; mirroring awaits ADR-0019 sign-off |
-| **v1.0 engineering gates** — composite keys, OBB/2 behind a default-off flag, Android/firmware data safety, identity backup, Playwright e2e, release automation | ✅ v1.0.0; owner field QA / signed-APK keystore / external review pending |
-| **Later: Apps & interop (v1.1), OMP/2, NomadNet bridge** | 🗺️ [roadmap](docs/ROADMAP.md) |
+Read this before relying on it. Each item is deliberate or owner-gated, not a hidden setting.
+The full list with evidence is in [FEATURES.md](docs/FEATURES.md#what-openmesh-does-not-have-yet).
 
-**Verified at this tag:** 628 Rust tests · 569 web tests · 274 Android JVM test methods · 75 firmware host
-cases (4,463 assertions) · 20 help topics · `check_docs`/`check_help`/`check_openapi` green · CI,
-Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
+> **Not there yet:** no external security audit · no cross-session forward secrecy · no dated
+> real-radio field report · no signed-release APK until the owner configures the Android keystore ·
+> OBB/2 is opt-in and off by default pending external review · Android has **no mesh page pipeline**
+> yet (fixtures only) · OpenWeb mirroring is opt-in/off by default with an external review gate (it
+> is **not in v1.0.2**) · no WASM apps, feeds, forms or declarative actions · no iOS · no Play
+> Store/F-Droid listing · no regular-web browsing over LoRa.
+
+Airtime and first-paint figures are **computed estimates** unless explicitly labelled measured.
+There is no account recovery and no cloud backup; your identity seed is the identity.
 
 ---
 
 ## Quick start
 
-### Install a release
+### Try demo mode (no hardware)
 
-```bash
-curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/install.sh | sh
-openmesh-bridge --version
+```sh
+openmesh-bridge --demo          # installed release
+# or from a checkout: cargo run -p openmesh-bridge -- --demo
+# open http://127.0.0.1:8787
 ```
 
-Linux, macOS and Windows builds are attached to every release, together with the web bundle, the
-Android APK and `SHA256SUMS.txt`. See the [install guide](docs/INSTALL.md) for systemd, ports and
-upgrades.
+Demo mode is a seeded virtual mesh: chats, channels, map, nodes, pages and the Help Center, with no
+radio and no access to your hardware. It is safe to click around; nothing it creates is permanent.
+For a pure web demo without a backend:
 
-### From source (5 minutes)
+```sh
+pnpm --dir apps/web install
+pnpm --dir apps/web dev        # http://localhost:5173/?demo=1
+```
 
-```bash
+### Install a release
+
+```sh
+curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/install.sh | sh
+openmesh-bridge --version      # expect v1.0.2
+```
+
+Linux x86_64 and macOS Apple Silicon are supported by the installer; Windows uses the
+`windows-x86_64` release archive. The installer verifies checksums before writing and never
+overwrites your data. Services, ports, upgrades and Docker:
+[install guide](docs/INSTALL.md).
+
+### Run from source (5 minutes)
+
+```sh
 git clone https://github.com/martintondel02/openmesh.git
 cd openmesh
 
-# 1. Protocol tests + 5-node relay/loss/store-forward simulator
-cargo test -p openmesh-core
-cargo run -p openmesh-sim
-
-# 2. Bridge + web client in demo mode (simulated radio, seeded network)
-cargo run -p openmesh-bridge -- --demo          # API at http://127.0.0.1:8787
-pnpm --dir apps/web install
-pnpm --dir apps/web dev                          # http://localhost:5173
-
-# 3. Or let the bridge serve the built UI on http://127.0.0.1:8787
-pnpm --dir apps/web build
-cargo run -p openmesh-bridge -- --demo --serve-web apps/web/dist
-
-# 4. Pure web demo, no backend at all
-pnpm --dir apps/web dev
-#    deep links: /?demo=1&screen=map|nodes|contacts|settings|backbone|agents
+cargo test -p openmesh-core              # protocol tests
+cargo run -p openmesh-sim                # 5-node relay/loss/store-forward simulator
+cargo run -p openmesh-bridge -- --demo   # API + demo UI at http://127.0.0.1:8787
+pnpm --dir apps/web install && pnpm --dir apps/web dev
 ```
 
-Tiny Codec2 voice in a web dev build needs the WASM module: run
-`./scripts/build-voice-wasm.sh` once (it downloads no toolchain beyond the Rust
-`wasm32-unknown-unknown` target). Without it, the UI gracefully disables Tiny/Medium voice and keeps
-Opus.
-
-**Build environment note:** the repository is developed on a Fedora host without a system C
-compiler; `scripts/dev-env.sh` wires `zig` in as `cc` for Rust builds. On a normal machine with
-gcc/clang you can ignore it. Rust 1.85+, Node 22+ and pnpm are required; Android needs the SDK/NDK
+Tiny Codec2 voice in a web dev build needs `./scripts/build-voice-wasm.sh` once; without it the UI
+disables those tiers and keeps Opus. Build environment note: the repo is developed on a Fedora host
+without a system C compiler, where `./scripts/dev-env.sh` wires in `zig cc`; it is a no-op on a
+normal gcc/clang machine. Rust 1.85+, Node 22+ and pnpm are required; Android needs the SDK/NDK
 (see [apps/android/README.md](apps/android/README.md)).
 
-### Flash the firmware
+### Flash a radio
 
-Every release carries ready-to-flash images for the four reference boards — you do not need to
-build anything. The full walkthrough (bootloader entry per board, browser vs CLI, first-boot
-checks, recovery and integrity) is the **[firmware flashing guide](docs/guides/flashing.md)**.
+The v1.0.2 release carries ready-to-flash images for the four reference boards — no build required. The
+full walkthrough (bootloader entry per board, browser vs CLI, first boot, recovery and integrity)
+is the **[flashing guide](docs/guides/flashing.md)**.
 
-```bash
-# easiest, from this checkout: serve the static browser flasher
-cd apps/flasher && python3 -m http.server 8000   # http://localhost:8000
+```sh
+# browser flasher (Chromium/Edge for WebSerial on the ESP32 board)
+cd apps/flasher && python3 -m http.server 8000     # http://localhost:8000
 
-# or the Linux CLI (resolves the latest release, verifies SHA-256, flashes every board)
+# Linux CLI: resolves the latest release, verifies SHA-256, flashes every board
 tools/flash/openmesh-flash --list
 tools/flash/openmesh-flash --board t1000e
 tools/flash/openmesh-flash --board heltec_tracker --port /dev/ttyACM0
-
-# or build from source and package the same UF2 / merged ESP32 image
-python3 -m pip install -U platformio
-pio run -d firmware -e t1000e
-bash firmware/ci/package_images.sh t1000e firmware/.pio/build/t1000e dist
 ```
 
-Board-by-board bootloader steps, artefact names, first-boot light patterns and the raw
-`nrfutil`/`esptool` commands: [flashing guide](docs/guides/flashing.md) and
-[hardware reference](docs/hardware/boards.md).
+Connect the antenna **before** transmitting, use a USB **data** cable, and do not unplug during a
+UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
+
+---
+
+## Feature status (v1.0.2)
+
+| Area | Status | Where the detail lives |
+| --- | --- | --- |
+| **Install & flashing** | ✅ v1.0.2 — installer, four board images, browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
+| **Messaging & channels** | ✅ direct + group messages, ACKs/retries, Public Mesh, invites, composite keys | [User guide §5](docs/guides/user-guide.md#5-messaging-and-channels) · [help](content/help/messaging.md) |
+| **Media & tiny voice** | ✅ image tiers, Codec2 1.3/3.2 kbps + Opus, airtime preview, cancel/retry | [Media tiers](docs/design/media-tiers.md) · [FEATURES §3](docs/FEATURES.md#3-media-and-tiny-voice) |
+| **Position & map** | ✅ sharing, live node map, telemetry, offline basemap fallback | [Map help](content/help/map-and-position.md) · [FEATURES §4](docs/FEATURES.md#4-position-and-map) |
+| **Store-and-forward** | ✅ repeaters hold encrypted envelopes (72 h default), bounded queue | [Messaging help](content/help/messaging.md) · [PROTOCOL](docs/architecture/PROTOCOL.md) |
+| **Backbone** | ✅ OBB/1 + multiple links; 🟡 OBB/2 opt-in, default `v1`, unreviewed | [Backbone guide](docs/operations/backbone-deployment.md) · [FEATURES §6](docs/FEATURES.md#6-backbone-obb1-and-opt-in-obb2) |
+| **OpenWeb pages** | ✅ pages/catalog/deltas/image blocks/repeater cache; 🟡 mirroring on `main`, off by default, not in v1.0.2 | [Pages guide](docs/guides/pages.md) · [FEATURES §7](docs/FEATURES.md#7-openweb-pages-catalog-deltas-and-images) |
+| **AI & MCP** | ✅ 32 tools over stdio; 🟡 HTTP transport and gateways opt-in, read-only default | [MCP reference](docs/agents/mcp.md) · [FEATURES §8](docs/FEATURES.md#8-ai-agents-and-mcp) |
+| **Android** | ✅ standalone debug/unsigned APK; 🔒 verified signed release owner-gated; 🗺️ no mesh page pipeline | [apps/android/README.md](apps/android/README.md) · [FEATURES §9](docs/FEATURES.md#9-android) |
+| **Desktop & PWA** | ✅ web/PWA bundle; Tauri 2 shell source-only (needs WebView deps) | [FEATURES §10](docs/FEATURES.md#10-desktop-and-pwa) |
+| **Identity & backup** | ✅ OMBK1 export/restore; 🧪 format/crypto not externally reviewed | [Backup contract](docs/design/identity-backup.md) · [FEATURES §11](docs/FEATURES.md#11-identity-and-backup) |
+| **Security & regulatory** | ✅ encryption + legal maxima; 🧪 no audit, no forward secrecy; 🔒 field QA/review | [Security model](docs/architecture/ARCHITECTURE.md#6-security-model) · [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits) |
+
+**Verified at this tag:** 683 Rust tests · 607 web tests · 274 Android JVM test methods · 75 firmware host cases (4,463 assertions) · 20 help topics · 32 MCP tools · `check_docs`/`check_help`/`check_versions`/`check_openapi` green · CI, Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
+
+**Android (sideload):** install the debug APK from the release with
+`adb install openmesh-v1.0.2-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
+A signed release APK is owner-gated on the Android keystore; the app has no mesh page pipeline yet
+(bundled fixtures only). Details: [apps/android/README.md](apps/android/README.md) ·
+[FEATURES §9](docs/FEATURES.md#9-android).
+
+---
+
+## Hardware
+
+| Board | Radio | GPS | Best role |
+| --- | --- | --- | --- |
+| Seeed SenseCAP T1000-E | LR1110 | ✅ | pocket tracker / client |
+| RAK WisBlock solar node (RAK4631) | SX1262 | — | solar repeater |
+| Seeed SenseCAP Solar Node P1 | SX1262 | ✅ | solar repeater / gateway |
+| Heltec Wireless Tracker | SX1262 | ✅ | tracker / screen node / Wi-Fi gateway |
+
+Pin maps, power budgets and board caveats: [docs/hardware/boards.md](docs/hardware/boards.md).
+Step-by-step flashing: [flashing guide](docs/guides/flashing.md). Hardware field validation is the
+gate for calling a release "recommended for real use" — see the
+[field QA plan](docs/operations/field-qa.md) and [roadmap](docs/ROADMAP.md).
 
 ---
 
@@ -200,133 +223,16 @@ flowchart LR
   Agents["MCP clients / AI agents"] -->|stdio or opt-in HTTP| Bridge
 ```
 
-- **`openmesh-core`** is a deterministic, IO-free OMP/1 engine: one implementation drives the
-  bridge, simulator, tests and (via UniFFI) the phone.
-- **`openmesh-bridge`** is the local daemon: transports (sim, UDP LAN, TCP, serial), redb storage,
+- **`openmesh-core`** — deterministic, IO-free OMP/1 engine: one implementation drives the bridge,
+  simulator, tests and (via UniFFI) the phone.
+- **`openmesh-bridge`** — local daemon: transports (sim, UDP LAN, TCP, serial), redb storage,
   WebSocket/REST API, attachments, MCP, help/setup APIs, backbone and gateways.
-- **Transports are interchangeable.** The same OMP frames flow over LoRa radios, UDP/LAN,
-  serial/BLE/USB companion links, and authenticated `OBB/1` backbone TCP — with dedup and TTLs
-  making multi-path safe.
+- **Transports are interchangeable.** The same OMP frames flow over LoRa, UDP/LAN, serial/BLE/USB
+  and authenticated `OBB/1` TCP, with dedup and TTLs making multi-path safe.
 - **Relays are dumb and untrusted.** Repeaters and backbones forward/store ciphertext and routing
   metadata only; they never hold message keys.
-- **Clients are the product.** The web/PWA, desktop shell and Android app share the same protocol,
-  presets, help corpus and design language.
-
----
-
-## Highlights
-
-### Media that fits the airtime (v0.6)
-
-Airtime is the product constraint. Every send shows the **actual bytes, estimated airtime and % of
-the hourly duty budget**, and the app suggests the largest tier that fits the active radio profile.
-
-| Tier | Images | Voice | 8 s voice |
-| --- | --- | --- | --- |
-| **Tiny** | 256 px, AVIF preferred (WebP fallback) | **Codec2 1.3 kbps** | ≈ **1.4 KiB** (≈ 7 s airtime at `MEDIUM_FAST`) |
-| **Medium** | 512 px, AVIF preferred (WebP fallback) | **Codec2 3.2 kbps** | ≈ 3.2 KiB |
-| **High** | 1024 px, AVIF preferred (WebP fallback) | **Opus 12 kbps** (Android may use AAC/MP4) | ≈ 12 KiB |
-| **Original** | untouched | — | confirmation-gated; disabled on `LONG_*` |
-
-Codec2 is pure Rust (`codec2` crate, LGPL-2.1/MIT): the same code runs in the browser through a
-small WASM module, in the Android engine via UniFFI, and in Rust tests/CLI — no C toolchain or NDK
-codec build. Tiny voice makes voice practical even on `LONG_SLOW`. No protocol change: resources
-already carry MIME + bytes.
-
-[Media tiers contract](docs/design/media-tiers.md) · [help: images and voice notes](content/help/media.md) ·
-[PROTOCOL §9.4](docs/architecture/PROTOCOL.md)
-
-### Legal radio defaults, honest overrides (v0.5)
-
-Defaults are the **legal maxima** for the selected region (EU868 27 dBm EIRP / 10 % duty / 250 kHz,
-with EU433, US915, AU915, IN865, KR920 and AS923 supported). Profiles wider than a region's legal
-bandwidth are rejected with a visible fallback.
-
-For genuine emergencies there is an advanced, off-by-default **regulatory override** for duty cycle,
-TX power and frequency: full warning, typed confirmation, persistent banner, activity-log entry and
-one tap to disable. Hardware PA caps still apply. Lowering power/duty never needs it.
-
-> **Not legal advice.** Region values are ceilings; antenna gain counts and rules vary by country.
-> Verify with your regulator (Nkom in Norway) before deploying. See
-> [regulatory and emergency guide](docs/guides/regulatory-and-emergency.md) and
-> [ADR 0011](docs/adr/0011-regulatory-override.md).
-
-### Backbones: one relay, many meshes (v0.2 → v0.7)
-
-A bridge can run an always-on **`OBB/1` backbone**: an authenticated TCP relay with a live control
-panel that stitches distant meshes together. A node can also join **several backbones at once** for
-redundancy or separate communities; `(src, seq)` dedup keeps loops safe and each link has its own
-status/backoff.
-
-```bash
-openmesh-bridge backbone --data-dir ~/.openmesh   # first run prints token, firewall and systemd steps
-openmesh-bridge join 'openmesh://backbone?host=mesh.example.org&port=9443&token=…&node=…'
-openmesh-bridge install-service --backbone         # keep it running across reboots
-```
-
-OMP frames stay **end-to-end encrypted**; the backbone relays ciphertext and routing metadata only.
-Transport access uses a shared secret, and exposure guidance covers **Openflare** (outbound-only
-tunnel), WireGuard/Tailscale and Caddy TLS. See [exposing your backbone](docs/guides/backbone-exposure.md),
-[deployment and operations](docs/operations/backbone-deployment.md) and
-[BACKBONE.md](docs/architecture/BACKBONE.md).
-
-### Android in your pocket (v0.4)
-
-A **standalone client**: the Rust engine runs on the phone, the radio is a connected pipe over BLE or
-USB, and a foreground service keeps the mesh alive. Same onboarding, modes, help corpus, media
-pipeline and secure presets as the web client.
-
-```bash
-# use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v1.0.2-android-debug.apk
-# open the app → onboarding → pair your radio (BLE or USB) → send a message
-```
-
-Sideload only for now (no Play Store/F-Droid listing yet). Build/signing notes:
-[apps/android/README.md](apps/android/README.md).
-
-### Remote operations and AI agents (v0.3 → v0.7)
-
-The bridge is designed to be operated by humans **and** agents, safely:
-
-- **MCP server** with 30 typed tools (`openmesh-bridge mcp` over stdio; opt-in HTTP at `/mcp` with
-  bearer auth, **read-only scope by default**, sessions/SSE, rate limits and audited writes),
-  including `openmesh_pages_get`, `openmesh_pages_cache` and confirm-gated `openmesh_pages_publish`.
-- **Signed webhook gateways** in both directions: outbound HMAC-SHA256 `POST`s with channel filters,
-  retries and delivery status; inbound `POST /api/gateways/{id}/inbound` injects a text message into
-  a configured channel. Secrets are env-var names only — never stored, logged or returned. Adapter
-  recipes for Matrix, SMS providers, email forwarders and satellite messengers.
-- **Activity log** attributes every write to `user`, `web`, `cli`, `agent:<name>` or
-  `gateway:<id>`; **OpenAPI 3.1** documents every REST route and is checked in CI.
-- **Beginner and advanced modes** with a shared 20-topic **help corpus** powering the Help Center,
-  `openmesh_help` and the docs.
-
-```bash
-openmesh-bridge mcp                                  # stdio MCP server
-openmesh-cli agent config --client claude            # paste-ready client config
-openmesh-cli agent config --transport http --url http://127.0.0.1:8787/mcp
-openmesh-cli agent prompt --tier beginner            # live-state system prompt
-openmesh-cli agent activity --limit 20               # what did the agent do?
-```
-
-[Remote operations guide](docs/guides/remote-operations.md) ·
-[help: gateways and remote agents](content/help/gateways-and-remote-agents.md) ·
-[MCP reference](docs/agents/mcp.md) · [ADR 0012](docs/adr/0012-remote-mcp-and-gateways.md)
-
----
-
-## Hardware
-
-| Board | Radio | GPS | Best role |
-| --- | --- | --- | --- |
-| Seeed SenseCAP T1000-E | LR1110 | ✅ | pocket tracker / client |
-| RAK WisBlock solar node (RAK4631) | SX1262 | — | solar repeater |
-| Seeed SenseCAP Solar Node P1 | SX1262 | ✅ | solar repeater / gateway |
-| Heltec Wireless Tracker | SX1262 | ✅ | tracker / screen node / WiFi gateway |
-
-Pin maps, power budgets and board caveats: [docs/hardware/boards.md](docs/hardware/boards.md).
-Step-by-step flashing (browser, Linux CLI, manual UF2, first boot): [flashing guide](docs/guides/flashing.md). Hardware field validation is the gate for
-calling a release "recommended for real use" — see the [roadmap](docs/ROADMAP.md).
+- **Clients are the product.** Web/PWA, desktop shell and Android share the protocol, presets, help
+  corpus and design language.
 
 ---
 
@@ -334,21 +240,21 @@ calling a release "recommended for real use" — see the [roadmap](docs/ROADMAP.
 
 | Start here | Deep dives |
 | --- | --- |
-| [Quick start (10 min)](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) | [Architecture](docs/architecture/ARCHITECTURE.md) · [OMP/1 protocol](docs/architecture/PROTOCOL.md) |
-| [Help corpus](content/help/) · [FAQ](docs/guides/faq.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Glossary](docs/glossary.md) | [WebSocket + REST API](docs/architecture/WEBSOCKET-API.md) · [OpenAPI 3.1](docs/api/openapi.json) |
-| [Firmware flashing guide](docs/guides/flashing.md) | [Hardware reference](docs/hardware/boards.md) · [status indicators](docs/design/indicators.md) |
-| [Backbone (OBB/1)](docs/architecture/BACKBONE.md) · [deployment & sizing](docs/operations/backbone-deployment.md) | [Media tiers](docs/design/media-tiers.md) · [remote operations](docs/design/remote-operations.md) · [regulatory design](docs/design/regulatory-and-regions.md) |
-| [AI agents (MCP)](docs/agents/mcp.md) · [agent prompts](docs/agents/prompts.md) | [Media tiers](docs/design/media-tiers.md) · [remote operations](docs/design/remote-operations.md) · [regulatory design](docs/design/regulatory-and-regions.md) |
-| [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) | [ADRs](docs/adr/) · [research](docs/research/) · [roadmap](docs/ROADMAP.md) · [changelog](CHANGELOG.md) |
+| [What OpenMesh can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) | [Architecture](docs/architecture/ARCHITECTURE.md) · [OMP/1 protocol](docs/architecture/PROTOCOL.md) |
+| [Quick start (10 min)](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) | [WebSocket + REST API](docs/architecture/WEBSOCKET-API.md) · [OpenAPI 3.1](docs/api/openapi.json) |
+| [Help corpus](content/help/index.json) · [FAQ](docs/guides/faq.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Glossary](docs/glossary.md) | [Backbone (OBB/1)](docs/architecture/BACKBONE.md) · [deployment](docs/operations/backbone-deployment.md) |
+| [Firmware flashing](docs/guides/flashing.md) · [Hardware](docs/hardware/boards.md) · [Indicators](docs/design/indicators.md) | [Pages guide](docs/guides/pages.md) · [media tiers](docs/design/media-tiers.md) · [remote operations](docs/guides/remote-operations.md) |
+| [AI agents (MCP)](docs/agents/mcp.md) · [agent prompts](docs/agents/prompts.md) | [ADRs](docs/adr/) · [research](docs/research/) · [roadmap](docs/ROADMAP.md) · [changelog](CHANGELOG.md) |
+| [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) | [Field QA plan](docs/operations/field-qa.md) · [security review packet](docs/operations/security-review-packet.md) · [release runbook](docs/operations/release.md) |
 
 ---
 
 ## Security and privacy
 
-OpenMesh is **alpha software and has not been audited**. The protocol provides end-to-end
-encryption for messages and attachments and signature authentication for group messages, but
-v1 has **no forward secrecy and no traffic-analysis resistance**. Do not use it as your only
-lifeline.
+OpenMesh is **engineering-complete at v1.0.2 and has not been externally audited**. The protocol
+provides end-to-end encryption for messages and attachments and signature authentication for group
+messages, but v1 has **no cross-session forward secrecy and no traffic-analysis resistance**. Do not
+use it as your only lifeline. The full limitations are in [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits).
 
 - Relays and backbones see **ciphertext and routing metadata**, never message keys. Message bodies,
   tokens, PSKs and identity seeds are never logged.
@@ -358,7 +264,8 @@ lifeline.
 - Radio defaults are legal maxima, not permission: **verify your local rules** (no blanket "wartime"
   waiver exists), and hardware PA caps remain absolute.
 - Threat model: [ARCHITECTURE.md §Security](docs/architecture/ARCHITECTURE.md#6-security-model) ·
-  reporting vulnerabilities: [SECURITY.md](SECURITY.md).
+  reporting vulnerabilities: [SECURITY.md](SECURITY.md) · review scope:
+  [security review packet](docs/operations/security-review-packet.md).
 
 ## How this project is built
 

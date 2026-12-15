@@ -1,7 +1,8 @@
 # FAQ
 
-Long-form answers to the questions that come up most often. For one-line definitions see the
-[glossary](../glossary.md); for the in-app version see [help FAQ](../../content/help/faq.md).
+Long-form answers to the questions that come up most often. For a task-by-task path start with
+the [user guide](user-guide.md); for one-line definitions see the [glossary](../glossary.md); for
+the in-app version see [help FAQ](../../content/help/faq.md).
 
 ## Product and scope
 
@@ -28,10 +29,11 @@ backbone.
 
 ### Is there a mobile app?
 
-The v0.3.0 web client is a PWA and works in a mobile browser against a bridge on the same device
-or network. The Android Compose app is a scaffold (M2 is the GA milestone); Tauri packaging exists
-for desktop and needs system WebView deps. Check the [roadmap](../ROADMAP.md) before planning on a
-store app.
+The web client is a PWA and works in a mobile browser against a bridge on the same device or
+network. Android is a standalone client (Rust engine on the phone, BLE/USB companion) shipped as a
+debug APK; a signed release APK and a Play/F-Droid listing are owner gates. A Tauri 2 desktop shell
+exists in the source tree and needs system WebView deps. Check the [roadmap](../ROADMAP.md) before
+planning on a store app.
 
 ### Is it free? Can I self-host?
 
@@ -61,8 +63,8 @@ must re-add you. See [security help](../../content/help/security.md).
 No. Message bodies, attachments and positions are end-to-end encrypted; relays forward ciphertext
 and see metadata (node ids, sizes, timing, topology). A malicious relay can drop, delay or replay
 traffic, and can read messages **from nodes that trust it as their own bridge**, which is why you
-run your own bridge or trust the operator. Transport between mesh and backbone is plaintext OBB/1
-in v0.3.0 unless wrapped in WireGuard/TLS.
+run your own bridge or trust the operator. OBB/1 authenticates peers but its transport is plaintext
+unless wrapped in WireGuard/TLS; OBB/2 is opt-in, off by default and not externally reviewed.
 
 ### Is the radio traffic encrypted?
 
@@ -86,10 +88,10 @@ is no in-place rekey.
 
 ### Is there forward secrecy?
 
-Not for static-DH direct messages in v0.3.0: a stolen identity seed can decrypt previously
-captured direct messages. Channel security relies on the shared key. OMP/2 ratchets are on the
-roadmap ([M3](../ROADMAP.md)); re-create channels after membership changes if you need a clean
-break.
+Not across sessions in OMP/1: a stolen identity seed can decrypt previously captured direct
+messages. Channel security relies on the shared key. OMP/2 ratchets are on the roadmap
+([M3](../ROADMAP.md)); per-session forward secrecy exists only in the opt-in OBB/2 backbone
+transport. Re-create channels after membership changes if you need a clean break.
 
 ### What does the AI agent see? Can it leak my data?
 
@@ -133,8 +135,8 @@ This is normal; "last seen" tells you how stale it is.
 
 ### Can I use two bridges with the same identity (multi-device sync)?
 
-Not safely in v0.3.0. Each bridge should have its own identity; copying `identity.key` to two
-running bridges causes sequence/dedup conflicts. Use channels to share conversations across
+Not safely. Each bridge should have its own identity; copying `identity.key` to two running
+bridges causes sequence/dedup conflicts. Use channels to share conversations across
 devices until multi-device sync lands, and do not run two bridges on the same data dir.
 
 ## Agents and API

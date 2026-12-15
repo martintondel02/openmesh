@@ -311,6 +311,11 @@ asset-entry = { block: bstr .size 32, mime: tstr, size: uint }
   `size` MUST be non-zero and within the limits in §4.2, and an `image` block may reference only
   an entry with an image MIME. v0.8 manifests carry `assets: []` and need no migration; verifiers
   keep accepting them.
+* ADR-0019 adds **one optional, additive key** for URL-mirrored sites, `mirror`, encoded after
+  `assets`: signed provenance naming the mirror operator, sanitizer profile and per-page source
+  URL, covered by the existing signature. It is absent for authored/v0.8 manifests, which stay
+  byte-identical; the v1 contract above is otherwise unchanged. Contract:
+  [pages-mirroring.md §5](pages-mirroring.md#5-signing-manifest-provenance-and-no-impersonation).
 * The manifest envelope is the block that carries the site's version; its own transport id is
   `SHA-256(envelope bytes)`, but clients address it by site key ("root request", §6.3).
 
@@ -722,7 +727,7 @@ v0.8: repeater caching is v0.9, and flash wear needs hardware data before a numb
 | Deferred item | Milestone | What must be decided then |
 | --- | --- | --- |
 | Repeater / room-server page cache (opt-in, quotas, LRU, wear levelling) | v0.9 | per-board-class quotas from flash-write data; opt-in per site; size telemetry |
-| Block-level deltas and version manifests (typical update 100–800 B) | v0.9 | delta encoding, request/version protocol, stale-block GC — contract: [pages-deltas.md](pages-deltas.md) (v0.9) |
+| Block-level deltas and version manifests (typical update: 100–800 B changed content, ≈1 KiB signed envelope) | v0.9 | delta encoding, request/version protocol, stale-block GC — contract: [pages-deltas.md](pages-deltas.md) (v0.9) |
 | Site catalog / announce and discovery (so an address is not the only entry point) | v0.9 | [catalog/announce contract](pages-catalog.md): core format + fixture landed; bridge store/REST/WS, CLI and web discovery UI follow in the same milestone; entries are unverified hints, the signed manifest stays the only provenance |
 | Android Compose renderer parity against the same fixtures | v0.9 | UniFFI surface for pages, fixture replay in the JVM suite |
 | Image tiers inside bundles and profile-aware "load images" | v0.9 (this slice) | image block fetch UX, size/tier table reuse, per-image airtime labels — implemented as the v0.9 image policy, `image-site` fixture and `/block/:id` read |
@@ -871,7 +876,7 @@ The owner signed off on all ten items; these are now decisions recorded in
 | Page airtime table (§6.4) and bundle/delta numbers | Computed with `openmesh-cli airtime` (`util::lora_airtime_ms`, `frames = ceil(bytes/180)+4`, [`main.rs:507-570`](../../crates/openmesh-cli/src/main.rs)); conservative upper bounds |
 | 100 KiB HTML page ≈ 5 min 50 s airtime / ≈ 58 min at 10 % | Computed from the same calculator (573 frames × 611 ms) |
 | 8 KiB site as 5 block resources ≈ 40.3 s vs 30.6 s single blob | Computed (46 chunks + 5 manifests + ~15 ACKs = 66 frames) |
-| Site bundle 8–16 KiB, update 100–800 B, index ≤ 2 KiB, cached nav 0 airtime | [ROADMAP §4.3](../ROADMAP.md#43-targets-measured-not-promised) |
+| Site bundle 8–16 KiB, update 100–800 B content (≈1 KiB envelope), index ≤ 2 KiB, cached nav 0 airtime | [ROADMAP §4.3](../ROADMAP.md#43-targets-measured-not-promised) |
 | 32-byte key = 64 hex chars; 16-byte fingerprint = 32 hex chars | Computed (4 bits per hex character) |
 | Bridge attachment cap 32 MiB; `att_` + 12 hex ids; MIME token rules; non-inline SVG | [`attachments.rs:15`](../../crates/openmesh-bridge/src/attachments.rs), [:60-103](../../crates/openmesh-bridge/src/attachments.rs), [:179](../../crates/openmesh-bridge/src/attachments.rs) |
 | 72-byte public identity / Ed25519 + X25519 | [`crypto.rs:75-82`](../../crates/openmesh-core/src/crypto.rs), [glossary](../glossary.md) |

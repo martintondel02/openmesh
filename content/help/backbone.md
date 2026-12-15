@@ -17,8 +17,10 @@ comfortable with a terminal, firewalls and systemd.
 * **Control panel** — the bridge serves the web UI at `/backbone` on loopback
   (`http://127.0.0.1:8787/backbone`), with live stats, peers, config, token rotation and setup/QR.
 * **Security posture** — OMP payloads are end-to-end encrypted; the backbone relays ciphertext and
-  metadata. OBB/1 itself is plaintext in v0.3.0: put WireGuard/Tailscale or a TLS wrapper in front
-  for hostile networks.
+  metadata. OBB/1 authenticates peers but its TCP stream is plaintext: put WireGuard/Tailscale or a
+  TLS wrapper in front for hostile networks. OBB/2 adds mutual authentication and encrypted,
+  replay-checked records, but it is opt-in, off by default, not externally reviewed, and not a
+  substitute for a VPN until that review completes.
 
 ## Why it matters
 
@@ -88,14 +90,16 @@ with `systemctl --user cat openmesh-backbone.service`.
 | `--backbone-token TOKEN` / `--backbone-token-file PATH` | pre-provision the OBB/1 secret (additive, optional) |
 | `--open` | disable OBB peer auth (trusted LAN/VPN only; red warning) |
 | `--max-peers N`, `--allowlist ID,ID` | peer cap and node-id allowlist |
+| `--protocol v1\|v2\|auto` | OBB wire revision; default `v1`. `v2`/`auto` are experimental and need the external review |
 | `--name NAME`, `--public-host HOST` | display name and connection-string host |
 | `--no-store-forward` | disable relay store-and-forward |
 | `--print-setup` | print the onboarding payload and exit |
 
 ### Configuration
 
-`<data-dir>/backbone.json` (0600) holds `enabled`, `bind`, `port`, `auth`, `token`, `max_peers`,
-`allowlist`, `store_forward`, `name`, `public_host`, `ping_interval_s`, `stats_push_s`. Listener
+`<data-dir>/backbone.json` (0600) holds `enabled`, `bind`, `port`, `protocol`, `auth`, `token`,
+`max_peers`, `allowlist`, `store_forward`, `name`, `public_host`, `ping_interval_s`,
+`stats_push_s`. Listener
 settings apply live; changing auth/token/allowlist disconnects peers that no longer authenticate.
 The panel edits the same file through `POST /api/backbone/config`.
 
@@ -108,9 +112,10 @@ disconnect <node_id>`.
 
 ### Security and operations
 
-* **Transport** — OBB/1 has no native TLS in v0.3.0. Use WireGuard or Tailscale (recommended), or
-  terminate TLS with nginx `stream` + `stunnel` on each peer. SSH tunnels are fine for a single
-  gateway but not for a mesh.
+* **Transport** — OBB/1 has no native TLS. Use WireGuard or Tailscale (recommended), or terminate
+  TLS with nginx `stream` + `stunnel` on each peer. SSH tunnels are fine for a single gateway but
+  not for a mesh. OBB/2 (`--protocol v2`) encrypts the session but is still unreviewed; `auto` is a
+  migration mode and an active attacker can force it down to OBB/1.
 * **Token rotation** — panel → Rotate token, or `openmesh-cli backbone rotate-token`. The new token
   is shown once; stale peers are disconnected. Rotate on member departure or suspected leak.
 * **Threat model** — token auth prevents unauthorised frame injection; payloads are E2E encrypted;

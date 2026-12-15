@@ -1,6 +1,7 @@
 //! OMPage v1: signed, content-addressed declarative pages carried as attachment resources.
 //!
-//! The normative contract is `docs/design/pages.md` (v0.8) and ADR-0013. This module is IO-free
+//! The normative contracts are `docs/design/pages.md` (v0.8), the optional mirror provenance in
+//! `docs/design/pages-mirroring.md` §5 (ADR-0019), and ADR-0013. This module is IO-free
 //! and deliberately independent of the radio layer and of the OMP/1 wire format: a page document
 //! or a site manifest is an opaque payload on the existing attachment resource path, distinguished
 //! only by its MIME type ([`MIME_PAGE_CBOR`] and friends). Nothing in this module inspects a frame,
@@ -17,6 +18,11 @@
 //! * A site is a full 32-byte Ed25519 public key ([`SiteKey`], 64 lowercase hex characters in
 //!   `om://` addresses) plus a signed manifest ([`ManifestBody`]) binding page paths to block ids
 //!   and a monotonic version. The signature domain is [`MANIFEST_SIGNING_DOMAIN`].
+//! * ADR-0019 adds one optional, additive manifest-body key, `mirror`, after `assets`: the signed
+//!   [`MirrorMetadata`] map naming the operator, sanitizer profile and per-page source URL of a
+//!   URL-mirrored site. Authored and v0.8 manifests leave it absent and stay byte-identical; the
+//!   key is covered by the existing [`MANIFEST_SIGNING_DOMAIN`] signature and introduces no new
+//!   domain, wire object or block type. Contract: `docs/design/pages-mirroring.md` §5.
 //!
 //! # Validation split
 //!
@@ -126,6 +132,14 @@ pub mod limits {
     /// component. The bridge's per-site quota (1 MiB by default, pages.md §8.3) bounds the stored
     /// site separately.
     pub const MAX_ASSET_TOTAL_BYTES: usize = MAX_ASSETS_PER_SITE * MAX_IMAGE_ASSET_BYTES;
+    /// Maximum characters in a mirror `operator` label (pages-mirroring.md §5.1).
+    pub const MAX_MIRROR_OPERATOR_CHARS: usize = 64;
+    /// Maximum characters in a mirror `sanitizer` profile id (pages-mirroring.md §5.1).
+    pub const MAX_MIRROR_SANITIZER_CHARS: usize = 32;
+    /// Maximum byte length of one mirror `source_url` (pages-mirroring.md §5.1).
+    pub const MAX_MIRROR_SOURCE_URL_BYTES: usize = 256;
+    /// Maximum canonical-CBOR bytes of the whole `mirror` map (pages-mirroring.md §5.1).
+    pub const MAX_MIRROR_MAP_BYTES: usize = 1_024;
     /// Target size of a page document; a packer warning threshold, not a hard cap.
     pub const PAGE_TARGET_BYTES: usize = 2_048;
     /// Target size of a manifest envelope; a packer warning threshold, not a hard cap.
@@ -1317,6 +1331,213 @@ pub struct AssetEntry {
     pub size: u32,
 }
 
+/// One page's provenance in a mirror manifest (ADR-0019, pages-mirroring.md §5.1).
+///
+/// `path` identifies the corresponding [`PageEntry`]; `source_url` is the canonical HTTPS URL the
+/// mirror copied. The URL is public signed provenance, not a clickable link in the rendered page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorPage {
+    /// The manifest page path this provenance belongs to.
+    pub path: PagePath,
+    /// Canonical HTTPS source URL, validated by [`validate_mirror_source_url`].
+    pub source_url: String,
+}
+
+/// The optional signed provenance map of a mirrored site (ADR-0019, pages-mirroring.md §5.1).
+///
+/// It is encoded as the additive manifest-body key `mirror`, after `assets`, and is covered by the
+/// body hash and therefore by the existing manifest signature. A manifest without the key is
+/// byte-identical to v0.8. `operator` is the display label of the mirroring bridge, `sanitizer` is
+/// the sanitizer profile id, and `pages` carries exactly one [`MirrorPage`] per manifest page
+/// entry, sorted by path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorMetadata {
+    /// Operator display label, 1–64 characters.
+    pub operator: String,
+    /// Sanitizer profile id, 1–32 characters (v0.9: `omp-mirror-html/1`).
+    pub sanitizer: String,
+    /// Per-page provenance: exactly one entry per manifest page, sorted by path.
+    pub pages: Vec<MirrorPage>,
+}
+
+impl MirrorMetadata {
+    /// Validate this provenance map against the manifest's page entries.
+    ///
+    /// Enforces pages-mirroring.md §5.1: bounded, text-safe `operator` and `sanitizer` labels;
+    /// exactly one [`MirrorPage`] per manifest page path; no duplicates; sorted UTF-8 path order;
+    /// a syntactically valid HTTPS `source_url`; and an encoded `mirror` map of at most
+    /// [`limits::MAX_MIRROR_MAP_BYTES`]. [`ManifestBody::validate`] calls this on both the signing
+    /// and verification paths.
+    pub fn validate(&self, pages: &[PageEntry]) -> Result<()> {
+        if self.operator.is_empty() {
+            return Err(Error::Malformed("mirror operator label is empty"));
+        }
+        if self.sanitizer.is_empty() {
+            return Err(Error::Malformed("mirror sanitizer profile is empty"));
+        }
+        check_text(&self.operator, limits::MAX_MIRROR_OPERATOR_CHARS)?;
+        check_text(&self.sanitizer, limits::MAX_MIRROR_SANITIZER_CHARS)?;
+
+        let mut previous: Option<&str> = None;
+        for mirror_page in &self.pages {
+            // The signed map is not re-sorted by a verifier: the packer must emit paths in
+            // ascending UTF-8 byte order (PagePath is ASCII, so string order is byte order).
+            if let Some(previous) = previous {
+                if mirror_page.path.as_str() <= previous {
+                    return Err(Error::Malformed(
+                        "mirror pages are not sorted by path or contain a duplicate",
+                    ));
+                }
+            }
+            previous = Some(mirror_page.path.as_str());
+            if !pages.iter().any(|page| page.path == mirror_page.path) {
+                return Err(Error::Malformed(
+                    "mirror page path is not in the manifest page list",
+                ));
+            }
+            validate_mirror_source_url(&mirror_page.source_url)?;
+        }
+        if self.pages.len() != pages.len() {
+            return Err(Error::Malformed(
+                "mirror pages do not cover the manifest page list exactly",
+            ));
+        }
+        let encoded = cbor_bytes(self);
+        if encoded.len() > limits::MAX_MIRROR_MAP_BYTES {
+            return Err(Error::PayloadTooLarge {
+                size: encoded.len(),
+                max: limits::MAX_MIRROR_MAP_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    /// The validated source URL for `path`, if this map covers that page.
+    pub fn source_url(&self, path: &PagePath) -> Option<&str> {
+        self.pages
+            .iter()
+            .find(|entry| &entry.path == path)
+            .map(|entry| entry.source_url.as_str())
+    }
+}
+
+/// Validate one mirror source URL for signed provenance (ADR-0019, pages-mirroring.md §5.1).
+///
+/// Accepts exactly `https://<host>[:443][/path]`: a lowercase ASCII host, an optional explicit
+/// port 443, no userinfo/credentials, no query and no fragment, at most
+/// [`limits::MAX_MIRROR_SOURCE_URL_BYTES`] bytes and no control, bidi, whitespace or non-ASCII
+/// characters. The URL is provenance only; allowlist matching, DNS resolution and private-address
+/// rejection are fetch-time policy (pages-mirroring.md §3.2), not part of this IO-free check.
+pub fn validate_mirror_source_url(url: &str) -> Result<()> {
+    if url.len() > limits::MAX_MIRROR_SOURCE_URL_BYTES {
+        return Err(Error::Malformed(
+            "mirror source URL is longer than 256 bytes",
+        ));
+    }
+    check_text_safety(url)?;
+    if !url.is_ascii() {
+        return Err(Error::Malformed("mirror source URL must be ASCII"));
+    }
+    if url.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(Error::Malformed("mirror source URL contains whitespace"));
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(Error::Malformed("mirror source URL must use https"));
+    };
+    if rest.contains('?') {
+        return Err(Error::Malformed(
+            "mirror source URL must not contain a query",
+        ));
+    }
+    if rest.contains('#') {
+        return Err(Error::Malformed(
+            "mirror source URL must not contain a fragment",
+        ));
+    }
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    if authority.is_empty() {
+        return Err(Error::Malformed("mirror source URL has no host"));
+    }
+    if authority.contains('@') {
+        return Err(Error::Malformed(
+            "mirror source URL must not contain userinfo",
+        ));
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => {
+            let Some((host, after)) = bracketed.split_once(']') else {
+                return Err(Error::Malformed(
+                    "mirror source URL has an unterminated IPv6 host",
+                ));
+            };
+            if !after.is_empty() && after != ":443" {
+                return Err(Error::Malformed("mirror source URL must use port 443"));
+            }
+            if host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+            {
+                return Err(Error::Malformed(
+                    "mirror source URL has an invalid IPv6 host",
+                ));
+            }
+            host
+        }
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if port != "443" {
+                    return Err(Error::Malformed("mirror source URL must use port 443"));
+                }
+                host
+            }
+            None => authority,
+        },
+    };
+    validate_mirror_host(host)
+}
+
+/// Validate the canonical lowercase DNS host of a mirror source URL.
+fn validate_mirror_host(host: &str) -> Result<()> {
+    if host.is_empty() {
+        return Err(Error::Malformed("mirror source URL has no host"));
+    }
+    if host.len() > 253 {
+        return Err(Error::Malformed("mirror source URL host is too long"));
+    }
+    if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(Error::Malformed("mirror source URL host must be lowercase"));
+    }
+    for label in host.split('.') {
+        if label.is_empty() {
+            return Err(Error::Malformed(
+                "mirror source URL host has an empty label",
+            ));
+        }
+        if label.len() > 63 {
+            return Err(Error::Malformed(
+                "mirror source URL host label is longer than 63 characters",
+            ));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(Error::Malformed(
+                "mirror source URL host label must not start or end with a hyphen",
+            ));
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(Error::Malformed(
+                "mirror source URL host has an invalid character",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A site manifest body, signed through [`ManifestBody::sign`] (pages.md §5.2/§5.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBody {
@@ -1337,10 +1558,16 @@ pub struct ManifestBody {
     pub pages: Vec<PageEntry>,
     /// Asset entries, at most [`limits::MAX_ASSETS_PER_SITE`]; empty in v0.8.
     pub assets: Vec<AssetEntry>,
+    /// Optional signed mirror provenance (ADR-0019, pages-mirroring.md §5.1).
+    ///
+    /// Encoded last, after `assets`, and omitted entirely when `None`, so authored and v0.8
+    /// manifests remain byte-identical. Present only on a mirror site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorMetadata>,
 }
 
 impl ManifestBody {
-    /// Create a manifest body with no channel hint and no assets.
+    /// Create a manifest body with no channel hint, no assets and no mirror provenance.
     pub fn new(
         site: SiteKey,
         version: u64,
@@ -1357,6 +1584,7 @@ impl ManifestBody {
             channel: None,
             pages,
             assets: Vec::new(),
+            mirror: None,
         }
     }
 
@@ -1409,6 +1637,9 @@ impl ManifestBody {
                     "manifest assets exceed the total asset size limit",
                 ));
             }
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.validate(&self.pages)?;
         }
         Ok(())
     }
@@ -1615,6 +1846,15 @@ impl ManifestVersionState {
 }
 
 impl VerifiedManifest {
+    /// The signed mirror provenance map, or `None` for an authored (v0.8-style) manifest.
+    ///
+    /// This is the bridge's provenance source: it comes from the verified body, so it is covered
+    /// by the signature and must never be replaced by unsigned side data. The signature domain is
+    /// still `openmesh/v1/page-manifest || SHA-256(body_bytes)`; this key adds no second domain.
+    pub fn mirror(&self) -> Option<&MirrorMetadata> {
+        self.body.mirror.as_ref()
+    }
+
     /// Classify this candidate against a cached site version.
     pub fn version_state(&self, cached: Option<&CachedManifestVersion>) -> ManifestVersionState {
         match cached {
@@ -1647,8 +1887,10 @@ pub fn manifest_signature_payload(body_bytes: &[u8]) -> Vec<u8> {
 /// Verify a received manifest envelope against the site key from the address.
 ///
 /// Rejects: a malformed/oversized envelope, an unknown manifest version, an address/content
-/// site-key mismatch, a structurally invalid body, and a bad signature (pages.md §5.4). The
-/// signature is checked over `SHA-256` of the exact received body bytes, never a re-encoding.
+/// site-key mismatch, a structurally invalid body, invalid mirror provenance (ADR-0019), and a
+/// bad signature (pages.md §5.4). The signature is checked over `SHA-256` of the exact received
+/// body bytes, never a re-encoding. On success, [`VerifiedManifest::mirror`] exposes the signed
+/// mirror map (or `None` for an authored manifest) to the bridge.
 ///
 /// Rollback and same-version equivocation need the cached copy; compare the result against
 /// [`CachedManifestVersion`] with [`VerifiedManifest::version_state`].
@@ -2591,5 +2833,632 @@ mod tests {
         let error = verify_block(b"tampered image bytes", &image_block)
             .expect_err("wrong bytes must not verify");
         assert!(error.to_string().contains("hash"));
+    }
+
+    // --- mirror provenance (ADR-0019, pages-mirroring.md §5) --------------------------------
+
+    const MIRROR_SANITIZER: &str = "omp-mirror-html/1";
+    const MIRROR_SOURCE_URL: &str = "https://example.org/trails/notes";
+
+    /// Deterministic TEST key for mirror fixtures (seed 0x4D repeated, "M" for mirror).
+    fn mirror_identity() -> Identity {
+        Identity::from_seed(&[0x4D; 32])
+    }
+
+    fn mirror_manifest(identity: &Identity) -> ManifestBody {
+        let mut body = sample_manifest(identity);
+        body.mirror = Some(MirrorMetadata {
+            operator: "oslo-backbone".into(),
+            sanitizer: MIRROR_SANITIZER.into(),
+            pages: vec![MirrorPage {
+                path: index_path(),
+                source_url: MIRROR_SOURCE_URL.into(),
+            }],
+        });
+        body
+    }
+
+    fn with_mirror(base: &ManifestBody, mutate: impl FnOnce(&mut MirrorMetadata)) -> ManifestBody {
+        let mut body = base.clone();
+        mutate(body.mirror.as_mut().expect("test body has mirror metadata"));
+        body
+    }
+
+    fn cbor_keys(value: &ciborium::Value) -> Vec<&str> {
+        match value {
+            ciborium::Value::Map(entries) => entries
+                .iter()
+                .map(|(key, _)| match key {
+                    ciborium::Value::Text(text) => text.as_str(),
+                    other => panic!("non-text CBOR map key: {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected a CBOR map, got {other:?}"),
+        }
+    }
+
+    fn cbor_value<'a>(value: &'a ciborium::Value, key: &str) -> &'a ciborium::Value {
+        match value {
+            ciborium::Value::Map(entries) => entries
+                .iter()
+                .find_map(|(candidate, value)| match candidate {
+                    ciborium::Value::Text(text) if text == key => Some(value),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing CBOR map key {key}")),
+            other => panic!("expected a CBOR map, got {other:?}"),
+        }
+    }
+
+    fn mirror_fixture_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/pages/fixtures/mirror-site")
+    }
+
+    #[test]
+    fn mirror_key_absent_keeps_v08_manifest_bytes_identical() {
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../content/pages/fixtures/text-site");
+        let body_bytes = std::fs::read(fixture_dir.join("manifest-body.cbor"))
+            .expect("read text-site manifest-body.cbor");
+        let envelope_bytes = std::fs::read(fixture_dir.join("manifest-envelope.cbor"))
+            .expect("read text-site manifest-envelope.cbor");
+        let identity = Identity::from_seed(&[0x54; 32]);
+        let site = SiteKey::from_identity(&identity);
+
+        let verified = verify_manifest(&envelope_bytes, &site).expect("v0.8 fixture verifies");
+        assert!(verified.mirror().is_none());
+        assert!(verified.body.mirror.is_none());
+
+        // Decoding and re-encoding the body reproduces the exact v0.8 signed bytes: the optional
+        // field contributes no key when absent.
+        assert_eq!(verified.body.canonical_bytes(), body_bytes);
+        let resigned = verified
+            .body
+            .sign(&identity)
+            .expect("re-sign the untouched v0.8 body");
+        assert_eq!(resigned.body, body_bytes);
+        assert_eq!(resigned.to_bytes(), envelope_bytes);
+    }
+
+    #[test]
+    fn mirror_metadata_round_trips_and_canonical_field_order_is_pinned() {
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let body = mirror_manifest(&identity);
+        let envelope = body
+            .sign(&identity)
+            .expect("TEST-ONLY key signs a mirror manifest");
+        let verified =
+            verify_manifest(&envelope.to_bytes(), &site).expect("mirror manifest verifies");
+
+        assert_eq!(verified.body, body);
+        assert_eq!(verified.mirror(), body.mirror.as_ref());
+        let mirror = verified.mirror().expect("mirror metadata is exposed");
+        assert_eq!(mirror.operator, "oslo-backbone");
+        assert_eq!(mirror.sanitizer, MIRROR_SANITIZER);
+        assert_eq!(mirror.source_url(&index_path()), Some(MIRROR_SOURCE_URL));
+        assert_eq!(verified.body.canonical_bytes(), envelope.body);
+        let first_encoding = body.canonical_bytes();
+        let second_encoding = body.canonical_bytes();
+        assert_eq!(first_encoding, second_encoding);
+
+        // Canonical CBOR uses schema field order: `mirror` is encoded last, after `assets`, and
+        // the nested maps keep the CDDL order from pages-mirroring.md §5.1.
+        let value: ciborium::Value = cbor_from_bytes(&envelope.body).expect("body is CBOR");
+        assert_eq!(
+            cbor_keys(&value),
+            vec![
+                "v",
+                "site",
+                "version",
+                "updated_ms",
+                "index",
+                "pages",
+                "assets",
+                "mirror"
+            ]
+        );
+        let mirror_value = cbor_value(&value, "mirror");
+        assert_eq!(
+            cbor_keys(mirror_value),
+            vec!["operator", "sanitizer", "pages"]
+        );
+        let pages = match cbor_value(mirror_value, "pages") {
+            ciborium::Value::Array(pages) => pages,
+            other => panic!("mirror.pages is not an array: {other:?}"),
+        };
+        assert_eq!(pages.len(), 1);
+        assert_eq!(cbor_keys(&pages[0]), vec!["path", "source_url"]);
+
+        // Pin the exact canonical body bytes through their content address.
+        assert_eq!(
+            block_id(&envelope.body).to_hex(),
+            "9eec5c2c148c4ec435ad255be6a94affdf5784c8b0de988486cb5e61a9ce8c16"
+        );
+    }
+
+    #[test]
+    fn mirror_metadata_validation_is_strict() {
+        let identity = mirror_identity();
+        let base = mirror_manifest(&identity);
+        base.validate().expect("baseline mirror manifest is valid");
+
+        let oversized_url = format!("https://example.org/{}", "a".repeat(240));
+        let cases = [
+            (
+                "empty operator",
+                with_mirror(&base, |mirror| mirror.operator.clear()),
+            ),
+            (
+                "oversized operator",
+                with_mirror(&base, |mirror| {
+                    mirror.operator = "o".repeat(limits::MAX_MIRROR_OPERATOR_CHARS + 1);
+                }),
+            ),
+            (
+                "control operator",
+                with_mirror(&base, |mirror| mirror.operator = "bad\u{1}".into()),
+            ),
+            (
+                "bidi operator",
+                with_mirror(&base, |mirror| mirror.operator = "bad\u{202E}".into()),
+            ),
+            (
+                "empty sanitizer",
+                with_mirror(&base, |mirror| mirror.sanitizer.clear()),
+            ),
+            (
+                "oversized sanitizer",
+                with_mirror(&base, |mirror| {
+                    mirror.sanitizer = "s".repeat(limits::MAX_MIRROR_SANITIZER_CHARS + 1);
+                }),
+            ),
+            (
+                "control sanitizer",
+                with_mirror(&base, |mirror| mirror.sanitizer = "bad\u{7F}".into()),
+            ),
+            (
+                "bidi sanitizer",
+                with_mirror(&base, |mirror| mirror.sanitizer = "bad\u{2066}".into()),
+            ),
+            (
+                "http source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "http://example.org/trails/notes".into();
+                }),
+            ),
+            (
+                "uppercase scheme",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "HTTPS://example.org/trails/notes".into();
+                }),
+            ),
+            (
+                "query source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org/trails/notes?q=1".into();
+                }),
+            ),
+            (
+                "fragment source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org/trails/notes#top".into();
+                }),
+            ),
+            (
+                "userinfo source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://user:pass@example.org/notes".into();
+                }),
+            ),
+            (
+                "non-443 port",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org:8443/notes".into();
+                }),
+            ),
+            (
+                "uppercase host",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://Example.org/notes".into();
+                }),
+            ),
+            (
+                "whitespace source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org/trail notes".into();
+                }),
+            ),
+            (
+                "newline source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org/notes\n".into();
+                }),
+            ),
+            (
+                "bidi source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https://example.org/notes\u{202E}".into();
+                }),
+            ),
+            (
+                "empty host",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = "https:///notes".into();
+                }),
+            ),
+            (
+                "oversized source URL",
+                with_mirror(&base, |mirror| {
+                    mirror.pages[0].source_url = oversized_url;
+                }),
+            ),
+            (
+                "missing mirror page",
+                with_mirror(&base, |mirror| mirror.pages.clear()),
+            ),
+            (
+                "extra mirror page",
+                with_mirror(&base, |mirror| {
+                    mirror.pages.push(MirrorPage {
+                        path: PagePath::parse("about").unwrap(),
+                        source_url: "https://example.org/about".into(),
+                    });
+                }),
+            ),
+        ];
+        for (name, body) in cases {
+            assert!(body.validate().is_err(), "{name} must be rejected");
+            assert!(body.sign(&identity).is_err(), "{name} must not sign");
+        }
+
+        // Duplicate mirror path.
+        let duplicate = MirrorPage {
+            path: index_path(),
+            source_url: MIRROR_SOURCE_URL.into(),
+        };
+        let duplicated = with_mirror(&base, |mirror| mirror.pages.push(duplicate));
+        assert!(duplicated.validate().is_err());
+
+        // One-to-one path coverage and sorted order across two pages.
+        let mut two_pages = base.clone();
+        two_pages.pages.push(PageEntry {
+            path: PagePath::parse("about").unwrap(),
+            title: "About".into(),
+            block: base.pages[0].block,
+            size: base.pages[0].size,
+        });
+        let sorted = with_mirror(&two_pages, |mirror| {
+            mirror.pages.insert(
+                0,
+                MirrorPage {
+                    path: PagePath::parse("about").unwrap(),
+                    source_url: "https://example.org/about".into(),
+                },
+            );
+        });
+        sorted
+            .validate()
+            .expect("one mirror page per path in sorted order is valid");
+        let unsorted = with_mirror(&two_pages, |mirror| {
+            mirror.pages.push(MirrorPage {
+                path: PagePath::parse("about").unwrap(),
+                source_url: "https://example.org/about".into(),
+            });
+        });
+        assert!(unsorted.validate().is_err(), "unsorted paths are rejected");
+
+        // The encoded mirror map has its own 1 024-byte budget.
+        let url = format!("https://example.org/{}", "a".repeat(230));
+        let mut many = base.clone();
+        many.pages = (0..4)
+            .map(|index| PageEntry {
+                path: PagePath::parse(&format!("p{index}")).unwrap(),
+                title: "p".into(),
+                block: base.pages[0].block,
+                size: base.pages[0].size,
+            })
+            .collect();
+        many.index = PagePath::parse("p0").unwrap();
+        many.mirror = Some(MirrorMetadata {
+            operator: "oslo-backbone".into(),
+            sanitizer: MIRROR_SANITIZER.into(),
+            pages: (0..4)
+                .map(|index| MirrorPage {
+                    path: PagePath::parse(&format!("p{index}")).unwrap(),
+                    source_url: url.clone(),
+                })
+                .collect(),
+        });
+        assert!(matches!(
+            many.validate(),
+            Err(Error::PayloadTooLarge {
+                max: limits::MAX_MIRROR_MAP_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn invalid_mirror_metadata_is_rejected_on_sign_and_verify() {
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let mut body = mirror_manifest(&identity);
+        body.mirror.as_mut().unwrap().sanitizer = "omp-mirror-html/1\u{202E}".into();
+        assert!(matches!(body.sign(&identity), Err(Error::Malformed(_))));
+
+        // A caller can bypass ManifestBody::sign; the verifier applies the same rules to the
+        // decoded body before trusting the signature.
+        let body_bytes = body.canonical_bytes();
+        let envelope = ManifestEnvelope {
+            sig: identity.sign(&manifest_signature_payload(&body_bytes)),
+            body: body_bytes,
+        };
+        assert!(matches!(
+            verify_manifest(&envelope.to_bytes(), &site),
+            Err(Error::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn mirror_manifest_signature_verifies_and_tampered_metadata_fails() {
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let body = mirror_manifest(&identity);
+        let envelope = body.sign(&identity).expect("TEST-ONLY key signs");
+        let verified = verify_manifest(&envelope.to_bytes(), &site).expect("signature verifies");
+        assert!(verified.mirror().is_some());
+
+        // Changing signed provenance while keeping the signature must fail.
+        let mut changed_operator = body.clone();
+        changed_operator.mirror.as_mut().unwrap().operator = "attacker".into();
+        let tampered = ManifestEnvelope {
+            body: changed_operator.canonical_bytes(),
+            sig: envelope.sig,
+        };
+        assert!(matches!(
+            verify_manifest(&tampered.to_bytes(), &site),
+            Err(Error::Signature)
+        ));
+
+        let mut changed_url = body.clone();
+        changed_url.mirror.as_mut().unwrap().pages[0].source_url =
+            "https://example.net/trails/notes".into();
+        let tampered = ManifestEnvelope {
+            body: changed_url.canonical_bytes(),
+            sig: envelope.sig,
+        };
+        assert!(matches!(
+            verify_manifest(&tampered.to_bytes(), &site),
+            Err(Error::Signature)
+        ));
+    }
+
+    #[test]
+    fn v08_shaped_reader_verifies_and_ignores_the_signed_mirror_key() {
+        #[derive(Deserialize)]
+        struct V08ManifestBody {
+            v: u32,
+            site: SiteKey,
+            version: u64,
+            updated_ms: u64,
+            index: PagePath,
+            #[serde(default)]
+            channel: Option<ChannelHint>,
+            pages: Vec<PageEntry>,
+            assets: Vec<AssetEntry>,
+        }
+
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let body = mirror_manifest(&identity);
+        let envelope = body.sign(&identity).unwrap();
+
+        // A v0.8-shaped decoder ignores the unknown `mirror` key, and a v0.8 verifier hashes the
+        // exact received body bytes, so the signature still checks out.
+        let v08: V08ManifestBody =
+            cbor_from_bytes(&envelope.body).expect("v0.8 decoder ignores the mirror key");
+        assert_eq!(v08.v, MANIFEST_FORMAT_VERSION);
+        assert_eq!(v08.site, site);
+        assert_eq!(v08.version, body.version);
+        assert_eq!(v08.updated_ms, body.updated_ms);
+        assert_eq!(v08.index, body.index);
+        assert!(v08.channel.is_none());
+        assert_eq!(v08.pages, body.pages);
+        assert_eq!(v08.assets, body.assets);
+        site.verify(&manifest_signature_payload(&envelope.body), &envelope.sig)
+            .expect("v0.8 verifier accepts the existing domain over received bytes");
+
+        // A v0.9 verifier additionally exposes the signed provenance.
+        assert!(
+            verify_manifest(&envelope.to_bytes(), &site)
+                .unwrap()
+                .mirror()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn mirror_site_fixture_replays() {
+        let dir = mirror_fixture_dir();
+        let body_bytes =
+            std::fs::read(dir.join("manifest-body.cbor")).expect("read mirror manifest body");
+        let envelope_bytes =
+            std::fs::read(dir.join("manifest-envelope.cbor")).expect("read mirror envelope");
+        let page_bytes = std::fs::read(dir.join("blocks/index.cbor")).expect("read mirror page");
+        let expected: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("expected.json")).expect("read mirror expected.json"),
+        )
+        .expect("parse mirror expected.json");
+
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let verified =
+            verify_manifest(&envelope_bytes, &site).expect("mirror fixture signature verifies");
+        assert_eq!(verified.body.canonical_bytes(), body_bytes);
+        let mirror = verified.mirror().expect("fixture has signed provenance");
+        assert_eq!(mirror.operator, "oslo-backbone");
+        assert_eq!(mirror.sanitizer, MIRROR_SANITIZER);
+        assert_eq!(
+            mirror.source_url(&verified.body.index),
+            Some(MIRROR_SOURCE_URL)
+        );
+        assert_eq!(verified.body.pages.len(), 1);
+        assert_eq!(verified.body.pages[0].block, block_id(&page_bytes));
+        assert_eq!(verified.body.pages[0].size as usize, page_bytes.len());
+        let page = Page::from_cbor(&page_bytes).expect("mirror page decodes");
+        assert!(matches!(
+            page.blocks.first(),
+            Some(Block::Callout {
+                variant: CalloutVariant::Info,
+                title: Some(title),
+                ..
+            }) if title == "Mirrored copy"
+        ));
+
+        assert_eq!(expected["site"], site.to_hex());
+        assert_eq!(expected["version"], verified.body.version);
+        assert_eq!(expected["index"], verified.body.index.as_str());
+        assert_eq!(
+            expected["manifest_body_sha256"],
+            block_id(&body_bytes).to_hex()
+        );
+        assert_eq!(
+            expected["manifest_envelope_sha256"],
+            block_id(&envelope_bytes).to_hex()
+        );
+        assert_eq!(
+            expected["manifest_envelope_size"],
+            envelope_bytes.len() as u64
+        );
+        assert_eq!(
+            expected["mirror"],
+            serde_json::to_value(mirror).expect("mirror metadata serializes")
+        );
+        assert_eq!(expected["mirror_map_size"], cbor_bytes(mirror).len() as u64);
+    }
+
+    /// Regenerate the checked-in mirror fixture. Ignored by default; opt in with
+    /// `OPENMESH_PAGES_REGENERATE=1`.
+    #[test]
+    #[ignore = "writes content/pages/fixtures/mirror-site; run explicitly with OPENMESH_PAGES_REGENERATE=1"]
+    fn regenerate_mirror_site_fixture() {
+        if std::env::var("OPENMESH_PAGES_REGENERATE").as_deref() != Ok("1") {
+            eprintln!(
+                "refusing to write fixtures: set OPENMESH_PAGES_REGENERATE=1 and run with --ignored"
+            );
+            return;
+        }
+        let dir = mirror_fixture_dir();
+        std::fs::create_dir_all(dir.join("pages")).expect("create mirror pages dir");
+        std::fs::create_dir_all(dir.join("blocks")).expect("create mirror blocks dir");
+
+        let authoring = serde_json::json!({
+            "v": 1,
+            "blocks": [
+                {
+                    "type": "callout",
+                    "variant": "info",
+                    "title": "Mirrored copy",
+                    "text": "This is a copy of example.org mirrored by oslo-backbone. It may be out of date and is not the original site."
+                },
+                {"type": "heading", "level": 1, "text": "Trail notes"},
+                {
+                    "type": "paragraph",
+                    "text": "Water is available at the hut until 20:00."
+                }
+            ]
+        });
+        let authoring_bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&authoring).expect("authoring JSON")
+        );
+        std::fs::write(dir.join("pages/index.json"), &authoring_bytes)
+            .expect("write mirror page JSON");
+        let page = Page::from_json(authoring_bytes.as_bytes()).expect("parse mirror page");
+        let page_bytes = page.to_cbor().expect("encode mirror page");
+        std::fs::write(dir.join("blocks/index.cbor"), &page_bytes).expect("write mirror page CBOR");
+
+        let identity = mirror_identity();
+        let site = SiteKey::from_identity(&identity);
+        let mut body = ManifestBody::new(
+            site,
+            1,
+            1_767_225_600_000,
+            index_path(),
+            vec![PageEntry {
+                path: index_path(),
+                title: "Trail notes".into(),
+                block: block_id(&page_bytes),
+                size: page_bytes.len() as u32,
+            }],
+        );
+        body.mirror = Some(MirrorMetadata {
+            operator: "oslo-backbone".into(),
+            sanitizer: MIRROR_SANITIZER.into(),
+            pages: vec![MirrorPage {
+                path: index_path(),
+                source_url: MIRROR_SOURCE_URL.into(),
+            }],
+        });
+        body.validate().expect("regenerated mirror body is valid");
+        let body_bytes = body.canonical_bytes();
+        std::fs::write(dir.join("manifest-body.cbor"), &body_bytes)
+            .expect("write mirror manifest body");
+        let envelope = body.sign(&identity).expect("sign mirror fixture");
+        let envelope_bytes = envelope.to_bytes();
+        std::fs::write(dir.join("manifest-envelope.cbor"), &envelope_bytes)
+            .expect("write mirror manifest envelope");
+
+        let descriptor = serde_json::json!({
+            "$comment": "TEST FIXTURE - deterministic seed 0x4d repeated 32 times; never a real mirror key. Regenerate with the ignored regenerate_mirror_site_fixture test; see README.md.",
+            "test_key": {
+                "warning": "TEST ONLY: deterministic seed 0x4d repeated 32 times. Never use this key for a real site.",
+                "seed_hex": "4d".repeat(32),
+                "site": site.to_hex(),
+            },
+            "version": 1,
+            "updated_ms": 1_767_225_600_000u64,
+            "index": "index",
+            "pages": [{"path": "index", "title": "Trail notes", "file": "pages/index.json"}],
+            "mirror": serde_json::to_value(body.mirror.as_ref().expect("mirror metadata"))
+                .expect("mirror metadata serializes"),
+        });
+        std::fs::write(
+            dir.join("site.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&descriptor).expect("site descriptor JSON")
+            ),
+        )
+        .expect("write mirror site.json");
+
+        let expected = serde_json::json!({
+            "$comment": "Generated by the regenerate_mirror_site_fixture test; do not edit by hand. See README.md.",
+            "test_key": descriptor["test_key"],
+            "version": 1,
+            "updated_ms": 1_767_225_600_000u64,
+            "index": "index",
+            "site": site.to_hex(),
+            "page_mime": MIME_PAGE_CBOR,
+            "manifest_mime": MIME_PAGE_MANIFEST_CBOR,
+            "manifest_body_sha256": block_id(&body_bytes).to_hex(),
+            "manifest_envelope_sha256": block_id(&envelope_bytes).to_hex(),
+            "manifest_envelope_size": envelope_bytes.len(),
+            "mirror_map_size": cbor_bytes(body.mirror.as_ref().expect("mirror metadata")).len(),
+            "pages": serde_json::to_value(&body.pages).expect("page entries serialize"),
+            "assets": serde_json::to_value(&body.assets).expect("asset entries serialize"),
+            "mirror": serde_json::to_value(body.mirror.as_ref().expect("mirror metadata"))
+                .expect("mirror metadata serializes"),
+        });
+        std::fs::write(
+            dir.join("expected.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&expected).expect("expected JSON")
+            ),
+        )
+        .expect("write mirror expected.json");
     }
 }

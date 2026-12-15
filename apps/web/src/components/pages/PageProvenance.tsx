@@ -1,5 +1,5 @@
-import { CheckCircle2, FlaskConical, Info, RefreshCw, ShieldCheck, ShieldQuestion } from 'lucide-react';
-import type { PageProvenance, PageSiteUpdate } from '../../types/pages';
+import { AlertTriangle, CheckCircle2, FlaskConical, Globe2, Info, RefreshCw, ShieldCheck, ShieldQuestion } from 'lucide-react';
+import type { PageMirrorState, PageProvenance, PageSiteUpdate } from '../../types/pages';
 import { Badge, Button, IconButton } from '../ui/primitives';
 import { HelpTip } from '../ui/help';
 import { formatDayLabel, formatRelativeTime } from '../../lib/utils';
@@ -20,6 +20,7 @@ export function PageProvenanceBar({
   advanced,
   refreshing = false,
   update = null,
+  mirrorState = null,
   onOpenSiteInfo,
   onCheckForNewer,
   onUpdate,
@@ -28,6 +29,8 @@ export function PageProvenanceBar({
   advanced: boolean;
   refreshing?: boolean;
   update?: PageSiteUpdate | null;
+  /** Bridge-local state for this mirror entry (never signed; fetched separately). */
+  mirrorState?: PageMirrorState | null;
   onOpenSiteInfo: () => void;
   onCheckForNewer: () => void;
   onUpdate: () => void;
@@ -35,6 +38,15 @@ export function PageProvenanceBar({
   const verified = provenance.verified;
   const demo = provenance.demo;
   const label = verificationLabel(verified, demo);
+  const mirror = provenance.mirror
+    ? { ...provenance.mirror, ...(mirrorState ?? {}) }
+    : null;
+  const mirrored = Boolean(mirror) && !demo;
+  const mirrorPage =
+    mirror?.pages.find((entry) => entry.path === provenance.path) ??
+    (mirror?.pages.length === 1 ? mirror.pages[0] : null);
+  const mirrorHost = mirrorPage?.sourceHost ?? null;
+  const mirrorFetchedMs = mirror?.lastSuccessMs ?? mirror?.lastCheckedMs ?? null;
   const updateAvailable = update?.status === 'update-available';
   const sourceText =
     provenance.storage === 'session'
@@ -55,18 +67,54 @@ export function PageProvenanceBar({
         type="button"
         onClick={onOpenSiteInfo}
         className="focus-ring inline-flex items-center gap-1 rounded font-mono text-2xs text-slate-300 underline-offset-2 hover:text-white hover:underline"
-        title="Site details and full site key"
+        title={mirrored ? 'Mirror site details and full site key' : 'Site details and full site key'}
       >
-        From site {provenance.shortSite}
+        {mirrored ? 'Mirror site' : 'From site'} {provenance.shortSite}
         <Info className="h-3 w-3 text-slate-500" aria-hidden="true" />
       </button>
 
-      {verified ? (
-        <Badge tone="accent" icon={CheckCircle2}>
-          {label}
-        </Badge>
+      {mirrored ? (
+        <>
+          <Badge tone="sky" icon={Globe2}>
+            Mirrored copy
+          </Badge>
+          <span className="min-w-0 text-3xs text-slate-400">
+            by <span className="font-medium text-slate-200">{mirror?.operator}</span>
+            {mirrorHost ? (
+              <>
+                {' '}
+                from{' '}
+                <span
+                  className="break-all font-mono text-slate-300"
+                  title={mirrorPage?.sourceUrl ?? 'Source address shown in Site info'}
+                >
+                  {mirrorHost}
+                </span>
+              </>
+            ) : (
+              ' — source host not reported'
+            )}
+            {' · '}
+            <span className="text-slate-500">may be out of date</span>
+          </span>
+          <HelpTip helpKey="pages.mirror" label="Mirrored copy provenance" />
+        </>
+      ) : !demo && provenance.mirrorUnverified ? (
+        <>
+          <Badge tone="slate" icon={ShieldQuestion}>
+            Provenance could not be verified
+          </Badge>
+          <span className="text-3xs text-slate-500">
+            This copy claims to be mirrored, but its signed source could not be verified. Do not treat it as authored.
+          </span>
+          <HelpTip helpKey="pages.mirror" label="Unverified mirror provenance" />
+        </>
       ) : demo ? (
         <Badge tone="amber" icon={FlaskConical}>
+          {label}
+        </Badge>
+      ) : verified ? (
+        <Badge tone="accent" icon={CheckCircle2}>
           {label}
         </Badge>
       ) : (
@@ -74,7 +122,15 @@ export function PageProvenanceBar({
           {label}
         </Badge>
       )}
-      <HelpTip helpKey="pages.provenance" label="Checked page provenance" />
+      {!mirrored && (demo || !provenance.mirrorUnverified) ? (
+        <HelpTip helpKey="pages.provenance" label="Checked page provenance" />
+      ) : null}
+
+      {mirrored && (mirror?.sourceGone || mirror?.stale) ? (
+        <Badge tone="amber" icon={AlertTriangle}>
+          {mirror?.sourceGone ? 'Source gone — showing saved copy' : 'Source unavailable — showing saved copy'}
+        </Badge>
+      ) : null}
 
       {updateAvailable ? (
         <Badge tone="amber" icon={RefreshCw}>
@@ -82,10 +138,30 @@ export function PageProvenanceBar({
         </Badge>
       ) : null}
 
-      <span className="text-3xs text-slate-500">{sourceText}</span>
+      {mirrored ? (
+        <span className="w-full text-3xs leading-relaxed text-slate-500">
+          <span className="font-medium text-slate-400">Mirrored, not authored.</span> The operator saved this copy; it is
+          not the original site. “Checked” would mean the mirror signed what it saved — it does not prove the source is
+          correct or current.
+        </span>
+      ) : (
+        <span className="text-3xs text-slate-500">{sourceText}</span>
+      )}
       <span className="text-3xs text-slate-600" title="Manifest version for this page body">
-        v{provenance.version}
+        v{mirrored ? (mirror?.publishedVersion ?? provenance.version) : provenance.version}
       </span>
+      {mirrored ? (
+        <span className="text-3xs text-slate-600">
+          {mirrorFetchedMs
+            ? `Fetched ${formatRelativeTime(mirrorFetchedMs)}`
+            : provenance.fromCache && provenance.cachedAtMs
+              ? `Saved ${formatRelativeTime(provenance.cachedAtMs)}; fetch time not reported`
+              : 'Fetch time not reported'}
+          {advanced && mirror?.lastError ? (
+            <span className="ml-1 text-amber-200/70">last error: {mirror.lastError}</span>
+          ) : null}
+        </span>
+      ) : null}
       {provenance.stale && update?.availableVersion !== null && update?.availableVersion !== undefined ? (
         <span className="text-3xs text-amber-200/80">
           saved copy is v{provenance.version}; the site offers v{update.availableVersion}

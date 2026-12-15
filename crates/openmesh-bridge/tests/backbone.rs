@@ -48,6 +48,8 @@ async fn start_bridge(dir: &Path, configure: impl FnOnce(&mut BridgeOptions)) ->
         backbone_enabled: false,
         backbone_overrides: ConfigOverrides::default(),
         backbone_join: None,
+        mirror_fetcher: None,
+        mirror_operator_key_path: None,
     };
     configure(&mut options);
     Bridge::start(options).await.expect("bridge starts")

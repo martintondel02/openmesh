@@ -44,9 +44,11 @@ import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, merg
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
 import type { BridgePagesCacheReport, PageCatalogHint, PageDocument, PageFailure, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import type { MirrorStatus } from '../types/mirror';
 import { PagesCache } from '../lib/pages/cache';
 import { PagesImageCache } from '../lib/pages/images';
 import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent, parsePageCatalogEvent } from '../lib/pages/api';
+import { MirrorRestClient, failureFromMirrorError } from '../lib/pages/mirror';
 import {
   CATALOG_BLOCKED_STORAGE_KEY,
   CATALOG_HIDDEN_STORAGE_KEY,
@@ -465,6 +467,12 @@ export interface AppState {
   /** Local-only hidden/blocked site keys, persisted in localStorage. */
   pagesCatalogHidden: string[];
   pagesCatalogBlocked: string[];
+  /** v0.9 OpenWeb mirroring status (`GET /api/pages/mirror` + `/state`), live bridge only. */
+  pagesMirror: MirrorStatus | null;
+  pagesMirrorLoading: boolean;
+  pagesMirrorFailure: PageFailure | null;
+  /** Entry id being refreshed, `'all'`, or null. */
+  pagesMirrorRefreshing: string | null;
 
   /* actions */
   bootstrap: () => Promise<void>;
@@ -561,6 +569,10 @@ export interface AppState {
   unblockCatalogHint: (site: string) => void;
   /** Clear the bridge's hint table after an explicit user confirmation. */
   clearBridgeCatalog: () => Promise<void>;
+  /** Load OpenWeb mirror status (config + per-entry state) from the live bridge. */
+  loadPagesMirror: () => Promise<void>;
+  /** Confirm-gated manual refresh of one mirror entry, or all due entries. */
+  refreshPagesMirror: (entryId?: string) => Promise<void>;
   consumePagesAddressFocus: () => void;
   pushToast: (toast: Omit<Toast, 'id'>) => void;
   dismissToast: (id: string) => void;
@@ -651,6 +663,14 @@ function pagesRepository(settings: AppSettings, mode: TransportMode): PagesRepos
     timeoutMs: 8000,
   });
   return new PagesRepository({ source: client, cache, images, getBridgeCache: () => client.getCache() });
+}
+
+function mirrorRestClient(settings: AppSettings): MirrorRestClient {
+  return new MirrorRestClient({
+    baseUrl: settings.bridgeUrl,
+    token: settings.token || null,
+    timeoutMs: 8000,
+  });
 }
 
 function sortPagesCatalog(entries: PagesCatalogEntry[]): PagesCatalogEntry[] {
@@ -1145,6 +1165,10 @@ export const useAppStore = create<AppState>()((set, get) => ({
   pagesCatalogClearing: false,
   pagesCatalogHidden: loadCatalogLists().hidden,
   pagesCatalogBlocked: loadCatalogLists().blocked,
+  pagesMirror: null,
+  pagesMirrorLoading: false,
+  pagesMirrorFailure: null,
+  pagesMirrorRefreshing: null,
   mcpStatus: null,
 
   resolveAttachmentUrl: async (attachmentId, mime) => {
@@ -1748,6 +1772,53 @@ export const useAppStore = create<AppState>()((set, get) => ({
         title: 'The catalog was not cleared',
         message: 'The bridge did not answer. Nothing on your device was changed; try again when it is connected.',
       });
+    }
+  },
+
+  loadPagesMirror: async () => {
+    const state = get();
+    if (state.mode === 'demo') {
+      set({ pagesMirror: null, pagesMirrorLoading: false, pagesMirrorFailure: null });
+      return;
+    }
+    if (state.pagesMirrorLoading) return;
+    set({ pagesMirrorLoading: true, pagesMirrorFailure: null });
+    try {
+      const status = await mirrorRestClient(state.settings).getStatus();
+      set({ pagesMirror: status, pagesMirrorLoading: false, pagesMirrorFailure: null });
+    } catch (error) {
+      set({
+        pagesMirror: null,
+        pagesMirrorLoading: false,
+        pagesMirrorFailure: failureFromMirrorError(error, 'load'),
+      });
+    }
+  },
+
+  refreshPagesMirror: async (entryId) => {
+    const state = get();
+    if (state.mode === 'demo' || state.connection !== 'connected' || state.pagesMirrorRefreshing) return;
+    const target = entryId ?? 'all';
+    set({ pagesMirrorRefreshing: target, pagesMirrorFailure: null });
+    try {
+      await mirrorRestClient(state.settings).refresh(entryId);
+      await get().loadPagesMirror();
+      get().pushToast({
+        kind: 'success',
+        title: entryId ? 'Mirror refresh requested' : 'Mirror refresh requested for due entries',
+        message:
+          'The bridge checked the source within its rate limits. If the page changed it sanitizes and signs a new verified version; unchanged pages keep their version.',
+      });
+    } catch (error) {
+      const failure = failureFromMirrorError(error, 'refresh');
+      set({ pagesMirrorFailure: failure });
+      get().pushToast({
+        kind: 'warn',
+        title: failure.title,
+        message: failure.message,
+      });
+    } finally {
+      set({ pagesMirrorRefreshing: null });
     }
   },
 

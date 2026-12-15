@@ -4410,6 +4410,797 @@
           "node_id": "71b2c3d4e5f60718",
           "restart_required": true
         }
+      },
+      "MirrorLimits": {
+        "type": "object",
+        "description": "Mirror limits and pacing (pages-mirroring.md §2.1 recommended defaults).",
+        "required": [
+          "max_pages",
+          "max_source_bytes",
+          "max_output_bytes",
+          "timeout_ms",
+          "max_redirects",
+          "max_concurrent_fetches",
+          "min_refresh_s",
+          "default_refresh_s",
+          "max_versions",
+          "manual_refresh_min_interval_s",
+          "max_manual_refreshes_per_hour",
+          "takedown_grace_days",
+          "pin"
+        ],
+        "properties": {
+          "max_pages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "At most four pages in v0.9; may only lower the product cap."
+          },
+          "max_source_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4194304,
+            "description": "Source fetch cap; the recommended default is 262144 (256 KiB)."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 24576,
+            "description": "Nominal per-page output cap; the publisher also clamps to the profile cap."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Whole-fetch deadline in milliseconds."
+          },
+          "max_redirects": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum redirects; every hop is revalidated."
+          },
+          "max_concurrent_fetches": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "min_refresh_s": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Hard refresh floor (recommended 900 s)."
+          },
+          "default_refresh_s": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Refresh interval when an entry omits refresh_s (recommended 86400 s)."
+          },
+          "max_versions": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2
+          },
+          "manual_refresh_min_interval_s": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "max_manual_refreshes_per_hour": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "takedown_grace_days": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pin": {
+            "type": "boolean",
+            "description": "Pin the mirrored site in the page store (recommended true)."
+          }
+        }
+      },
+      "MirrorEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "source_url",
+          "enabled",
+          "refresh_s"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+          },
+          "path": {
+            "type": "string",
+            "description": "OMPage page path; unique, and one entry must use index."
+          },
+          "source_url": {
+            "type": "string",
+            "description": "Canonical https URL: port 443, no userinfo, query or fragment, host exactly in allow_hosts, at most 256 ASCII bytes. It is public signed provenance."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "refresh_s": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Must be at least limits.min_refresh_s."
+          }
+        }
+      },
+      "MirrorConfig": {
+        "type": "object",
+        "required": [
+          "version",
+          "enabled",
+          "operator",
+          "contact",
+          "allow_hosts",
+          "entries",
+          "limits"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "const": 1
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Opt-in switch. No fetch happens while false."
+          },
+          "operator": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "Display label in signed provenance and UI."
+          },
+          "contact": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Optional contact string in the fetcher User-Agent; never a secret."
+          },
+          "allow_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact lowercase DNS hostnames; required when enabled, no wildcard or default."
+          },
+          "entries": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "$ref": "#/components/schemas/MirrorEntry"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/MirrorLimits"
+          }
+        }
+      },
+      "MirrorTakedown": {
+        "type": "object",
+        "required": [
+          "since_ms",
+          "purge_after_ms",
+          "source_url"
+        ],
+        "properties": {
+          "since_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "purge_after_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_url": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Courtesy takedown version, when a key was available."
+          }
+        }
+      },
+      "MirrorErrorInfo": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "MirrorSummary": {
+        "type": "object",
+        "required": [
+          "entries",
+          "enabled_entries",
+          "last_checked_ms",
+          "next_check_ms",
+          "stale_entries",
+          "source_gone_entries",
+          "source_bytes",
+          "output_bytes",
+          "version_counter"
+        ],
+        "properties": {
+          "entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "enabled_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_checked_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_check_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stale_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_gone_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "published_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "version_counter": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MirrorStatusInfo": {
+        "type": "object",
+        "required": [
+          "site_key",
+          "address",
+          "sanitizer",
+          "enabled",
+          "key_present",
+          "pinned",
+          "version_counter",
+          "takedown",
+          "load_error",
+          "key_error"
+        ],
+        "properties": {
+          "site_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Public 64-hex mirror site key; the seed is never exposed."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "om://<mirror-site-key> when a key exists."
+          },
+          "sanitizer": {
+            "type": "string",
+            "const": "omp-mirror-html/1"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Effective state: enabled config and an available mirror key."
+          },
+          "key_present": {
+            "type": "boolean"
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "version_counter": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "published_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "published_body_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published_pages": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "published_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "takedown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorTakedown"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "load_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorErrorInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorErrorInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MirrorStatus": {
+        "type": "object",
+        "required": [
+          "config",
+          "mirror",
+          "summary"
+        ],
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/MirrorConfig"
+          },
+          "mirror": {
+            "$ref": "#/components/schemas/MirrorStatusInfo"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/MirrorSummary"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Top-level convenience alias for config.enabled plus key availability."
+          },
+          "mirror_site_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Top-level convenience alias for mirror.site_key."
+          },
+          "version_counter": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Top-level convenience alias for summary.version_counter."
+          },
+          "operator": {
+            "type": "string",
+            "description": "Top-level convenience alias for config.operator."
+          }
+        }
+      },
+      "MirrorStateEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "source_url",
+          "enabled",
+          "refresh_s",
+          "last_checked_ms",
+          "last_success_ms",
+          "next_check_ms",
+          "version",
+          "consecutive_failures",
+          "stale",
+          "source_gone",
+          "source_bytes",
+          "output_bytes",
+          "etag_present",
+          "last_modified_present"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "source_url": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "refresh_s": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "last_checked_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_success_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_check_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "published_body_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "source_gone": {
+            "type": "boolean"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable error code only; never page text or response headers."
+          },
+          "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local audit hash of the last fetched raw HTML; never signed or logged."
+          },
+          "source_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "etag_present": {
+            "type": "boolean",
+            "description": "Whether a conditional-GET ETag is stored; the value is never returned."
+          },
+          "last_modified_present": {
+            "type": "boolean",
+            "description": "Whether a Last-Modified validator is stored; the value is never returned."
+          },
+          "published_version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Alias for version."
+          }
+        }
+      },
+      "MirrorState": {
+        "type": "object",
+        "required": [
+          "mirror_site_key",
+          "address",
+          "version_counter",
+          "takedown",
+          "entries",
+          "enabled",
+          "load_error",
+          "key_error"
+        ],
+        "properties": {
+          "mirror_site_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_counter": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "published_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "published_body_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published_pages": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "published_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "takedown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorTakedown"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MirrorStateEntry"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "load_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorErrorInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorErrorInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MirrorConfigUpdate": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "config"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true
+          },
+          "config": {
+            "$ref": "#/components/schemas/MirrorConfig"
+          }
+        }
+      },
+      "MirrorRefreshRequest": {
+        "type": "object",
+        "required": [
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional entry id; omit to refresh every enabled entry."
+          },
+          "entry": {
+            "type": "string",
+            "description": "Alias for `id` accepted by the CLI."
+          }
+        }
+      },
+      "MirrorRefreshResult": {
+        "type": "object",
+        "required": [
+          "id",
+          "path",
+          "status",
+          "source_bytes",
+          "output_bytes",
+          "duration_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "published",
+              "unchanged",
+              "not_modified",
+              "failed"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable error code only."
+          },
+          "source_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MirrorRefreshReport": {
+        "type": "object",
+        "required": [
+          "ok",
+          "manual",
+          "queued",
+          "changed",
+          "unchanged",
+          "failed",
+          "results"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "manual": {
+            "type": "boolean",
+            "const": true
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MirrorRefreshResult"
+            }
+          },
+          "queued": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MirrorRemoveResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "id",
+          "removed",
+          "purge",
+          "takedown"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "id": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean",
+            "const": true
+          },
+          "purge": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Courtesy takedown version for a staged removal."
+          },
+          "takedown": {
+            "type": "boolean",
+            "description": "True when a courtesy takedown version was published and a purge is scheduled; false for an immediate purge."
+          },
+          "site_purged": {
+            "type": "boolean",
+            "description": "True when the site record and unreferenced blocks were deleted."
+          },
+          "takedown_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MirrorTakedown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Scheduled purge metadata when takedown is true."
+          }
+        }
       }
     }
   },
@@ -9331,6 +10122,298 @@
                   "code": "internal",
                   "message": "The bridge could not write the restored identity. Nothing was changed; check the data-directory permissions and try again.",
                   "help_topic": "security"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/mirror": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "OpenWeb mirror status",
+        "description": "Redacted mirror config, public mirror site key and metadata-only summary. The Ed25519 seed is never returned; page text, fetched HTML and ETag/Last-Modified values are never exposed. Mirroring is opt-in and disabled by default.",
+        "responses": {
+          "200": {
+            "description": "Mirror config + public key + summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MirrorStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Replace the mirror config (confirmed)",
+        "description": "Validates the whole document against pages-mirroring.md §2.2 (allowlist, entries, URL policy, limits, index page) and keeps the previous working config on failure. Enabling creates the dedicated sealed mirror key only when the ADR-0014 operator key file is configured; without it the bridge fails closed. Requires `{\"confirm\": true}`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MirrorConfigUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied mirror config + status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MirrorStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/wrong confirmation or invalid config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Operator key required, index removal conflict or key unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/mirror/refresh": {
+      "post": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Refresh mirror entries (confirmed, rate-limited)",
+        "description": "Fetches one entry (`id`) or every enabled entry through the HTTPS-only, allowlisted, SSRF-checked client. Manual refreshes are limited per entry and per hour. Returns metadata-only per-entry results; no page text or response bodies. Requires `{\"confirm\": true}`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MirrorRefreshRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Refresh finished; per-entry results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MirrorRefreshReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/wrong confirmation or malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Mirror disabled, unknown/disabled entry or busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Manual-refresh rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/mirror/state": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Per-entry mirror state (metadata only)",
+        "description": "Last check/success/next check, published version, consecutive failures, stale/source-gone flags, local source SHA-256 and byte counts, plus whether conditional-GET validators exist. Never page text, fetched HTML, ETag/Last-Modified values or response headers.",
+        "responses": {
+          "200": {
+            "description": "Mirror state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MirrorState"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/pages/mirror/entries/{id}": {
+      "delete": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Remove a mirror entry (staged takedown or immediate purge)",
+        "description": "Removes the entry from the config. By default publishes one final courtesy version and schedules a purge after `limits.takedown_grace_days` (30 days by default). `?purge=true` deletes the site record and its unreferenced blocks immediately. Requires `?confirm=true` (or `{\"confirm\": true}`). Peers that already cached a copy are not reached.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+            }
+          },
+          {
+            "name": "confirm",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "const": true
+            }
+          },
+          {
+            "name": "purge",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Delete the site immediately instead of staging a takedown."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Entry removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MirrorRemoveResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing confirmation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Index entry removal conflict or operator key required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }

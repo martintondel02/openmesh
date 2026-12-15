@@ -1,0 +1,19 @@
+{
+  "block_id": "f25872d2dfea145ca7ecbf8fd93b7ee528e9e608bc90a4ced79e6148fea0b979",
+  "max_output_bytes": 16384,
+  "operator": "oslo-backbone",
+  "page_path": "index",
+  "same_site": [
+    [
+      "https://example.org/trails",
+      "index"
+    ],
+    [
+      "https://example.org/notes",
+      "notes"
+    ]
+  ],
+  "source_url": "https://example.org/trails",
+  "title": "Tables",
+  "truncated": true
+}

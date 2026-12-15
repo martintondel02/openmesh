@@ -18,6 +18,9 @@ import type {
   PageCatalogEvent,
   PageCatalogHint,
   PageCatalogSnapshot,
+  PageMirrorPage,
+  PageMirrorProvenance,
+  PageMirrorState,
   PageSiteDetail,
   PageSiteSummary,
   PageSourcePage,
@@ -181,7 +184,7 @@ function normalizeSiteDetail(raw: unknown, requestedSite: string): PageSiteDetai
   const manifestSha256 = hashHex(candidate, 'manifest_sha256', 'manifest_hash');
   const bodyHash = hashHex(candidate, 'body_hash', 'bodyHash', 'manifest_body_sha256', 'manifestBodySha256');
 
-  return {
+  const detail: PageSiteDetail = {
     ...summary,
     pageCount: pages.length || summary.pageCount,
     pages,
@@ -190,6 +193,19 @@ function normalizeSiteDetail(raw: unknown, requestedSite: string): PageSiteDetai
     bodyHash,
     fromCache: bool(candidate, 'cached') || num(candidate, 'cached_at_ms') !== null,
   };
+  const mirrorRaw = candidate.mirror ?? candidate.mirror_provenance ?? raw.mirror ?? raw.mirror_provenance;
+  const mirrorState = normalizePageMirrorState(candidate.mirror_state ?? candidate.mirrorState ?? raw.mirror_state);
+  const mirror = mirrorForDetail(mirrorRaw, detail, pages.map((page) => page.path));
+  if (mirror.mirror && Object.keys(mirrorState).length > 0) {
+    // Bridge metadata refines the signed map (checked time, failures, stale flags); it
+    // never adds or replaces the signed operator/source entries.
+    detail.mirror = { ...mirror.mirror, ...mirrorState };
+    detail.mirrorUnverified = false;
+  } else {
+    detail.mirror = mirror.mirror;
+    detail.mirrorUnverified = mirror.mirrorUnverified;
+  }
+  return detail;
 }
 
 function decodeJsonValue(value: unknown): unknown {
@@ -256,6 +272,18 @@ function normalizePagePayload(raw: unknown, requestedSite: string, requestedPath
   const summary = normalizeSiteSummary({ ...candidate, site: siteKey });
   const indexRaw = str(candidate, 'index', 'index_path');
   const block = str(candidate, 'block', 'sha256', 'block_id');
+  const mirrorRaw = candidate.mirror ?? candidate.mirror_provenance;
+  const parsedMirror = parsePageMirror(
+    mirrorRaw,
+    pages.length > 0 ? pages.map((page) => page.path) : undefined,
+  );
+  const mirrorState = normalizePageMirrorState(candidate.mirror_state ?? candidate.mirrorState);
+  const verified = candidate.verified !== false && candidate.signature_verified !== false;
+  const demo = bool(candidate, 'demo');
+  const privatePage = bool(candidate, 'private', 'is_private') || str(candidate, 'visibility') === 'private';
+  const mirror = parsedMirror.present && parsedMirror.valid && parsedMirror.mirror && verified && !demo && !privatePage
+    ? { ...parsedMirror.mirror, ...mirrorState }
+    : null;
 
   return {
     site: siteKey,
@@ -267,12 +295,14 @@ function normalizePagePayload(raw: unknown, requestedSite: string, requestedPath
     pages,
     mime,
     document: parsed.document,
-    verified: candidate.verified !== false && candidate.signature_verified !== false,
-    private: bool(candidate, 'private', 'is_private') || str(candidate, 'visibility') === 'private',
-    demo: bool(candidate, 'demo'),
+    verified,
+    private: privatePage,
+    demo,
     block: block && /^[0-9a-f]{64}$/.test(block) ? block : null,
     sizeBytes: num(candidate, 'size', 'bytes'),
     cachedAtMs: num(candidate, 'cached_at_ms', 'cachedAtMs'),
+    mirror,
+    mirrorUnverified: parsedMirror.present && mirror === null,
   };
 }
 
@@ -288,6 +318,139 @@ function normalizeBridgeCacheReport(raw: unknown): BridgePagesCacheReport {
     privateBytes: Math.max(0, num(raw, 'private_bytes') ?? num(session, 'bytes') ?? 0),
     privatePages: Math.max(0, num(raw, 'private_pages', 'private_entries') ?? num(session, 'blocks') ?? 0),
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* OpenWeb mirroring: signed provenance + bridge-local state          */
+/* ------------------------------------------------------------------ */
+
+export const MIRROR_MAX_OPERATOR_CHARS = 64;
+export const MIRROR_MAX_SANITIZER_CHARS = 32;
+export const MIRROR_MAX_SOURCE_URL_BYTES = 256;
+export const MIRROR_MAX_ERROR_CHARS = 120;
+
+/**
+ * Parse the signed `mirror` map from a verified site detail (`pages-mirroring.md` §5.1).
+ *
+ * A malformed map is never repaired or guessed at: `present` lets the caller show
+ * "Provenance could not be verified" instead of claiming a source. Source URLs are
+ * validated against the documented fetch policy (HTTPS, port 443, no userinfo/query/
+ * fragment, ≤ 256 bytes) so a hostile manifest cannot smuggle a link into the UI.
+ */
+export function parsePageMirror(
+  raw: unknown,
+  expectedPaths?: string[],
+): { present: boolean; mirror: PageMirrorProvenance | null; valid: boolean } {
+  if (raw === undefined || raw === null) return { present: false, mirror: null, valid: true };
+  if (!isRecord(raw)) return { present: true, mirror: null, valid: false };
+
+  const operator = str(raw, 'operator') ? sanitizePageText(str(raw, 'operator')!).trim() : '';
+  const sanitizer = str(raw, 'sanitizer') ? sanitizePageText(str(raw, 'sanitizer')!).trim() : '';
+  if (
+    !operator ||
+    !sanitizer ||
+    /[\n\r\t]/.test(operator) ||
+    /[\n\r\t]/.test(sanitizer) ||
+    Array.from(operator).length > MIRROR_MAX_OPERATOR_CHARS ||
+    Array.from(sanitizer).length > MIRROR_MAX_SANITIZER_CHARS
+  ) {
+    return { present: true, mirror: null, valid: false };
+  }
+
+  if (!Array.isArray(raw.pages)) return { present: true, mirror: null, valid: false };
+  const pages: PageMirrorPage[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.pages) {
+    if (!isRecord(entry)) return { present: true, mirror: null, valid: false };
+    const path = str(entry, 'path');
+    const sourceUrl = str(entry, 'source_url', 'sourceUrl', 'url');
+    if (!path || !isValidPagePath(path) || !sourceUrl || seen.has(path)) {
+      return { present: true, mirror: null, valid: false };
+    }
+    if (new TextEncoder().encode(sourceUrl).length > MIRROR_MAX_SOURCE_URL_BYTES) {
+      return { present: true, mirror: null, valid: false };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(sourceUrl);
+    } catch {
+      return { present: true, mirror: null, valid: false };
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol !== 'https:' ||
+      (parsed.port !== '' && parsed.port !== '443') ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      sourceUrl.includes('?') ||
+      sourceUrl.includes('#') ||
+      !host ||
+      host.endsWith('.')
+    ) {
+      return { present: true, mirror: null, valid: false };
+    }
+    seen.add(path);
+    pages.push({ path, sourceUrl, sourceHost: host });
+  }
+
+  if (expectedPaths && expectedPaths.length > 0) {
+    if (pages.length !== expectedPaths.length) return { present: true, mirror: null, valid: false };
+    const expected = new Set(expectedPaths);
+    if (pages.some((page) => !expected.has(page.path))) return { present: true, mirror: null, valid: false };
+  }
+
+  pages.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  const state = normalizePageMirrorState(raw);
+  return {
+    present: true,
+    mirror: { operator, sanitizer, pages, ...state },
+    valid: true,
+  };
+}
+
+/** Parse the optional bridge-local mirror state block (metadata, never signed). */
+export function normalizePageMirrorState(raw: unknown): PageMirrorState {
+  if (!isRecord(raw)) return {};
+  const state = isRecord(raw.state) ? { ...raw, ...raw.state } : raw;
+  const mirror = isRecord(raw.mirror) ? raw.mirror : null;
+  const source = mirror ? { ...state, ...mirror } : state;
+  const timestamp = (record: Record<string, unknown>, ...keys: string[]): number | null => {
+    const value = num(record, ...keys);
+    return value !== null && value > 0 ? value : null;
+  };
+  const result: PageMirrorState = {};
+  const lastChecked = timestamp(source, 'last_checked_ms', 'lastCheckedMs', 'last_check_ms');
+  const lastSuccess = timestamp(source, 'last_success_ms', 'lastSuccessMs', 'fetched_at_ms', 'fetchedAtMs');
+  const nextCheck = timestamp(source, 'next_check_ms', 'nextCheckMs');
+  const publishedVersion = num(source, 'published_version', 'publishedVersion', 'version');
+  const failures = num(source, 'consecutive_failures', 'consecutiveFailures', 'failures');
+  const bytes = num(source, 'bytes', 'published_bytes', 'size');
+  const error = str(source, 'last_error', 'lastError', 'error');
+  if (lastChecked !== null) result.lastCheckedMs = lastChecked;
+  if (lastSuccess !== null) result.lastSuccessMs = lastSuccess;
+  if (nextCheck !== null) result.nextCheckMs = nextCheck;
+  if (publishedVersion !== null) result.publishedVersion = Math.max(0, Math.floor(publishedVersion));
+  if (failures !== null) result.consecutiveFailures = Math.max(0, Math.floor(failures));
+  if (bytes !== null) result.bytes = Math.max(0, Math.floor(bytes));
+  if (error) result.lastError = sanitizePageText(error).slice(0, MIRROR_MAX_ERROR_CHARS);
+  if (source.stale === true) result.stale = true;
+  if (source.source_gone === true || source.sourceGone === true) result.sourceGone = true;
+  const hash = str(source, 'source_sha256', 'sourceSha256');
+  if (hash && /^[0-9a-f]{64}$/.test(hash)) result.sourceSha256 = hash;
+  return result;
+}
+
+function mirrorForDetail(
+  raw: unknown,
+  detail: PageSiteDetail,
+  pagePaths: string[],
+): { mirror: PageMirrorProvenance | null; mirrorUnverified: boolean } {
+  const parsed = parsePageMirror(raw, pagePaths);
+  if (!parsed.present) return { mirror: null, mirrorUnverified: false };
+  if (!parsed.valid || !parsed.mirror || !detail.verified || detail.demo === true || detail.private) {
+    return { mirror: null, mirrorUnverified: true };
+  }
+  return { mirror: parsed.mirror, mirrorUnverified: false };
 }
 
 /* ------------------------------------------------------------------ */

@@ -1,9 +1,10 @@
 # Remote operations: MCP over HTTP, gateways and multi-backbone links
 
-Operator guide for OpenMesh v0.7.0. It covers the three ways a bridge can reach beyond its local
-radios: the opt-in **MCP HTTP transport** for remote AI agents, **gateways** (signed webhooks in
-both directions) with adapter recipes for Matrix, SMS and email, and **multiple backbone links**
-for redundancy. It assumes a bridge running on `http://127.0.0.1:8787` with the token at
+Operator guide for OpenMesh v0.7.0 (features carried into v1.0.x). It covers the three ways a bridge
+can reach beyond its local radios: the opt-in **MCP HTTP transport** for remote AI agents,
+**gateways** (signed webhooks in both directions) with adapter recipes for Matrix, SMS and email,
+and **multiple backbone links** for redundancy. It assumes a bridge running on
+`http://127.0.0.1:8787` with the token at
 `~/.config/openmesh/bridge-token` and the data directory at `~/.openmesh` (defaults; adjust if you
 used `--data-dir`, `--token-file` or a container layout).
 

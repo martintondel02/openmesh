@@ -493,7 +493,11 @@ So on a five-page site, **the whole delta is below 1 KiB only when the changed p
 311 B or smaller** (712 + 311 = 1 023 B). That is not a property of the format; it is the price of
 carrying a complete signed manifest (567 B here) plus mandatory bindings.
 
-### 9.4 Restating "typical update 100–800 B"
+### 9.4 Restating "typical update 100–800 B" — owner decision (2026-12-15)
+
+**Confirmed:** the honest payload+envelope phrasing below is the accepted metric. ROADMAP, the
+pages design and the fixture notes now say "100–800 B of changed content; ≈1 KiB signed delta
+envelope". No compact delta format is planned unless field data says it matters.
 
 The ROADMAP §4.3 target says "typical update (status, post, sensor): 100–800 B delta", and the v0.9
 exit criterion says "typical update < 1 KiB". This contract measures the **carried block payload**

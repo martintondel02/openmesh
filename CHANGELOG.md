@@ -7,6 +7,17 @@ explicitly.
 
 ## [Unreleased]
 
+### Changed
+- Owner decisions recorded (2026-12-15, delegated to the agent team with "choose what is best for
+  users"): **ADR-0019 OpenWeb mirroring accepted** with all recommended defaults (dedicated mirror
+  key, text-only sanitizer, signed provenance, pinned mirrors, 4-page/4 KiB limits, 30-day takedown
+  grace, off by default until external review), **ADR-0015 accepted**, **ADR-0016 design accepted**
+  with OBB/2 still default-off pending external crypto review, and the delta metric restated
+  honestly as **100–800 B of changed content inside a ≈1 KiB signed envelope** (ROADMAP, pages
+  contract and fixture notes updated). Adds a user-facing feature overview + getting-started/user
+  guide and owner-gate artifacts (field-QA plan, external security-review packet).
+
+
 ### Security
 - Static-analysis hardening from the open CodeQL code-scanning alerts: the AVIF encoder worker no
   longer accepts an absolute WASM URL over `postMessage` (it derives the fixed asset itself and

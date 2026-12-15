@@ -5,9 +5,9 @@ than a paragraph, it links to the topic that explains it.
 
 ## What it is
 
-OpenMesh is a local-first mesh networking stack: a bridge daemon, a web app, optional radios, and —
-in v0.3.0 — a local MCP server so AI agents can help operate it. It is not a hosted messaging
-service and it has no accounts.
+OpenMesh is a local-first mesh networking stack: a bridge daemon, a web app, optional radios, and a
+local MCP server so AI agents can help operate it. It is not a hosted messaging service and it has
+no accounts.
 
 ## Why it matters
 
@@ -42,9 +42,28 @@ links; it is not a high-bandwidth chat app.
 No for local radio meshes. A backbone (optional) needs a public TCP port or a VPN so distant
 meshes can connect.
 
+**What can it do today, and what is still missing?**
+It carries encrypted text and channels, small images and voice notes, positions and a live map,
+signed mesh pages, offline store-and-forward delivery and a backbone link, with an Android and a
+web client. It does **not** yet have an external security audit, cross-session forward secrecy, a
+dated real-radio field report, a signed release APK, an Android mesh-page pipeline, or WASM
+apps/feeds/forms. OpenWeb mirroring is opt-in and off by default pending external review, and
+there is no iOS app or app-store listing. The repository's `docs/FEATURES.md` keeps the full list.
+
+**Is OpenWeb mirroring available?**
+Mirroring is an operator feature, not something a reader turns on: a bridge can fetch a small list
+of public HTTPS pages, turn them into text-only mesh pages and sign the copy with a separate mirror
+key. It is **off by default**, limited to one mirror site and at most four pages, and clearly
+labelled "Mirrored copy" with the source host and operator. It is landing on `main` for the next
+release; it is not in v1.0.2, and the default will not change until an external security review
+signs off. No crawling, JavaScript sites, images or public mirror directory.
+
 **Is there a mobile app?**
-The v0.3.0 web client is a PWA and works in a phone browser; Android has a Compose scaffold, and
-Tauri packaging exists for desktop. Native mobile polish is on the roadmap.
+Yes, Android is a standalone client: the Rust engine runs on the phone and the radio is a BLE or
+USB companion. Releases carry a debug APK and, unless the owner configures the Android keystore, an unsigned
+release APK (sideload only; no Play Store/F-Droid listing); a verified signed release APK is
+owner-gated. The web client is installable as a PWA, and a
+Tauri desktop shell exists in the source tree. There is no iOS app.
 
 **Is it free/open source?**
 Yes, AGPL-3.0. You can self-host, modify and audit it; the repository's ADR 0008 records the licensing
@@ -66,7 +85,15 @@ however, drop or delay traffic, so trust your operator (or run your own).
 
 **Is the radio traffic encrypted?**
 Message bodies and resources are encrypted. Radio headers and timing are public, as with any
-radio. Backbone TCP links in v0.3.0 are plaintext; use a VPN/TLS wrapper on hostile networks.
+radio. An OBB/1 backbone is authenticated but its TCP leg is plaintext; OBB/2, which encrypts and
+mutually authenticates the session, is opt-in, off by default and not externally reviewed. Use a
+VPN/TLS wrapper for OBB/1 on hostile networks.
+
+**Is OpenMesh audited?**
+No. There has been no external security review of OMP/1, OBB/2, the identity backup format or the
+mirroring sanitizer. That is why the project says "engineering-complete, review pending" rather
+than "audited" or "recommended for real use". The scope a reviewer would cover is the
+`docs/operations/security-review-packet.md` file in the repository.
 
 **What does "verified contact" mean?**
 You compared the contact's fingerprint/key out of band. It means the key has not silently changed;
@@ -77,8 +104,10 @@ They can copy a display name, but channel messages are signed by node identities
 signature/node id reveals the real sender. Compare node ids for important decisions.
 
 **Is there forward secrecy?**
-Not for static-DH direct messages in v0.3.0; OMP/2 ratchets are planned. Channels rely on the
-shared key, so re-create the channel if a member leaves and you need a clean break.
+Not across sessions in OMP/1. Direct messages use static-ECDH-derived keys and channels use a
+shared key, so a recovered identity seed can decrypt captured direct messages. OMP/2 ratchets are
+planned; per-session forward secrecy exists only in the opt-in OBB/2 backbone transport. Re-create
+a channel if a member leaves and you need a clean break.
 
 **Can I use my own radio hardware?**
 Supported LoRa boards and companion/Bluetooth radios are documented in the repository's hardware

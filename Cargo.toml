@@ -45,6 +45,13 @@ futures-util = "0.3"
 # storage / serial
 redb = "2"
 serialport = { version = "4", default-features = false }
+# html parsing and text normalization for the OpenWeb mirror sanitizer (ADR-0019)
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+unicode-normalization = "0.1"
+encoding_rs = "0.8"
+url = "2"
+percent-encoding = "2"
 # cli / logging
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"

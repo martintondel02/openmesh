@@ -1,9 +1,10 @@
 # Advanced cookbook
 
 Practical recipes for people who already have a working mesh and want to tune, automate or scale
-it. Every recipe lists **goal**, **when to use it**, the **commands/config**, how to **verify**, and
-the **rollback**. Assumes OpenMesh v0.3.0, a Unix-like host and a bridge running on the default
-`http://127.0.0.1:8787` unless stated.
+it. New to OpenMesh? Start with the [user guide](user-guide.md) and the
+[capability matrix](../FEATURES.md). Every recipe lists **goal**, **when to use it**, the
+**commands/config**, how to **verify**, and the **rollback**. Assumes OpenMesh v1.0.x, a Unix-like
+host and a bridge running on the default `http://127.0.0.1:8787` unless stated.
 
 > Conventions: `TOKEN=$(cat ~/.config/openmesh/bridge-token)`; API calls use
 > `curl -fsS -H "Authorization: Bearer $TOKEN"`. All settings can also be changed in the panel or
@@ -92,7 +93,8 @@ Notes:
   lives in `~/.openmesh/backbone.json` and is printed once on first run; rotate with
   `openmesh-cli backbone rotate-token`.
 - If the gateway cannot install WireGuard, TLS-wrap the port with nginx `stream` +
-  `stunnel` (see `packaging/examples/`). OBB/1 itself is plaintext in v0.3.0.
+  `stunnel` (see `packaging/examples/`). OBB/1 itself is plaintext; OBB/2 is opt-in, off by
+default and not externally reviewed.
 - `max_peers`, `allowlist` and `--open` are in the backbone help topic; never leave `--open` on a
   public port.
 

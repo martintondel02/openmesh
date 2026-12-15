@@ -416,6 +416,7 @@ export class PagesRepository {
     const provenance: PageProvenance = {
       site,
       shortSite: shortSiteKey(site),
+      path: pageSummary.path,
       version,
       updatedMs: page.updatedMs ?? detail.updatedMs,
       verified: effectiveVerified,
@@ -427,6 +428,8 @@ export class PagesRepository {
       storage: cacheStatus === 'saved' ? 'device' : cacheStatus === 'session-only' ? 'session' : 'none',
       stale: false,
       availableVersion: update?.status === 'update-available' ? update.availableVersion : null,
+      mirror: page.mirror ?? detail.mirror ?? null,
+      mirrorUnverified: page.mirrorUnverified === true || detail.mirrorUnverified === true,
     };
 
     return {
@@ -831,6 +834,7 @@ export class PagesRepository {
     const provenance: PageProvenance = {
       site: record.site,
       shortSite: shortSiteKey(record.site),
+      path: record.path,
       version: record.version,
       updatedMs: record.updatedMs,
       verified: record.verified,
@@ -842,6 +846,8 @@ export class PagesRepository {
       storage: record.private ? 'session' : 'device',
       stale: record.stale === true,
       availableVersion: update?.status === 'update-available' ? update.availableVersion : null,
+      mirror: site.mirror ?? null,
+      mirrorUnverified: site.mirrorUnverified === true,
     };
     return {
       ok: true,

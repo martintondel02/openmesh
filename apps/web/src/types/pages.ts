@@ -99,6 +99,44 @@ export interface PageLoadedImage {
   hashChecked: boolean;
 }
 
+/**
+ * Signed mirror provenance for one page (`pages-mirroring.md` §5.1).
+ *
+ * The bridge exposes the verified manifest's `mirror` map; this client never invents a
+ * source. The source URL is public attribution and is rendered as text/copy only, never
+ * as a clickable external link (`pages-mirroring.md` §9.2).
+ */
+export interface PageMirrorPage {
+  path: string;
+  /** Canonical `https://…` source URL from the signed mirror map. */
+  sourceUrl: string;
+  /** Host part of `sourceUrl`, for the provenance bar; never used as a link. */
+  sourceHost: string | null;
+}
+
+/** Optional bridge-local mirror state attached to a verified mirror site detail. */
+export interface PageMirrorState {
+  lastCheckedMs?: number | null;
+  lastSuccessMs?: number | null;
+  nextCheckMs?: number | null;
+  lastError?: string | null;
+  consecutiveFailures?: number | null;
+  stale?: boolean;
+  sourceGone?: boolean;
+  publishedVersion?: number | null;
+  sourceSha256?: string | null;
+  bytes?: number | null;
+}
+
+export interface PageMirrorProvenance extends PageMirrorState {
+  /** Mirror operator label from the signed `mirror` map. */
+  operator: string;
+  /** Sanitizer profile from the signed `mirror` map (`omp-mirror-html/1`). */
+  sanitizer: string;
+  /** One signed source entry per manifest page, sorted by path. */
+  pages: PageMirrorPage[];
+}
+
 export interface PageSiteDetail extends PageSiteSummary {
   pages: PageSummary[];
   assets: PageAssetSummary[];
@@ -111,6 +149,13 @@ export interface PageSiteDetail extends PageSiteSummary {
   bodyHash?: string | null;
   /** True when the site metadata itself came from this device's cache. */
   fromCache?: boolean;
+  /** Verified signed mirror provenance; absent means the site is authored. */
+  mirror?: PageMirrorProvenance | null;
+  /**
+   * True when the bridge exposed a `mirror` map that could not be read safely. The UI
+   * then says provenance could not be verified and never claims a source.
+   */
+  mirrorUnverified?: boolean;
 }
 
 /** Result of comparing a saved manifest snapshot with the one the bridge offers. */
@@ -183,12 +228,18 @@ export interface PageSourcePage {
   cachedAtMs?: number | null;
   /** The source itself re-hashed the block (demo fixture path). */
   blockHashChecked?: boolean;
+  /** Verified signed mirror provenance, when this response carried it. */
+  mirror?: PageMirrorProvenance | null;
+  /** A mirror map was present but could not be read safely. */
+  mirrorUnverified?: boolean;
 }
 
 /** Provenance shown above every rendered page (pages.md §7.3). */
 export interface PageProvenance {
   site: string;
   shortSite: string;
+  /** Page path this provenance belongs to (used to select its signed mirror source). */
+  path?: string;
   version: number;
   updatedMs: number | null;
   verified: boolean;
@@ -208,6 +259,13 @@ export interface PageProvenance {
   stale?: boolean;
   /** Newer manifest version the user can switch to, when `stale` is true. */
   availableVersion?: number | null;
+  /**
+   * Verified signed mirror provenance. When present the provenance bar must say
+   * "Mirrored copy", name the operator/source host and never present it as authored.
+   */
+  mirror?: PageMirrorProvenance | null;
+  /** A mirror map was present but could not be read safely; do not claim a source. */
+  mirrorUnverified?: boolean;
 }
 
 export type PageFailureKind =

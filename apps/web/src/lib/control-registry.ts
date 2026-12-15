@@ -37,6 +37,7 @@ export const CONTROL_REGISTRY: ControlEntry[] = [
   { id: 'pages.links', screen: 'pages', label: 'Page links', helpKey: 'pages.links', audience: 'beginner' },
   { id: 'pages.image', screen: 'pages', label: 'Page image', helpKey: 'pages.image', audience: 'beginner' },
   { id: 'pages.catalog', screen: 'pages', label: 'Public site catalog', helpKey: 'pages.catalog', audience: 'beginner' },
+  { id: 'pages.mirror', screen: 'pages', label: 'Mirrored copy', helpKey: 'pages.mirror', audience: 'beginner' },
 
   /* settings — node & radio */
   { id: 'settings.node.name', screen: 'settings', label: 'Node name', helpKey: 'settings.node.name', audience: 'beginner' },

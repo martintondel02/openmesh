@@ -61,12 +61,14 @@ renderer parity, `pages serve`, Playwright), v1.0 adds composite `(sender, msg_i
 (bridge schema v2 migration plus engine/FFI step 2), opt-in OBB/2 mutual-auth backbone sessions
 behind a default-off `protocol` flag, the Android and firmware ADR-0017 data-safety work,
 passphrase-encrypted identity backup/restore, Vite 8, and release automation with a version checker
-and runbook. The tree carries **628 Rust tests**, **569 web tests**, **274 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical
+and runbook. The tree carries **683 Rust tests**, **607 web tests**, **274 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical
 since v0.5 and OMP/1 has no wire change. **Owner-gated, not claimed complete:** real-radio field QA
 (the first-load target is still a computed ≤ 15 s estimate, not a measurement), signed-APK
 keystore secrets, external crypto/security review of OBB/2 and the identity-backup format,
-ADR-0015/0016 owner acceptance, ADR-0017 device/hardware QA, the delta-envelope metric decision
-(1,003 B on the wire / 291 B carried), and OpenWeb mirroring (ADR-0019 sign-off pending).
+ADR-0015/0016 owner acceptance (accepted 2026-12-15; ADR-0016 activation still waits on external
+review), ADR-0017 device/hardware QA, ADR-0019 external security review for mirroring (accepted
+and implemented, off by default), and the delta-envelope metric (settled 2026-12-15: changed
+content 100–800 B inside a ≈1 KiB signed envelope).
 
 ---
 
@@ -123,7 +125,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 | First page | ≤ 2 KiB index document; first paint ≤ 3.5 KiB and ≤ 15 s channel airtime at `MEDIUM_FAST` (computed estimate; the cached bundle prefetches in the background) |
 | Small site bundle | ≤ 8–16 KiB, fetched once and cached |
 | Cached navigation | instant (0 airtime) |
-| Typical update (status, post, sensor) | 100–800 B delta |
+| Typical update (status, post, sensor) | 100–800 B of changed content; ≈ 1 KiB signed delta envelope (vs 2.3 KiB full re-send) |
 | Renderer parity | web + Android render the same schema (golden page fixtures) |
 | Safety | no remote code by default; signed manifests; explicit actions only |
 
@@ -159,17 +161,18 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 - Exit criteria:
   - [x] typical update under 1 KiB: the five-page fixture update carries **291 B** of changed page
     bytes in a **1,003 B** signed delta envelope (57 % smaller than a 2,338 B full transfer). The
-    "100–800 B" ROADMAP wording predates the envelope measurement; the envelope-vs-payload metric
-    is an open owner decision ([pages-deltas.md §9.4](design/pages-deltas.md)), not a silent edit.
+    "100–800 B" wording measures changed content; the whole signed delta envelope is ≈ 1 KiB. Owner
+    confirmed this payload+envelope phrasing on 2026-12-15 ([pages-deltas.md §9.4](design/pages-deltas.md)).
   - [x] a cached page survives the site going offline (bridge + device caches, session-private
     rules preserved).
   - [x] two clients render the same site: web reference renderer and Android both replay the same
     golden fixtures, and Android now verifies manifests/block hashes through the Rust core.
   - [x] cache quotas enforced on a flash-constrained board (opt-in firmware cache, 16–64 KiB
     ceilings, LRU/quota host tests and four board builds).
-  - [ ] mirroring is opt-in and audited: [ADR-0019](adr/0019-openweb-mirroring.md) and the
-    [mirroring contract](design/pages-mirroring.md) are proposed; implementation waits for owner
-    sign-off, so v0.9.0 ships without it and documents the gap.
+  - [x] mirroring is opt-in and audited: [ADR-0019](adr/0019-openweb-mirroring.md) accepted
+    2026-12-15 (all recommended defaults) and implemented as an off-by-default bridge feature with
+    REST/CLI/web/MCP surfaces, signed provenance and activity metadata. The default stays off
+    until the external security review; v0.9.0 shipped before this item landed.
 
 #### v1.0 — Field-ready *(engineering shipped in v1.0.x, 2026-12-15; owner QA/review outstanding)*
 
@@ -208,11 +211,19 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   - [ ] external crypto/security review findings triaged and fixed — **owner/external review**;
     this also gates flipping OBB/2's default and the ADR-0015/0016/0019 acceptances.
 
-#### v1.1 — Apps & interop *(2–4 focused weeks)*
+#### v1.1 — OpenWeb completion + Apps & interop *(in progress)*
 
-- Feeds, forms and declarative actions; optional **signed WASM app bundles** with a capability-scoped
-  sandbox (opt-in, high-bandwidth links only); NomadNet/Micron importer; direct Matrix/email
-  connectors on top of the gateway framework; richer charts/tables.
+- **OpenWeb completion (agent-doable):** OpenWeb mirroring is accepted
+  ([ADR-0019](adr/0019-openweb-mirroring.md), all recommended defaults confirmed 2026-12-15) and is
+  implemented as an opt-in, off-by-default bridge feature: HTTPS fetch with SSRF/allowlist limits,
+  the deterministic `omp-mirror-html/1` sanitizer, a dedicated mirror key, signed provenance,
+  refresh/versioning/takedown, REST + CLI + web labels, and an MCP read tool. Android gets the real
+  page pipeline over the mesh (flow-C client, page-resource ingest, verified on-device cache,
+  catalog parity) so pages work beyond the bundled fixture. Remaining small gaps: web/CLI/MCP-
+  initiated flow-C pulls, message → `om://` link action, image/asset deltas, MCP catalog read tool.
+- **Apps & interop:** feeds, forms and declarative actions; optional **signed WASM app bundles**
+  with a capability-scoped sandbox (opt-in, high-bandwidth links only); NomadNet/Micron importer;
+  direct Matrix/email connectors on top of the gateway framework; richer charts/tables.
 - Exit criteria: an interactive checklist/board app works offline-first from a cached bundle; WASM
   apps are signed, sandboxed and clearly labelled; NomadNet content imports into OMPage without
   hand editing.
@@ -306,7 +317,7 @@ review/device QA → release notes. Contributions are closed for now (auto-close
 2. ~~Bundle size caps and cache quota defaults per board class.~~ Decided: block caps follow the
    existing profile policy; bridge quota defaults are in ADR-0013. Per-board-class numbers stay
    v0.9.
-3. Mirroring policy — deferred to ADR-0019 (v0.9).
+3. ~~Mirroring policy.~~ Decided: [ADR-0019](adr/0019-openweb-mirroring.md) accepted 2026-12-15 (opt-in, dedicated key, sanitizer `omp-mirror-html/1`, 30-day takedown grace, off until external review).
 4. ~~Whether pages are served from bridge, room server, repeater or all.~~ Decided: bridge-only
    durable cache in v0.8; client cache for rendered pages; room-server/repeater opt-in v0.9.
 5. WASM app sandbox threat model before v1.1 — deferred to ADR-0020.

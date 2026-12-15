@@ -30,7 +30,7 @@ curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/i
 
 The script:
 
-1. resolves the latest release (or a version you pin with `--version v0.3.0`);
+1. resolves the latest release (or a version you pin with `--version v1.0.2`);
 2. downloads the binary archive and the web bundle and verifies both against the release's
    `SHA256SUMS.txt` — a mismatch aborts before anything is installed;
 3. installs to user paths (no root): binaries in `~/.local/bin`, web in
@@ -38,7 +38,7 @@ The script:
 4. creates `~/.openmesh` (data) and `~/.config/openmesh` (API token) with owner-only permissions;
 5. prints the panel URL, the command to start a backbone, firewall hints and a `PATH` note.
 
-Useful options: `--dry-run` (show the plan), `--version v0.3.0` (pin), `--system` (install under
+Useful options: `--dry-run` (show the plan), `--version v1.0.2` (pin), `--system` (install under
 `/usr/local` and `/usr/share/openmesh`, asks for sudo), `--service` (install a systemd user
 service), `--no-web`, `--uninstall`. Re-running the installer is the supported upgrade path.
 
@@ -48,19 +48,19 @@ Download these files from the [releases page](https://github.com/martintondel02/
 
 | Asset | Contents |
 | --- | --- |
-| `openmesh-v0.3.0-linux-x86_64.tar.gz` | binaries + LICENSE + NOTICE + README (macOS: `-macos-arm64`, Windows: `-windows-x86_64` with `.exe`) |
-| `openmesh-web-v0.3.0.tar.gz` | `dist/` — the web app |
+| `openmesh-v1.0.2-linux-x86_64.tar.gz` | binaries + LICENSE + NOTICE + README (macOS: `-macos-arm64`, Windows: `-windows-x86_64` with `.exe`) |
+| `openmesh-web-v1.0.2.tar.gz` | `dist/` — the web app |
 | `SHA256SUMS.txt` | checksums for all assets |
 
 Verify, then copy:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing      # macOS: shasum -a 256 -c …
-tar -xzf openmesh-v0.3.0-linux-x86_64.tar.gz
+tar -xzf openmesh-v1.0.2-linux-x86_64.tar.gz
 mkdir -p ~/.local/bin ~/.local/share/openmesh/web ~/.openmesh
-cp openmesh-v0.3.0-linux-x86_64/openmesh-bridge ~/.local/bin/
-cp openmesh-v0.3.0-linux-x86_64/openmesh-cli ~/.local/bin/
-tar -xzf openmesh-web-v0.3.0.tar.gz
+cp openmesh-v1.0.2-linux-x86_64/openmesh-bridge ~/.local/bin/
+cp openmesh-v1.0.2-linux-x86_64/openmesh-cli ~/.local/bin/
+tar -xzf openmesh-web-v1.0.2.tar.gz
 cp -R dist/. ~/.local/share/openmesh/web/
 ```
 

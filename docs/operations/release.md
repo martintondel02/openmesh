@@ -57,7 +57,8 @@ them can be satisfied by this tooling, a green CI run, or a successful Release w
 1. **Field QA on real radios.** Dated field validation of range/profile/duty, text + ACK, media
    round-trip, store-and-forward through a repeater, backbone + Openflare, and the power budget.
    Simulator and demo-mode results are not field QA. Until the owner has this report, the honest
-   status is “source + CI, field QA pending”, not “recommended for real use”.
+   status is “source + CI, field QA pending”, not “recommended for real use”. The plan, test
+   matrix and dated report template are in [field-qa.md](field-qa.md).
 2. **Android release keystore.** The Release workflow only builds a signed release APK when the
    `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
    `ANDROID_KEY_PASSWORD` repository secrets are configured. Without them, CI produces a debug APK
@@ -65,11 +66,16 @@ them can be satisfied by this tooling, a green CI run, or a successful Release w
    keystore and a verified signature, plus the owner's Play/F-Droid decision.
 3. **External security review.** OBB/2 mutual authentication and sealed sessions, the identity
    backup/restore format and the storage-key migration still need external crypto/protocol review
-   and owner acceptance. OBB/2 is experimental and never enabled by default. Findings must be
-   triaged and fixed before a full v1.0 claim.
+   and owner acceptance. OBB/2 is experimental and never enabled by default. The ADR-0019 mirroring
+   fetch client/sanitizer has its own external-review gate before `enabled=true`; until then it
+   ships off. Findings must be triaged and fixed before a full v1.0 claim. The scope, artifacts,
+   reviewer checklist and blocked claims are in
+   [security-review-packet.md](security-review-packet.md).
 
-Other owner decisions that are not automated: the OpenWeb mirroring/ADR-0019 sign-off, the
-composite-storage-key engine step, and any change to the “100–800 B” delta metric wording. The
+Other owner decisions that are not automated: the OpenWeb mirroring activation review (ADR-0019 is
+accepted; mirroring stays opt-in/`enabled=false` until the external review), the
+composite-storage-key engine step (the delta wording was settled on 2026-12-15: changed content
+100–800 B, signed envelope ≈1 KiB). The
 release runbook does not override them.
 
 If any of the three gates above is open, cut the release with an honest caveat (as v0.9.0 did) or

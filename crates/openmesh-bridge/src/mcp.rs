@@ -272,7 +272,7 @@ impl HttpClient {
         });
         let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         if status != 0 && !(200..300).contains(&status) {
-            return Err(http_error(status, &value));
+            return Err(http_error(status, &value, path));
         }
         Ok(HttpOutcome {
             value,
@@ -282,7 +282,7 @@ impl HttpClient {
     }
 }
 
-fn http_error(status: u16, value: &Value) -> ToolError {
+fn http_error(status: u16, value: &Value, path: &str) -> ToolError {
     let body_code = value.get("code").and_then(|v| v.as_str());
     let message = value
         .get("message")
@@ -293,7 +293,9 @@ fn http_error(status: u16, value: &Value) -> ToolError {
         (401 | 403, _) => ("unauthorized", "agents"),
         (404, Some(code)) => (code, "troubleshooting"),
         (404, None) => ("not_found", "troubleshooting"),
+        (400, Some(code)) if path.starts_with("/api/pages/mirror") => (code, "pages"),
         (400, Some(code)) => (code, "getting-started"),
+        (409, Some(code)) if path.starts_with("/api/pages/mirror") => (code, "pages"),
         (409, Some(code)) => (code, "radio-and-region"),
         (429, _) => ("rate_limited", "agents"),
         (503, _) => ("unavailable", "troubleshooting"),
@@ -492,6 +494,13 @@ fn tool_catalog() -> Vec<ToolDef> {
             input_schema: schema(json!({}), &[]),
         },
         ToolDef {
+            name: "openmesh_pages_mirror",
+            description: "Read the local OpenWeb mirror policy and per-entry refresh metadata: enabled/off, operator, mirror site key, allowlist, entry state, versions and errors. Metadata only — no page text or source bodies.",
+            write: false,
+            confirm: false,
+            input_schema: schema(json!({}), &[]),
+        },
+        ToolDef {
             name: "openmesh_send_message",
             description: "Send an end-to-end encrypted direct message. Requires the recipient to be known (announce / contact).",
             write: true,
@@ -672,6 +681,23 @@ fn tool_catalog() -> Vec<ToolDef> {
                     "confirm": { "type": "boolean" }
                 }),
                 &["node_id", "confirm"],
+            ),
+        },
+        ToolDef {
+            name: "openmesh_pages_mirror_refresh",
+            description: "⚠ Request a manual refresh of one configured mirror entry, or every due entry. The bridge fetches the source within its manual-refresh limits and only signs a new version when the page set changed. Requires confirm:true.",
+            write: true,
+            confirm: true,
+            input_schema: schema(
+                json!({
+                    "entry": {
+                        "type": "string",
+                        "description": "entry id (optional; omit to refresh all due entries)",
+                        "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+                    },
+                    "confirm": { "type": "boolean", "description": "required explicit confirmation" }
+                }),
+                &["confirm"],
             ),
         },
         ToolDef {
@@ -1471,6 +1497,110 @@ impl McpServer {
                 );
                 Ok(ToolOutcome::new(text, report))
             }
+            "openmesh_pages_mirror" => {
+                let config = self.get("/api/pages/mirror").await?;
+                // `GET /api/pages/mirror` returns config + top-level aliases; per-entry
+                // state comes from `GET /api/pages/mirror/state`. Try the state read
+                // best-effort so a config-only response still gives an honest summary.
+                let (state, state_error) = if config.get("state").is_some() {
+                    (None, None)
+                } else {
+                    match self.get("/api/pages/mirror/state").await {
+                        Ok(state) => (Some(state), None),
+                        Err(error) => (None, Some(error.message)),
+                    }
+                };
+                let mut summary = mirror_summary(&config, state.as_ref());
+                if let Some(error) = state_error {
+                    summary["state_error"] = json!(error);
+                }
+                let entries = summary
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut text = String::from(
+                    if summary
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "OpenWeb mirroring is on. "
+                    } else {
+                        "OpenWeb mirroring is off (default); no source is fetched. "
+                    },
+                );
+                text.push_str(&format!(
+                    "Operator {}; mirror site key {}; {} configured entry/entries; version counter {}.",
+                    summary
+                        .get("operator")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("(bridge default)"),
+                    summary
+                        .get("mirror_site_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("not created yet"),
+                    entries.len(),
+                    summary
+                        .get("version_counter")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                ));
+                for entry in &entries {
+                    let id = entry.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
+                    let source = entry
+                        .get("source_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let state_text = if entry
+                        .get("source_gone")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "source gone; saved copy kept".to_string()
+                    } else if entry.get("stale").and_then(Value::as_bool).unwrap_or(false) {
+                        "source unavailable; saved copy kept".to_string()
+                    } else if let Some(error) = entry
+                        .get("last_error")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                    {
+                        format!("last refresh failed ({error})")
+                    } else if entry
+                        .get("last_success_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        "checked".to_string()
+                    } else {
+                        "not checked yet".to_string()
+                    };
+                    text.push_str(&format!(
+                        "\n- {} -> /{} enabled={} v{} {}",
+                        id,
+                        path,
+                        entry
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        entry
+                            .get("published_version")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        state_text,
+                    ));
+                    if !source.is_empty() {
+                        text.push_str(&format!(" source={source}"));
+                    }
+                }
+                text.push_str(
+                    "\nOnly metadata is returned. Page text and source bodies stay in the page store; use openmesh_pages_get to read a cached page.",
+                );
+                Ok(ToolOutcome::new(text, summary))
+            }
             "openmesh_send_message" => {
                 let mut body = json!({
                     "to": required_str(args, "to")?,
@@ -1747,6 +1877,43 @@ impl McpServer {
                     result,
                 ))
             }
+            "openmesh_pages_mirror_refresh" => {
+                let mut body = json!({ "confirm": true });
+                if let Some(entry) = args.get("entry").filter(|value| !value.is_null()) {
+                    let entry = entry.as_str().ok_or_else(|| {
+                        ToolError::new("bad_request", "entry must be a string", "pages")
+                    })?;
+                    if entry.is_empty()
+                        || entry.len() > 40
+                        || !entry
+                            .bytes()
+                            .next()
+                            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                        || !entry.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'_' | b'-')
+                        })
+                    {
+                        return Err(ToolError::new(
+                            "bad_request",
+                            "entry must match [a-z0-9][a-z0-9_-]{0,39}",
+                            "pages",
+                        ));
+                    }
+                    body["entry"] = json!(entry);
+                }
+                let result = self.post("/api/pages/mirror/refresh", body).await?;
+                let text = match result.get("entry").and_then(Value::as_str) {
+                    Some(entry) => format!(
+                        "Mirror refresh requested for entry {entry}. The bridge applies its manual-refresh limits and signs a new version only if the page set changed; the current saved copy is unchanged."
+                    ),
+                    None => String::from(
+                        "Mirror refresh requested for all due entries. The bridge applies its manual-refresh limits and signs a new version only if a page set changed; current saved copies are unchanged.",
+                    ),
+                };
+                Ok(ToolOutcome::new(text, result))
+            }
             "openmesh_pages_publish" => {
                 let manifest = required_str(args, "manifest")?;
                 let blocks = match args.get("blocks") {
@@ -2010,6 +2177,120 @@ impl ToolOutcome {
     }
 }
 
+/// Find one entry's local state in the bridge's `MirrorState.entries` map (or an array).
+fn mirror_entry_state<'a>(state: &'a Value, id: &str, path: &str) -> Option<&'a Value> {
+    let entries = state.get("entries")?;
+    if let Some(array) = entries.as_array() {
+        return array.iter().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(id)
+                || (entry.get("id").is_none()
+                    && entry.get("path").and_then(Value::as_str) == Some(path))
+        });
+    }
+    let object = entries.as_object()?;
+    object.get(id).or_else(|| {
+        object.values().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(id)
+                || entry.get("path").and_then(Value::as_str) == Some(path)
+        })
+    })
+}
+
+/// Build the metadata-only mirror summary returned by `openmesh_pages_mirror`.
+///
+/// Deliberately excludes page text, fetched HTML, conditional-GET values, source bodies
+/// and the retained manifest/envelope hex from local state. Source URLs are public signed
+/// provenance (never rendered as links).
+fn mirror_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn mirror_uint(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn mirror_bool(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn mirror_summary(payload: &Value, state: Option<&Value>) -> Value {
+    let config = payload.get("config").unwrap_or(payload);
+    let embedded = payload.get("state");
+    let state = state.or(embedded);
+    let mirror_info = payload.get("mirror");
+    let string = mirror_str;
+    let uint = mirror_uint;
+    let boolean = mirror_bool;
+    let configured_enabled = boolean(config, "enabled");
+    let effective_enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(configured_enabled);
+    let site_key = state
+        .and_then(|state| string(state, "mirror_site_key"))
+        .or_else(|| string(payload, "mirror_site_key"))
+        .or_else(|| mirror_info.and_then(|mirror| mirror.get("site_key").and_then(Value::as_str)));
+    let issue = |key: &str| {
+        mirror_info
+            .and_then(|mirror| mirror.get(key))
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                json!({
+                    "code": string(value, "code"),
+                    "message": string(value, "message"),
+                })
+            })
+    };
+    let mut entries = Vec::new();
+    if let Some(configured) = config.get("entries").and_then(Value::as_array) {
+        for entry in configured {
+            let id = string(entry, "id").unwrap_or("");
+            let path = string(entry, "path").unwrap_or("");
+            let state_entry = state.and_then(|state| mirror_entry_state(state, id, path));
+            let state_entry = state_entry.unwrap_or(&Value::Null);
+            entries.push(json!({
+                "id": id,
+                "path": path,
+                "source_url": string(entry, "source_url").unwrap_or(""),
+                "enabled": entry.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "refresh_s": uint(entry, "refresh_s"),
+                "has_state": !state_entry.is_null(),
+                "last_checked_ms": uint(state_entry, "last_checked_ms"),
+                "last_success_ms": uint(state_entry, "last_success_ms"),
+                "next_check_ms": uint(state_entry, "next_check_ms"),
+                "last_error": string(state_entry, "last_error"),
+                "consecutive_failures": uint(state_entry, "consecutive_failures"),
+                "source_gone": boolean(state_entry, "source_gone"),
+                "stale": boolean(state_entry, "stale"),
+                "published_version": state_entry
+                    .get("published_version")
+                    .and_then(Value::as_u64)
+                    .or_else(|| state_entry.get("version").and_then(Value::as_u64))
+                    .unwrap_or(0),
+                "output_bytes": uint(state_entry, "output_bytes"),
+            }));
+        }
+    }
+    json!({
+        "enabled": effective_enabled,
+        "configured_enabled": configured_enabled,
+        "operator": string(payload, "operator").or_else(|| string(config, "operator")).unwrap_or(""),
+        "allow_hosts": config.get("allow_hosts").cloned().unwrap_or_else(|| json!([])),
+        "mirror_site_key": site_key,
+        "address": mirror_info.and_then(|mirror| mirror.get("address").and_then(Value::as_str)),
+        "key_error": issue("key_error"),
+        "load_error": issue("load_error"),
+        "version_counter": payload
+            .get("version_counter")
+            .and_then(Value::as_u64)
+            .or_else(|| state.map(|state| uint(state, "version_counter")))
+            .unwrap_or(0),
+        "state_available": state.is_some(),
+        "limits": config.get("limits").cloned().unwrap_or(Value::Null),
+        "entries": entries,
+    })
+}
+
 /// Decode a cached page, honouring the bridge's transport MIME and falling back to the other
 /// encoding. A stale or incorrect hint must not stop a valid OMPage v1 document from rendering.
 fn decode_page(mime: &str, bytes: &[u8]) -> Result<(Page, PageEncoding), openmesh_core::Error> {
@@ -2265,6 +2546,8 @@ mod tests {
             "openmesh_help",
             "openmesh_pages_get",
             "openmesh_pages_cache",
+            "openmesh_pages_mirror",
+            "openmesh_pages_mirror_refresh",
             "openmesh_send_message",
             "openmesh_send_channel_message",
             "openmesh_share_position",
@@ -2318,6 +2601,7 @@ mod tests {
             vec![
                 "openmesh_rotate_backbone_token",
                 "openmesh_kick_backbone_peer",
+                "openmesh_pages_mirror_refresh",
                 "openmesh_pages_publish"
             ]
         );

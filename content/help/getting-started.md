@@ -23,6 +23,23 @@ hands: messages are sealed on your device and relayed by radios that cannot read
 means **nobody can reset your password or recover your identity for you** — the short setup below
 is what keeps you safe.
 
+## What it can and cannot do today
+
+You can use OpenMesh now for encrypted direct messages and group channels, delivery ticks and
+retries, offline delivery through a store-and-forward repeater, small images and voice notes,
+position sharing and a live map, signed mesh pages, a backbone between distant meshes, an Android
+client and a web client. AI agents can read your node through MCP and, if you allow it, send
+messages or change settings.
+
+It does **not** yet have an external security audit, cross-session forward secrecy, a dated
+real-radio field report, a signed release APK, an Android mesh-page pipeline, or WASM apps, feeds
+and forms. OpenWeb mirroring (copying a public web page into a clearly labelled mesh page) is
+opt-in and off by default, and it needs an external review before that changes. There is no iOS app
+and no app-store listing.
+
+The full, maintained list is `docs/FEATURES.md` in the repository. A demo or a simulator run is
+not a field guarantee — real range, battery life and media timing still need the field QA report.
+
 ## Quick start
 
 ### 1. Install (2 minutes)

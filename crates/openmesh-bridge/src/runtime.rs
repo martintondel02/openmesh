@@ -564,6 +564,8 @@ pub struct Shared {
     pub backbone_envelopes: Arc<AtomicUsize>,
     /// Authenticated webhook gateway manager (outbound worker + inbound auth).
     pub gateways: Arc<GatewayManager>,
+    /// Opt-in OpenWeb mirror manager (config/state/key/scheduler/publisher).
+    pub mirror: Arc<crate::mirror::MirrorManager>,
 }
 
 /// Emit one JSON event to every connected WebSocket/SSE client.
@@ -600,6 +602,8 @@ pub struct CoreRuntime {
     pub backbone: Arc<BackboneManager>,
     pub backbone_envelopes: Arc<AtomicUsize>,
     pub gateways: Arc<GatewayManager>,
+    /// Opt-in OpenWeb mirror manager (config/state/key/scheduler/publisher).
+    pub mirror: Arc<crate::mirror::MirrorManager>,
     /// Message ids injected by an inbound gateway, so they are not echoed to outbound webhooks.
     pub gateway_echo: HashSet<u32>,
     /// Outstanding flow-C requests, keyed by lowercase hex site key (one per site).
@@ -3302,6 +3306,10 @@ impl CoreRuntime {
         self.advance_page_fetches(now);
         self.expire_page_fetches(now);
         self.page_request_limiter.prune(now);
+        // OpenWeb mirroring: opt-in, off by default; the tick only schedules due entries.
+        self.mirror
+            .tick(now, self.config.profile(), self.config.region())
+            .await;
         // Low-rate frame/ACK counters for the controlled `--log debug` ACK-uplink diagnosis.
         let stats = self.engine.stats();
         tracing::debug!(

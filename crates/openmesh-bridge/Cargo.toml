@@ -42,13 +42,21 @@ http = "1"
 httparse = "1"
 sha2 = { workspace = true }
 # HTTPS client for outbound gateway webhooks (rustls; no system OpenSSL required).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 # SO_REUSEADDR/SO_REUSEPORT for the LAN transport (pure Rust).
 socket2 = "0.6"
 # Pure-Rust QR code generator for the backbone setup panel.
 qrcodegen = "1"
 # Hardware serial transport: opt-in only so the default build needs no libudev.
 serialport = { workspace = true, optional = true }
+# Bounded HTML5 parsing, URL handling and NFC normalization for the OpenWeb mirror sanitizer
+# (`docs/design/pages-mirroring.md` §4, ADR-0019). All permissive licences; see NOTICE.
+html5ever = { workspace = true }
+markup5ever_rcdom = { workspace = true }
+url = { workspace = true }
+percent-encoding = { workspace = true }
+unicode-normalization = { workspace = true }
+encoding_rs = { workspace = true }
 
 [features]
 default = []

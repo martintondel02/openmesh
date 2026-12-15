@@ -48,6 +48,8 @@ async fn start_bridge(dir: &Path) -> Bridge {
         backbone_enabled: false,
         backbone_overrides: ConfigOverrides::default(),
         backbone_join: None,
+        mirror_fetcher: None,
+        mirror_operator_key_path: None,
     };
     Bridge::start(options).await.expect("bridge starts")
 }
@@ -788,7 +790,7 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         .request(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }))
         .await;
     let tools = tools["result"]["tools"].as_array().expect("tools").clone();
-    assert_eq!(tools.len(), 30, "full MCP tool catalog");
+    assert_eq!(tools.len(), 32, "full MCP tool catalog");
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -802,6 +804,8 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         "openmesh_help",
         "openmesh_pages_get",
         "openmesh_pages_cache",
+        "openmesh_pages_mirror",
+        "openmesh_pages_mirror_refresh",
         "openmesh_pages_publish",
         "openmesh_send_message",
         "openmesh_rotate_backbone_token",
@@ -1043,7 +1047,11 @@ async fn mcp_read_only_hides_and_refuses_writes() {
     assert!(!tools.iter().any(|tool| tool["name"] == "openmesh_announce"
         || tool["name"] == "openmesh_send_message"
         || tool["name"] == "openmesh_pages_publish"));
-    for expected in ["openmesh_pages_get", "openmesh_pages_cache"] {
+    for expected in [
+        "openmesh_pages_get",
+        "openmesh_pages_cache",
+        "openmesh_pages_mirror",
+    ] {
         assert!(
             tools.iter().any(|tool| tool["name"] == expected),
             "read-only mode must keep {expected}"
@@ -1438,6 +1446,102 @@ async fn mcp_write_rate_limit_is_enforced() {
         limited["result"]["structuredContent"]["error"]["code"],
         "rate_limited"
     );
+    mcp.shutdown().await;
+    bridge.shutdown().await;
+}
+
+// --- OpenWeb mirroring MCP tools -------------------------------------------------------------
+
+#[tokio::test]
+async fn mcp_mirror_read_refresh_confirm_and_activity_attribution() {
+    let dir = TempDir::new().unwrap();
+    let bridge = start_bridge(dir.path()).await;
+    let mut mcp = spawn_mcp(bridge.addr, false, "mirror-test", None).await;
+
+    let tools = mcp
+        .request(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .await;
+    let tools = tools["result"]["tools"].as_array().expect("tools").clone();
+    let read_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("openmesh_pages_mirror"))
+        .expect("read-only mirror tool");
+    assert_eq!(read_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(read_tool["inputSchema"]["required"], json!([]));
+    let refresh_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("openmesh_pages_mirror_refresh"))
+        .expect("confirm-gated mirror refresh tool");
+    assert_eq!(refresh_tool["annotations"]["destructiveHint"], true);
+    assert_eq!(refresh_tool["inputSchema"]["required"], json!(["confirm"]));
+
+    let read = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "openmesh_pages_mirror", "arguments": {} }
+        }))
+        .await;
+    let result = &read["result"];
+    assert_ne!(result["isError"], true, "mirror read failed: {result}");
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["enabled"], false);
+    assert_eq!(structured["configured_enabled"], false);
+    assert_eq!(structured["entries"], json!([]));
+    assert_eq!(structured["state_available"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("off (default)"), "{text}");
+    assert!(!text.to_lowercase().contains("<html"), "{text}");
+
+    // The write tool is explicitly confirm-gated before dispatch.
+    let refused = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "openmesh_pages_mirror_refresh", "arguments": {} }
+        }))
+        .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        refused["result"]["structuredContent"]["error"]["code"],
+        "confirm_required"
+    );
+
+    // With confirm the call reaches the bridge; a disabled mirror is a stable error, not a crash.
+    let attempted = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_mirror_refresh",
+                "arguments": { "confirm": true }
+            }
+        }))
+        .await;
+    let attempted = &attempted["result"];
+    assert_eq!(attempted["isError"], true);
+    assert!(
+        attempted["structuredContent"]["error"]["code"]
+            .as_str()
+            .is_some(),
+        "{attempted}"
+    );
+    assert_eq!(
+        attempted["structuredContent"]["error"]["help_topic"],
+        "pages"
+    );
+
+    // Writes are audited with agent attribution and metadata only.
+    let activity = get(bridge.addr, "/api/activity?limit=20").await;
+    let entries = activity["entries"].as_array().expect("activity entries");
+    let refresh = entries
+        .iter()
+        .find(|entry| entry["path"] == json!("/api/pages/mirror/refresh"))
+        .expect("mirror refresh audited");
+    assert_eq!(refresh["source"], "agent:mirror-test");
+    assert_eq!(refresh["method"], "POST");
+    assert!(
+        !refresh.to_string().to_lowercase().contains("<html"),
+        "{refresh}"
+    );
+
     mcp.shutdown().await;
     bridge.shutdown().await;
 }

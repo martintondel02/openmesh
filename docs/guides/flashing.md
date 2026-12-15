@@ -237,5 +237,6 @@ pio test -e native
 * [Firmware README: build matrix, config keys, architecture](../../firmware/README.md)
 * [Status indicators: light/sound/button patterns](../design/indicators.md)
 * [Web flasher README](../../apps/flasher/README.md) · [CLI flasher README](../../tools/flash/README.md)
-* [Quick start](../QUICKSTART.md) · [Install guide](../INSTALL.md) · [Troubleshooting](troubleshooting.md)
+* [User guide](user-guide.md) · [Quick start](../QUICKSTART.md) · [Install guide](../INSTALL.md) ·
+  [Troubleshooting](troubleshooting.md)
 * [Identity backup and restore](../operations/identity-restore.md)

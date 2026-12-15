@@ -24,6 +24,7 @@ use crate::catalog::{
 };
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
+use crate::mirror::MirrorError;
 use crate::pages::{
     BlockContent, BlockRead, MAX_DELTA_BODY_BYTES, MAX_PUBLISH_BODY_BYTES, PageError, PageRead,
 };
@@ -43,6 +44,8 @@ const MAX_JSON_BODY: usize = 1024 * 1024;
 const MAX_SIGN_BODY_BYTES: usize = 16 * 1024;
 /// Maximum body for identity backup/restore (one base64 `OMBK1` envelope plus JSON framing).
 const MAX_IDENTITY_BACKUP_BODY: usize = 8 * 1024;
+/// Maximum body for mirror config writes (four entries plus limits; no page or source bytes).
+const MAX_MIRROR_BODY: usize = 64 * 1024;
 /// Maximum base64 backup string accepted by restore (the decoded cap is enforced by the module).
 const MAX_IDENTITY_BACKUP_B64: usize = 4096;
 /// Maximum concurrent HTTP/WS connections handled at once (loopback API; generous but bounded).
@@ -628,6 +631,18 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
             HttpResponse::json(outcome.status, outcome.body)
         }
         // --- OpenWeb pages (docs/design/pages.md §8/§10.3) --------------------------------
+        // --- OpenWeb URL mirroring (ADR-0019, docs/design/pages-mirroring.md §7.5) -----------
+        ("GET", "/api/pages/mirror") => {
+            HttpResponse::json(200, state.shared.mirror.config_payload().await)
+        }
+        ("PUT", "/api/pages/mirror") => mirror_put_route(request, state).await,
+        ("POST", "/api/pages/mirror/refresh") => mirror_refresh_route(request, state).await,
+        ("GET", "/api/pages/mirror/state") => {
+            HttpResponse::json(200, state.shared.mirror.state_payload().await)
+        }
+        ("DELETE", _) if path.starts_with("/api/pages/mirror/entries/") => {
+            mirror_delete_entry_route(request, state).await
+        }
         ("GET", "/api/pages/authoring-key") => HttpResponse::json(
             200,
             serde_json::json!({
@@ -648,7 +663,7 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
                     Err(e) => return catalog_error_response(e),
                 };
                 for site in &mut sites {
-                    if hints.contains(&site.site) {
+                    if hints.contains(&site.site) && site.source.is_none() {
                         site.source = Some("catalog".to_string());
                     }
                 }
@@ -1423,6 +1438,26 @@ fn summarize_activity(request: &HttpRequest) -> String {
         }
         ("DELETE", "/api/pages/catalog") => "clear page catalog".to_string(),
         ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
+        ("PUT", "/api/pages/mirror") => {
+            let enabled = body
+                .as_ref()
+                .and_then(|body| body.get("config").or(Some(body)))
+                .and_then(|config| config.get("enabled"))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            format!("replace mirror config (enabled={enabled})")
+        }
+        ("POST", "/api/pages/mirror/refresh") => {
+            let id = text("id").or_else(|| text("entry")).unwrap_or("all");
+            format!("refresh mirror entries ({id})")
+        }
+        ("DELETE", _) if path.starts_with("/api/pages/mirror/entries/") => {
+            format!(
+                "remove mirror entry {} (purge={})",
+                &path["/api/pages/mirror/entries/".len()..],
+                request.query_param("purge").is_some_and(is_true)
+            )
+        }
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
         ("POST", "/api/identity/backup") => "export identity backup (OMBK1, Argon2id)".to_string(),
@@ -1609,6 +1644,204 @@ struct PagePublishBody {
     public: bool,
     #[serde(default = "default_true_json")]
     pinned: bool,
+}
+
+fn mirror_error_response(error: MirrorError) -> HttpResponse {
+    let mut payload = serde_json::json!({
+        "error": error.code,
+        "code": error.code,
+        "message": error.message,
+        "help_topic": "getting-started",
+    });
+    if let Some(retry_after_ms) = error.retry_after_ms {
+        payload["retry_after_ms"] = serde_json::json!(retry_after_ms);
+    }
+    let mut response = HttpResponse::json(error.status, payload);
+    if let Some(retry_after_ms) = error.retry_after_ms {
+        let seconds = retry_after_ms.div_ceil(1000).max(1);
+        response
+            .extra_headers
+            .push(("Retry-After".to_string(), seconds.to_string()));
+    }
+    response
+}
+
+fn mirror_profile_region(
+    snapshot: &crate::runtime::Snapshot,
+) -> (
+    &'static openmesh_core::util::LoraProfile,
+    &'static openmesh_core::util::Region,
+) {
+    let profile = openmesh_core::util::PROFILES
+        .iter()
+        .find(|profile| {
+            profile
+                .name
+                .eq_ignore_ascii_case(&snapshot.config.radio.profile)
+        })
+        .unwrap_or(&openmesh_core::util::MEDIUM_FAST);
+    let region = openmesh_core::util::REGIONS
+        .iter()
+        .find(|region| {
+            region
+                .name
+                .eq_ignore_ascii_case(&snapshot.config.radio.region)
+        })
+        .unwrap_or(&openmesh_core::util::REGIONS[0]);
+    (profile, region)
+}
+
+fn mirror_body_too_large() -> HttpResponse {
+    HttpResponse::json(
+        413,
+        serde_json::json!({
+            "error": "too_large",
+            "code": "too_large",
+            "message": format!("mirror request body exceeds {MAX_MIRROR_BODY} bytes"),
+            "help_topic": "getting-started",
+        }),
+    )
+}
+
+async fn mirror_put_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_MIRROR_BODY {
+        return mirror_body_too_large();
+    }
+    let body = match parse_json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.get("confirm").and_then(|value| value.as_bool()) != Some(true) {
+        return confirmation_required("replacing the mirror config requires {\"confirm\": true}");
+    }
+    // Accept both the documented `{"confirm":true,"config":{...}}` envelope and the CLI's
+    // `{"confirm":true,"version":1,...}` top-level form. Only a body that actually names config
+    // fields is accepted; a bare confirmation must not wipe the operator's policy.
+    let config_value = match body.get("config") {
+        Some(config) => config.clone(),
+        None => {
+            let object = body.as_object().cloned().unwrap_or_default();
+            let has_config_field = ["version", "entries", "allow_hosts", "limits", "operator"]
+                .iter()
+                .any(|key| object.contains_key(*key));
+            if !has_config_field {
+                return bad_request(
+                    "mirror config write requires a \"config\" object or the config fields at \
+                     the top level",
+                );
+            }
+            let mut object = object;
+            object.remove("confirm");
+            object.remove("state");
+            serde_json::Value::Object(object)
+        }
+    };
+    let config: crate::mirror::config::MirrorConfig = match serde_json::from_value(config_value) {
+        Ok(config) => config,
+        Err(error) => {
+            return HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "invalid_config",
+                    "code": "invalid_config",
+                    "message": format!("mirror config is malformed: {error}"),
+                    "help_topic": "getting-started",
+                }),
+            );
+        }
+    };
+    match state
+        .shared
+        .mirror
+        .apply_config(openmesh_core::util::now_ms(), config)
+        .await
+    {
+        Ok(payload) => HttpResponse::json(200, payload),
+        Err(error) => mirror_error_response(error),
+    }
+}
+
+async fn mirror_refresh_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_MIRROR_BODY {
+        return mirror_body_too_large();
+    }
+    let body = if request.body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        }
+    };
+    if body.get("confirm").and_then(|value| value.as_bool()) != Some(true) {
+        return confirmation_required("refreshing a mirror requires {\"confirm\": true}");
+    }
+    let id = body
+        .get("id")
+        .or_else(|| body.get("entry"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .or_else(|| request.query_param("id").map(str::to_string));
+    let (profile, region) = {
+        let snapshot = state.shared.snapshot.read().await;
+        mirror_profile_region(&snapshot)
+    };
+    match state
+        .shared
+        .mirror
+        .refresh(
+            openmesh_core::util::now_ms(),
+            id.as_deref(),
+            profile,
+            region,
+        )
+        .await
+    {
+        Ok(report) => HttpResponse::json(202, serde_json::to_value(report).unwrap_or_default()),
+        Err(error) => mirror_error_response(error),
+    }
+}
+
+fn is_true(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+}
+
+async fn mirror_delete_entry_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    let Some(id) = request
+        .path
+        .strip_prefix("/api/pages/mirror/entries/")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
+        return HttpResponse::error(404, "not_found");
+    };
+    let mut confirmed = request.query_param("confirm").is_some_and(is_true);
+    let mut purge = request.query_param("purge").is_some_and(is_true);
+    if !request.body.is_empty() {
+        if request.body.len() > MAX_MIRROR_BODY {
+            return mirror_body_too_large();
+        }
+        match parse_json_body(request) {
+            Ok(body) => {
+                confirmed |= body.get("confirm").and_then(|value| value.as_bool()) == Some(true);
+                purge |= body.get("purge").and_then(|value| value.as_bool()) == Some(true);
+            }
+            Err(response) => return response,
+        }
+    }
+    if !confirmed {
+        return confirmation_required(
+            "removing a mirror entry requires ?confirm=true (or {\"confirm\": true}); add              ?purge=true to delete the site immediately instead of staging a takedown",
+        );
+    }
+    match state
+        .shared
+        .mirror
+        .remove_entry(openmesh_core::util::now_ms(), id, purge)
+        .await
+    {
+        Ok(payload) => HttpResponse::json(200, payload),
+        Err(error) => mirror_error_response(error),
+    }
 }
 
 fn page_error_response(error: PageError) -> HttpResponse {

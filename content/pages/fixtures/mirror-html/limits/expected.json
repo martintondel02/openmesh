@@ -1,0 +1,19 @@
+{
+  "block_id": "db1a8280391e204861111a30d6567df7e81e9b28e5567734913e3f699bca0461",
+  "max_output_bytes": 1200,
+  "operator": "oslo-backbone",
+  "page_path": "index",
+  "same_site": [
+    [
+      "https://example.org/trails",
+      "index"
+    ],
+    [
+      "https://example.org/notes",
+      "notes"
+    ]
+  ],
+  "source_url": "https://example.org/trails",
+  "title": "Many blocks",
+  "truncated": true
+}

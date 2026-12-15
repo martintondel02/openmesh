@@ -271,8 +271,10 @@ export function invalidPageFailure(detail?: string): PageFailure {
 
 /** Short label used by the provenance chip (pages.md §7.3). */
 export function verificationLabel(verified: boolean, demo: boolean): string {
-  if (verified) return 'Checked';
-  return demo ? 'Example site' : 'Not checked';
+  // Example content is never presented as authored/checked, even though the bundled
+  // golden fixture's signature is verified by the test suite (pages-mirroring.md §9.1).
+  if (demo) return 'Example site';
+  return verified ? 'Checked' : 'Not checked';
 }
 
 /** One sentence explaining what “Checked” means. Never says the content is safe. */
@@ -281,3 +283,6 @@ export const VERIFICATION_EXPLANATION =
 
 export const EXAMPLE_SITE_EXPLANATION =
   'This is the checked-in golden fixture for the page format. The test suite verifies its signature; this browser demo does not re-check it.';
+
+export const MIRRORED_COPY_EXPLANATION =
+  'This is a mirrored copy: a mesh operator saved and signed it. That signature does not prove the original page said this, that the copy is current, or that it is safe. It is mirrored, not authored — the source address is shown as text and never opened as a web page.';

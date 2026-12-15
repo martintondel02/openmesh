@@ -54,7 +54,9 @@ The canonical v8 index block is 291 B, the v8 manifest envelope 567 B and the wh
 (manifest + all five page blocks) is 2338 B, so the delta saves 1335 B (≈ 57 %, computed). See
 `expected.json` for the exact hashes and sizes.
 
-The ROADMAP §4.3 "100–800 B typical update" target is met by the **carried block payload** (291 B).
+The ROADMAP §4.3 update target is met by the **carried block payload** (291 B); the complete signed
+envelope is **1 003 B**, and both numbers are now stated together (owner-confirmed phrasing,
+2026-12-15).
 The whole envelope is 1003 B: the mandatory signed target manifest dominates. The v0.9 exit
 criterion "typical update < 1 KiB" is met on this fixture (1003 B), but it is arithmetic, not luck:
 delta size = 567 (manifest) + 145 (bindings) + changed block size, so an edit of the largest fixture

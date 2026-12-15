@@ -4,6 +4,9 @@ You do not need to understand radios, cryptography or Linux to finish this guide
 you will have OpenMesh running, a secure node identity, a private channel with an invite, and a
 working message — first on a simulated mesh, then (optionally) on real radios.
 
+For the full capability list (including what is not built yet), see [FEATURES.md](FEATURES.md); for a
+task-by-task manual, see the [user guide](guides/user-guide.md).
+
 **What you need**
 
 * A computer running Linux, macOS or Windows (this guide shows Linux/macOS commands; Windows notes
@@ -34,7 +37,7 @@ creates `~/.openmesh` (data) plus `~/.config/openmesh` (API token) with owner-on
 <details>
 <summary>Windows, manual install, or source build</summary>
 
-* **Windows** — download `openmesh-v0.3.0-windows-x86_64.tar.gz` from the
+* **Windows** — download `openmesh-v1.0.2-windows-x86_64.tar.gz` from the
   [releases page](https://github.com/martintondel02/openmesh/releases), extract it (Windows 10+
   includes `tar.exe`), and run `openmesh-bridge.exe` from PowerShell. See the
   [install help topic](../content/help/install.md) or [INSTALL.md](INSTALL.md) for details.
@@ -47,7 +50,7 @@ creates `~/.openmesh` (data) plus `~/.config/openmesh` (API token) with owner-on
 Check it works:
 
 ```sh
-openmesh-bridge --version     # openmesh-bridge 0.3.0
+openmesh-bridge --version     # openmesh-bridge 1.0.2
 ```
 
 If the command is not found, `export PATH="$HOME/.local/bin:$PATH"` (and add it to your shell

@@ -556,6 +556,11 @@ export const HELP_TIPS: Record<string, HelpTipContent> = {
     why: 'It gives you a way in without an address, but only opening a site fetches its signed page list and checks the signature. Nothing opens or downloads until you choose Open, and private sites never appear in a catalog.',
     topic: 'pages',
   },
+  'pages.mirror': {
+    what: 'A mirrored copy is a text-only copy of a web page that a mesh operator saved and signed. It is not the original site and may be out of date.',
+    why: 'The signature tells you which mirror published the copy; it does not prove the source said this, is current or is safe. The source host is shown as text, never opened as a web link, and page text never runs scripts.',
+    topic: 'pages',
+  },
 
   /* ---------------- generic ---------------- */
   'common.help': {

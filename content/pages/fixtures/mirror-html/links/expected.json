@@ -1,0 +1,19 @@
+{
+  "block_id": "119ba4257845d5369b5e2c4aa4d79448934a4ed664a1823d3b6894e98de0c3a2",
+  "max_output_bytes": 16384,
+  "operator": "oslo-backbone",
+  "page_path": "index",
+  "same_site": [
+    [
+      "https://example.org/trails",
+      "index"
+    ],
+    [
+      "https://example.org/notes",
+      "notes"
+    ]
+  ],
+  "source_url": "https://example.org/trails",
+  "title": "Links",
+  "truncated": false
+}

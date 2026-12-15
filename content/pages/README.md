@@ -38,6 +38,14 @@ content/pages/
     manifest-body.cbor           # canonical CBOR manifest body (includes the asset entry)
     manifest-envelope.cbor       # canonical CBOR signed envelope
     expected.json                # generated page/asset hashes, sizes and `asset_files`
+  fixtures/mirror-site/         # v0.9: signed `mirror` provenance key (ADR-0019)
+    site.json                    # TEST-ONLY key, one page and the mirror map
+    pages/index.json             # authoring form with the mandatory "Mirrored copy" callout
+    blocks/index.cbor            # canonical CBOR page block
+    manifest-body.cbor           # canonical body with `mirror` after `assets`
+    manifest-envelope.cbor       # canonical CBOR signed envelope
+    expected.json                # generated hashes, sizes and mirror provenance
+    README.md                    # fixture notes and regeneration
   fixtures/catalog/             # v0.9: canonical public-mesh site catalog document
     catalog.json                 # authoring form (three TEST-ONLY sites)
     catalog.cbor                 # canonical CBOR catalog document

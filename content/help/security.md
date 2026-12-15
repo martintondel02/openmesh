@@ -17,7 +17,9 @@ what can still go wrong, and the checklist for a setup you can trust.
 * **Local API** — the bridge listens on loopback only and requires a bearer token. It is the
   control plane: whoever has the token can read messages and change settings.
 * **Transport** — radio frames are public to anyone listening, but payloads are encrypted; OBB/1
-  backbone links are plaintext TCP in v0.3.0 and should be wrapped in a VPN/TLS on hostile networks.
+  backbone links authenticate peers but transport frames in plaintext, so wrap them in a VPN/TLS on
+  hostile networks. OBB/2 adds mutual authentication and encrypted records but is opt-in, off by
+  default and not externally reviewed.
 
 ## Why it matters
 
@@ -101,8 +103,9 @@ make sure the host's identity key file is available at the next start. The advan
 
 * OBB/1 uses a shared token proved by HMAC-SHA256 (never sent on the wire), with nonces and
   constant-time comparison. It prevents unauthorised peers and replayed handshakes.
-* OBB/1 does not encrypt the TCP stream in v0.3.0. Metadata and sizes are visible to a network
-  observer. Use WireGuard/Tailscale (recommended) or nginx `stream` TLS + `stunnel` on peers.
+* OBB/1 does not encrypt the TCP stream. Metadata and sizes are visible to a network observer. Use
+  WireGuard/Tailscale (recommended) or nginx `stream` TLS + `stunnel` on peers. OBB/2 encrypts the
+  session but is experimental and unreviewed; `auto` is a migration mode, not a security upgrade.
 * Open mode (`auth: "open"`) disables peer authentication; it is only for trusted
   LANs/VPNs and shows a red warning.
 

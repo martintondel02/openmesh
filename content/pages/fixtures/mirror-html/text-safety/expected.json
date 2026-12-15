@@ -1,0 +1,19 @@
+{
+  "block_id": "2fc8737fc8b1604b6d6715b9c0578cc1445bdbbdab527d2798feb5e956cc68b8",
+  "max_output_bytes": 16384,
+  "operator": "oslo-backbone",
+  "page_path": "index",
+  "same_site": [
+    [
+      "https://example.org/trails",
+      "index"
+    ],
+    [
+      "https://example.org/notes",
+      "notes"
+    ]
+  ],
+  "source_url": "https://example.org/trails",
+  "title": "Text safety",
+  "truncated": false
+}

@@ -57,8 +57,8 @@ use openmesh_core::crypto::Identity;
 use openmesh_core::pages::{
     AssetEntry, Block, BlockId, ChannelHint, LinkTarget, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR,
     ManifestBody, ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey,
-    VerifiedManifest, block_id, is_image_asset_mime, limits, parse_link_target, validate_pack,
-    verify_block, verify_manifest,
+    VerifiedManifest, block_id, is_image_asset_mime, limits, parse_link_target,
+    validate_mirror_source_url, validate_pack, verify_block, verify_manifest,
 };
 use openmesh_core::pages_catalog::{
     CatalogDocument, CatalogEntry, MIME_PAGE_CATALOG_CBOR, catalog_limits,
@@ -342,6 +342,16 @@ enum PagesCommand {
         #[command(subcommand)]
         command: Option<PagesCacheCommand>,
     },
+    /// Inspect and configure OpenWeb URL mirroring (opt-in; off by default).
+    ///
+    /// Reads the bridge's mirror config, mirror site key and per-entry refresh state, or
+    /// changes the operator policy after an explicit confirmation. Configuring a mirror
+    /// never fetches a page by itself; the bridge schedules fetches only while enabled.
+    /// No page text, fetched HTML, token or source body is ever printed.
+    Mirror {
+        #[command(subcommand)]
+        command: PagesMirrorCommand,
+    },
     /// List, export, import, announce and clear v0.9 public site catalog hints.
     ///
     /// A catalog is an unsigned, canonical-CBOR hint list (pages-catalog.md §4). The signed site
@@ -442,6 +452,82 @@ enum PagesCatalogCommand {
 enum PagesCacheCommand {
     /// Delete cached pages and manifests after a confirmation prompt.
     Clear {
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum PagesMirrorCommand {
+    /// Show mirror config, mirror site key and per-entry state summary.
+    ///
+    /// Reads `GET /api/pages/mirror` and `GET /api/pages/mirror/state` with the bearer
+    /// token. Mirroring is off by default; "off" is a normal result, not an error. With
+    /// --json the bridge response is printed unchanged (config plus the state object).
+    #[command(visible_alias = "list")]
+    Status,
+    /// Add one configured mirror entry and allowlist its exact source host.
+    ///
+    /// Replaces the bridge config with the same policy plus this entry (`PUT
+    /// /api/pages/mirror`, `confirm:true`). The source URL must be a canonical HTTPS URL
+    /// (port 443, no userinfo/query/fragment). The exact source host must already be in
+    /// the allowlist or be passed with --allow-host; this command never widens the
+    /// allowlist implicitly. Nothing is fetched until mirroring is enabled.
+    Add {
+        /// Stable audit entry id (`[a-z0-9][a-z0-9_-]{0,39}`).
+        #[arg(long, value_name = "ID")]
+        id: String,
+        /// Canonical HTTPS source URL to mirror (one URL, no query/fragment).
+        #[arg(long, value_name = "URL")]
+        source_url: String,
+        /// OMPage page path for the copied page (defaults to index).
+        #[arg(long, default_value = "index", value_name = "PAGE_PATH")]
+        path: String,
+        /// Refresh interval in seconds (the bridge applies its 15 min floor and default).
+        #[arg(long, value_name = "SECS")]
+        refresh_s: Option<u64>,
+        /// Allowlist an exact source host (repeatable). The source host must be covered.
+        #[arg(long, value_name = "HOST")]
+        allow_host: Vec<String>,
+        /// Operator display label for signed provenance (keeps the current one when omitted).
+        #[arg(long, value_name = "LABEL")]
+        operator: Option<String>,
+        /// Add the entry disabled, then enable it later with the bridge config.
+        #[arg(long)]
+        disabled: bool,
+        /// Also set enabled=true in the same config replacement.
+        #[arg(long)]
+        enable: bool,
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove one mirror entry (optionally purge its site immediately).
+    ///
+    /// Sends `DELETE /api/pages/mirror/entries/{id}` with the bearer token and a confirm
+    /// header. Without --purge the bridge keeps a staged takedown courtesy version (when
+    /// its configured grace allows); `--purge` asks for immediate removal. Removal never
+    /// deletes copies already cached by peers.
+    Remove {
+        /// Configured entry id.
+        id: String,
+        /// Skip the courtesy version and purge the mirrored site now.
+        #[arg(long)]
+        purge: bool,
+        /// Skip the interactive confirmation (required when stdin is not a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Refresh one mirror entry, or every due entry when no id is given.
+    ///
+    /// Sends `POST /api/pages/mirror/refresh` with `confirm:true` and the entry id. The
+    /// bridge applies its manual-refresh limits (one per entry per minute, ten per hour
+    /// by default) and returns 429 when the budget is spent. This is a network action by
+    /// the bridge, not an immediate radio transmission.
+    Refresh {
+        /// Configured entry id; omit to refresh all due entries.
+        id: Option<String>,
         /// Skip the interactive confirmation (required when stdin is not a terminal).
         #[arg(long)]
         yes: bool,
@@ -2505,6 +2591,7 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
             None => pages_cache_stats(cli).await,
             Some(PagesCacheCommand::Clear { yes }) => pages_cache_clear(cli, *yes).await,
         },
+        PagesCommand::Mirror { command } => pages_mirror(cli, command).await,
         PagesCommand::Catalog { command } => match command {
             PagesCatalogCommand::List { fresh } => pages_catalog_list(cli, *fresh).await,
             PagesCatalogCommand::Export { out } => pages_catalog_export(cli, out).await,
@@ -5747,6 +5834,747 @@ async fn pages_cache_clear(cli: &Cli, yes: bool) -> Result<u8> {
         }
     }
     Ok(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// v0.9 OpenWeb mirroring (bridge REST) — pages-mirroring.md §2, §6.1, §7.5.
+//
+// The CLI only reads/writes operator policy and metadata. It never prints page text, fetched
+// HTML, source bodies, conditional-GET validators or the API token.
+// ---------------------------------------------------------------------------------------------
+
+/// Extract the display host from a canonical (already validated) `https` source URL.
+fn mirror_source_host(source_url: &str) -> Option<String> {
+    let rest = source_url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn mirror_status_error(
+    action: &str,
+    status: u16,
+    response: &HttpResponse,
+    token: &str,
+) -> anyhow::Error {
+    let detail = redact_secret(&bridge_error_detail(response), token);
+    let detail = detail.trim();
+    let hint = match status {
+        400 => {
+            "the bridge rejected the mirror configuration or request; nothing was changed. Check the entry id, page path, source URL and allowlist"
+        }
+        401 | 403 => {
+            "authentication failed; pass --token/--token-file or set OPENMESH_TOKEN (the token is never printed)"
+        }
+        404 => {
+            "this bridge has no mirror API or does not know that entry; run `openmesh-cli pages mirror status` and upgrade the bridge if the route is missing"
+        }
+        409 => {
+            "the bridge refused because mirroring is disabled, the entry is unknown/disabled, or another refresh is in flight; reload with `pages mirror status` and retry. Nothing was overwritten"
+        }
+        413 => {
+            "the request or mirror output exceeds a size limit; the bridge kept the previous version and nothing was changed"
+        }
+        429 => {
+            "the manual-refresh limit was reached (one per entry per minute, ten per hour by default); scheduled refreshes continue on their own"
+        }
+        503 => {
+            "the bridge engine or mirror worker is not running; start the full bridge (not --api-only) and retry. Nothing was fetched"
+        }
+        _ => "the bridge returned an unexpected answer; nothing was changed",
+    };
+    let message = if detail.is_empty() {
+        format!("mirror {action} failed with HTTP {status}: {hint}")
+    } else {
+        format!("mirror {action} failed with HTTP {status}: {detail} — {hint}")
+    };
+    anyhow::anyhow!(message)
+}
+
+fn mirror_json(response: &HttpResponse) -> Value {
+    serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null)
+}
+
+fn mirror_state_entry<'a>(state: &'a Value, id: &str, path: &str) -> Option<&'a Value> {
+    let entries = state.get("entries")?;
+    if let Some(array) = entries.as_array() {
+        return array.iter().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(id)
+                || (entry.get("id").is_none()
+                    && entry.get("path").and_then(Value::as_str) == Some(path))
+        });
+    }
+    let object = entries.as_object()?;
+    object.get(id).or_else(|| {
+        object.values().find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(id)
+                || entry.get("path").and_then(Value::as_str) == Some(path)
+        })
+    })
+}
+
+fn format_age_ms(timestamp_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return "-".to_string();
+    }
+    let now = util::now_ms();
+    let delta = now.saturating_sub(timestamp_ms);
+    let minutes = delta / 60_000;
+    if minutes < 1 {
+        "just now".to_string()
+    } else if minutes < 60 {
+        format!("{minutes}m ago")
+    } else if minutes < 60 * 24 {
+        format!("{}h ago", minutes / 60)
+    } else {
+        format!("{}d ago", minutes / (60 * 24))
+    }
+}
+
+/// Read config and per-entry state. The state endpoint is best-effort; the config response's
+/// embedded `state` object is used when present (the bridge's `state_object` shape).
+async fn mirror_read(token: &str, base: &str) -> Result<(Value, Option<Value>, Option<String>)> {
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let config_response =
+        http_request("GET", base, "/api/pages/mirror", token, None, &headers, &[]).await?;
+    if !(200..300).contains(&config_response.status) {
+        return Err(mirror_status_error(
+            "status",
+            config_response.status,
+            &config_response,
+            token,
+        ));
+    }
+    let config = mirror_json(&config_response);
+    let embedded_state = config.get("state").cloned().filter(Value::is_object);
+
+    let state_response = http_request(
+        "GET",
+        base,
+        "/api/pages/mirror/state",
+        token,
+        None,
+        &headers,
+        &[],
+    )
+    .await?;
+    if (200..300).contains(&state_response.status) {
+        let mut state = mirror_json(&state_response);
+        if let Some(nested) = state.get("state").cloned().filter(Value::is_object) {
+            state = nested;
+        }
+        Ok((config, Some(state), None))
+    } else if let Some(state) = embedded_state {
+        Ok((config, Some(state), None))
+    } else {
+        let detail = redact_secret(&bridge_error_detail(&state_response), token);
+        let message = if detail.trim().is_empty() {
+            format!(
+                "entry state unavailable (HTTP {}); the config is still shown",
+                state_response.status
+            )
+        } else {
+            format!(
+                "entry state unavailable (HTTP {}): {}; the config is still shown",
+                state_response.status,
+                detail.trim()
+            )
+        };
+        Ok((config, None, Some(message)))
+    }
+}
+
+async fn mirror_status(cli: &Cli) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let (payload, state, state_error) = mirror_read(&token, &base).await?;
+    if cli.json {
+        let mut output = payload.clone();
+        if let (Some(object), Some(state)) = (output.as_object_mut(), state.as_ref()) {
+            object.insert("state".to_string(), state.clone());
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(0);
+    }
+
+    let config = payload.get("config").unwrap_or(&payload);
+    let configured_enabled = config
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(configured_enabled);
+    let operator = payload
+        .get("operator")
+        .or_else(|| config.get("operator"))
+        .and_then(Value::as_str)
+        .unwrap_or("(bridge default)");
+    let allow_hosts = config
+        .get("allow_hosts")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let site_key = state
+        .as_ref()
+        .and_then(|state| state.get("mirror_site_key"))
+        .or_else(|| payload.get("mirror_site_key"))
+        .or_else(|| {
+            payload
+                .get("mirror")
+                .and_then(|mirror| mirror.get("site_key"))
+        })
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty());
+    let version_counter = payload
+        .get("version_counter")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            state
+                .as_ref()
+                .and_then(|state| state.get("version_counter"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+
+    println!(
+        "mirroring: {}",
+        if enabled {
+            "on"
+        } else if configured_enabled {
+            "off (configured on, but the bridge cannot start it)"
+        } else {
+            "off (default)"
+        }
+    );
+    println!("operator: {operator}");
+    println!(
+        "allowlist: {}",
+        if allow_hosts.is_empty() {
+            "(empty)"
+        } else {
+            &allow_hosts
+        }
+    );
+    println!("mirror site key: {}", site_key.unwrap_or("not created yet"));
+    println!("version counter: {version_counter}");
+    if let Some(error) = payload
+        .get("mirror")
+        .and_then(|mirror| mirror.get("key_error"))
+        .filter(|value| !value.is_null())
+    {
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("key_error");
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+        println!(
+            "mirror key error: {code}{}{}",
+            if message.is_empty() { "" } else { " — " },
+            message
+        );
+    }
+    if let Some(error) = payload
+        .get("mirror")
+        .and_then(|mirror| mirror.get("load_error"))
+        .filter(|value| !value.is_null())
+    {
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("load_error");
+        let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+        println!(
+            "mirror config error: {code}{}{}",
+            if message.is_empty() { "" } else { " — " },
+            message
+        );
+    }
+    if let Some(message) = state_error {
+        println!("warning: {message}");
+    }
+
+    let entries = config
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if entries.is_empty() {
+        println!("entries: none configured");
+        println!(
+            "Configure one with: openmesh-cli pages mirror add --id <id> --source-url <https-url> \
+             --allow-host <host> --yes"
+        );
+        return Ok(0);
+    }
+    println!(
+        "entries: {} configured · {} entry state record(s)",
+        entries.len(),
+        state
+            .as_ref()
+            .and_then(|state| state.get("entries"))
+            .map(|entries| match entries {
+                Value::Array(array) => array.len(),
+                Value::Object(object) => object.len(),
+                _ => 0,
+            })
+            .unwrap_or(0)
+    );
+    println!(
+        "{:<24}  {:<18}  {:<7}  {:<16}  {:<12}  {:>7}  source host",
+        "id", "path", "enabled", "state", "last check", "version"
+    );
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("?");
+        let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
+        let entry_enabled = entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let state_entry = state
+            .as_ref()
+            .and_then(|state| mirror_state_entry(state, id, path));
+        let last_checked = state_entry
+            .and_then(|state| state.get("last_checked_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let last_success = state_entry
+            .and_then(|state| state.get("last_success_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let last_error = state_entry
+            .and_then(|state| state.get("last_error"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let source_gone = state_entry
+            .and_then(|state| state.get("source_gone"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let stale = state_entry
+            .and_then(|state| state.get("stale"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let published_version = state_entry
+            .and_then(|state| state.get("published_version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let status = if !enabled || !entry_enabled {
+            "off".to_string()
+        } else if state_entry.is_none() {
+            "not checked".to_string()
+        } else if source_gone {
+            "source gone".to_string()
+        } else if stale {
+            "stale".to_string()
+        } else if !last_error.is_empty() {
+            format!("error ({last_error})")
+        } else if last_success > 0 {
+            "ok".to_string()
+        } else {
+            "pending".to_string()
+        };
+        let host = entry
+            .get("source_url")
+            .and_then(Value::as_str)
+            .and_then(mirror_source_host)
+            .unwrap_or_else(|| "?".to_string());
+        println!(
+            "{id:<24}  {path:<18}  {:<7}  {status:<16}  {:<12}  {:>7}  {host}",
+            if entry_enabled { "yes" } else { "no" },
+            format_age_ms(last_checked),
+            if published_version > 0 {
+                format!("v{published_version}")
+            } else {
+                "-".to_string()
+            }
+        );
+    }
+    if !enabled {
+        println!(
+            "Mirroring is off: no fetch happens. Enable it in the bridge mirror config when the allowlist is ready."
+        );
+    }
+    Ok(0)
+}
+
+struct MirrorAddOptions<'a> {
+    id: &'a str,
+    source_url: &'a str,
+    path: &'a str,
+    refresh_s: Option<u64>,
+    allow_hosts: &'a [String],
+    operator: Option<&'a str>,
+    disabled: bool,
+    enable: bool,
+    yes: bool,
+}
+
+async fn mirror_add(cli: &Cli, options: MirrorAddOptions<'_>) -> Result<u8> {
+    let MirrorAddOptions {
+        id,
+        source_url,
+        path,
+        refresh_s,
+        allow_hosts,
+        operator,
+        disabled,
+        enable,
+        yes,
+    } = options;
+    if disabled && enable {
+        bail!("--disabled and --enable cannot be combined");
+    }
+    if id.is_empty()
+        || id.len() > 40
+        || !id
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+    {
+        bail!("mirror entry id '{id}' must match [a-z0-9][a-z0-9_-]{{0,39}}");
+    }
+    PagePath::parse(path).with_context(|| format!("'{path}' is not a valid OMPage page path"))?;
+    validate_mirror_source_url(source_url).with_context(|| {
+        format!(
+            "'{source_url}' is not a canonical mirror source URL (https, port 443, no userinfo/query/fragment, host lowercase)"
+        )
+    })?;
+    let Some(host) = mirror_source_host(source_url) else {
+        bail!("cannot read the source host from '{source_url}'");
+    };
+
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let response = http_request(
+        "GET",
+        &base,
+        "/api/pages/mirror",
+        &token,
+        None,
+        &headers,
+        &[],
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(mirror_status_error(
+            "read",
+            response.status,
+            &response,
+            &token,
+        ));
+    }
+    let mut config = mirror_json(&response);
+    if let Some(wrapped) = config.get("config").cloned() {
+        config = wrapped;
+    }
+    let Some(object) = config.as_object_mut() else {
+        bail!("the bridge returned an unreadable mirror config; nothing was changed");
+    };
+    object.remove("state");
+    object
+        .entry("version".to_string())
+        .or_insert_with(|| json!(1));
+    let currently_enabled = object
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut entry = serde_json::Map::new();
+    entry.insert("id".to_string(), json!(id));
+    entry.insert("path".to_string(), json!(path));
+    entry.insert("source_url".to_string(), json!(source_url));
+    entry.insert("enabled".to_string(), json!(!disabled));
+    if let Some(refresh_s) = refresh_s {
+        entry.insert("refresh_s".to_string(), json!(refresh_s));
+    }
+
+    {
+        let entries = object
+            .entry("entries".to_string())
+            .or_insert_with(|| json!([]));
+        let Some(entries) = entries.as_array_mut() else {
+            bail!(
+                "the bridge returned a mirror config whose entries are not a list; nothing was changed"
+            );
+        };
+        if entries.iter().any(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(id)
+                || entry.get("path").and_then(Value::as_str) == Some(path)
+        }) {
+            bail!(
+                "the mirror config already has an entry with id '{id}' or page path '/{path}'; \
+                 remove or change it first"
+            );
+        }
+        entries.push(Value::Object(entry));
+    }
+
+    {
+        let allowlist = object
+            .entry("allow_hosts".to_string())
+            .or_insert_with(|| json!([]));
+        let Some(allowlist) = allowlist.as_array_mut() else {
+            bail!(
+                "the bridge returned a mirror config whose allow_hosts are not a list; nothing was changed"
+            );
+        };
+        for requested in allow_hosts {
+            if requested.is_empty()
+                || requested.contains('*')
+                || requested.contains('/')
+                || requested.contains(':')
+                || requested != &requested.to_ascii_lowercase()
+            {
+                bail!(
+                    "--allow-host '{requested}' must be one exact lowercase hostname (no scheme, port, path or wildcard)"
+                );
+            }
+            if !allowlist
+                .iter()
+                .any(|value| value.as_str() == Some(requested))
+            {
+                allowlist.push(json!(requested));
+            }
+        }
+        if !allowlist
+            .iter()
+            .any(|value| value.as_str() == Some(host.as_str()))
+        {
+            bail!(
+                "the source host '{host}' is not in the mirror allowlist; add it explicitly with \
+                 --allow-host {host} (one exact hostname per source)"
+            );
+        }
+    }
+
+    if let Some(operator) = operator {
+        object.insert("operator".to_string(), json!(operator));
+    }
+    object.insert(
+        "enabled".to_string(),
+        json!(if enable { true } else { currently_enabled }),
+    );
+
+    if !yes {
+        confirm_action(&format!(
+            "Add mirror entry {id} (/{} from {host}) and replace the bridge mirror config? {} Nothing is fetched unless mirroring is on.",
+            path,
+            if enable {
+                "This also enables mirroring."
+            } else {
+                "Mirroring stays as it is."
+            }
+        ))?;
+    }
+
+    object.insert("confirm".to_string(), json!(true));
+    let body = serde_json::to_vec(&config).context("encoding the mirror config")?;
+    let response = http_request(
+        "PUT",
+        &base,
+        "/api/pages/mirror",
+        &token,
+        Some("application/json"),
+        &[("X-OpenMesh-Client", "cli"), ("X-OpenMesh-Confirm", "true")],
+        &body,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(mirror_status_error(
+            "add",
+            response.status,
+            &response,
+            &token,
+        ));
+    }
+    let value = mirror_json(&response);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("mirror entry {id} added for /{path} from {host}");
+        let now_enabled = value
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(enable);
+        if now_enabled {
+            println!(
+                "mirroring is on; the bridge will schedule the first fetch according to its policy"
+            );
+        } else {
+            println!("mirroring is off; no fetch will happen until an operator enables it");
+        }
+        if let Some(key) = value.get("mirror_site_key").and_then(Value::as_str) {
+            println!("mirror site key: {key}");
+        }
+    }
+    Ok(0)
+}
+
+async fn mirror_remove(cli: &Cli, id: &str, purge: bool, yes: bool) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    if !yes {
+        confirm_action(&format!(
+            "Remove mirror entry {id}{}? {}",
+            if purge {
+                " and purge its mirrored site now"
+            } else {
+                ""
+            },
+            if purge {
+                "This skips any courtesy version. Copies already cached by peers are not deleted."
+            } else {
+                "The bridge may publish a staged takedown version; copies already cached by peers are not deleted."
+            }
+        ))?;
+    }
+    let path = if purge {
+        format!("/api/pages/mirror/entries/{id}?purge=true&confirm=true")
+    } else {
+        format!("/api/pages/mirror/entries/{id}?confirm=true")
+    };
+    let body = br#"{"confirm":true}"#;
+    let response = http_request(
+        "DELETE",
+        &base,
+        &path,
+        &token,
+        Some("application/json"),
+        &[("X-OpenMesh-Client", "cli"), ("X-OpenMesh-Confirm", "true")],
+        body,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(mirror_status_error(
+            "remove",
+            response.status,
+            &response,
+            &token,
+        ));
+    }
+    let value = mirror_json(&response);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!(
+            "mirror entry {id} removed{}",
+            if purge { " and site purged" } else { "" }
+        );
+        if value.get("takedown").and_then(Value::as_bool) == Some(true) {
+            println!(
+                "a staged takedown version is pending; the bridge will purge it after the configured grace period"
+            );
+        }
+    }
+    Ok(0)
+}
+
+async fn mirror_refresh(cli: &Cli, id: Option<&str>, yes: bool) -> Result<u8> {
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    if !yes {
+        let prompt = match id {
+            Some(id) => format!(
+                "Refresh mirror entry {id} now? The bridge will make one HTTPS request to its source within the manual-refresh limits."
+            ),
+            None => "Refresh all due mirror entries now? The bridge will make one HTTPS request per due source within the manual-refresh limits.".to_string(),
+        };
+        confirm_action(&prompt)?;
+    }
+    let body = match id {
+        Some(id) => json!({ "confirm": true, "entry": id }),
+        None => json!({ "confirm": true }),
+    };
+    let encoded = serde_json::to_vec(&body).context("encoding the mirror refresh request")?;
+    let response = http_request(
+        "POST",
+        &base,
+        "/api/pages/mirror/refresh",
+        &token,
+        Some("application/json"),
+        &[("X-OpenMesh-Client", "cli"), ("X-OpenMesh-Confirm", "true")],
+        &encoded,
+    )
+    .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(mirror_status_error(
+            "refresh",
+            response.status,
+            &response,
+            &token,
+        ));
+    }
+    let value = mirror_json(&response);
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        match id {
+            Some(id) => println!("mirror refresh requested for entry {id}"),
+            None => println!("mirror refresh requested for due entries"),
+        }
+        if let Some(queued) = value.get("queued").and_then(Value::as_u64) {
+            println!("queued: {queued}");
+        }
+        if let Some(changed) = value.get("changed").and_then(Value::as_u64) {
+            println!("changed: {changed}");
+        }
+        if let Some(unchanged) = value.get("unchanged").and_then(Value::as_u64) {
+            println!("unchanged: {unchanged}");
+        }
+        println!(
+            "The bridge fetched only within its limits; a saved page on this device is unchanged until you open an update."
+        );
+    }
+    Ok(0)
+}
+
+async fn pages_mirror(cli: &Cli, command: &PagesMirrorCommand) -> Result<u8> {
+    match command {
+        PagesMirrorCommand::Status => mirror_status(cli).await,
+        PagesMirrorCommand::Add {
+            id,
+            source_url,
+            path,
+            refresh_s,
+            allow_host,
+            operator,
+            disabled,
+            enable,
+            yes,
+        } => {
+            mirror_add(
+                cli,
+                MirrorAddOptions {
+                    id,
+                    source_url,
+                    path,
+                    refresh_s: *refresh_s,
+                    allow_hosts: allow_host,
+                    operator: operator.as_deref(),
+                    disabled: *disabled,
+                    enable: *enable,
+                    yes: *yes,
+                },
+            )
+            .await
+        }
+        PagesMirrorCommand::Remove { id, purge, yes } => mirror_remove(cli, id, *purge, *yes).await,
+        PagesMirrorCommand::Refresh { id, yes } => mirror_refresh(cli, id.as_deref(), *yes).await,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10306,5 +11134,422 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    // --- v0.9 OpenWeb mirroring CLI ---------------------------------------------------------
+
+    #[test]
+    fn mirror_source_host_extracts_the_display_host_only() {
+        assert_eq!(
+            mirror_source_host("https://example.org/trails/notes").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(
+            mirror_source_host("https://example.org:443/index").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(mirror_source_host("http://example.org"), None);
+        assert_eq!(mirror_source_host("https://user@example.org/x"), None);
+        assert_eq!(mirror_source_host("https:///path"), None);
+    }
+
+    #[test]
+    fn mirror_status_errors_are_actionable_and_never_leak_the_token() {
+        let response = HttpResponse {
+            status: 429,
+            content_type: "application/json".into(),
+            body: br#"{"code":"rate_limited","message":"manual refresh budget reached"}"#.to_vec(),
+        };
+        for (status, needle) in [
+            (400, "rejected"),
+            (401, "authentication failed"),
+            (404, "no mirror API"),
+            (409, "disabled"),
+            (413, "size limit"),
+            (429, "manual-refresh limit"),
+            (503, "not running"),
+        ] {
+            let error = format!(
+                "{:#}",
+                mirror_status_error("refresh", status, &response, "MARKER_TOKEN")
+            );
+            assert!(error.contains(needle), "HTTP {status}: {error}");
+            assert!(!error.contains("MARKER_TOKEN"), "{error}");
+        }
+    }
+
+    fn mirror_config_fixture() -> Value {
+        json!({
+            "enabled": false,
+            "mirror_site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+            "version_counter": 2,
+            "operator": "bridge",
+            "config": {
+                "version": 1,
+                "enabled": false,
+                "operator": "bridge",
+                "contact": "",
+                "allow_hosts": ["example.org"],
+                "entries": [{
+                    "id": "about",
+                    "path": "about",
+                    "source_url": "https://example.org/about",
+                    "enabled": true,
+                    "refresh_s": 86_400
+                }],
+                "limits": {"max_pages": 4, "max_output_bytes": 4096, "max_versions": 2}
+            },
+            "mirror": {
+                "site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+                "address": "om://9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+                "sanitizer": "omp-mirror-html/1",
+                "key_error": null,
+                "load_error": null
+            },
+            "summary": {
+                "entries": 1,
+                "enabled_entries": 1,
+                "stale_entries": 0
+            }
+        })
+    }
+
+    fn mirror_state_fixture() -> Value {
+        json!({
+            "mirror_site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+            "version_counter": 2,
+            "entries": [{
+                "id": "about",
+                "path": "about",
+                "source_url": "https://example.org/about",
+                "enabled": true,
+                "refresh_s": 86_400,
+                "last_checked_ms": 1_767_225_900_000u64,
+                "last_success_ms": 1_767_225_800_000u64,
+                "next_check_ms": 1_767_312_300_000u64,
+                "version": 2,
+                "published_version": 2,
+                "consecutive_failures": 0,
+                "stale": false,
+                "source_gone": false,
+                "source_bytes": 4096,
+                "output_bytes": 2140,
+                "etag_present": true,
+                "last_modified_present": false
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn pages_mirror_status_reads_config_and_state_without_printing_secrets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                requests.push(read_http_request(&mut socket).await);
+                let body = if index == 0 {
+                    serde_json::to_vec(&mirror_config_fixture()).expect("config json")
+                } else {
+                    serde_json::to_vec(&mirror_state_fixture()).expect("state json")
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("head");
+                socket.write_all(&body).await.expect("body");
+            }
+            sender.send(requests).expect("send requests");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "mirror",
+            "status",
+        ]);
+        assert_eq!(mirror_status(&cli).await.expect("status"), 0);
+        let requests = receiver.await.expect("requests");
+        server.await.expect("server");
+        assert_eq!(requests.len(), 2);
+        let config = String::from_utf8_lossy(&requests[0]);
+        let state = String::from_utf8_lossy(&requests[1]);
+        assert!(
+            config.starts_with("GET /api/pages/mirror HTTP/1.1"),
+            "{config}"
+        );
+        assert!(
+            config.contains("Authorization: Bearer MARKER_TOKEN"),
+            "{config}"
+        );
+        assert!(config.contains("X-OpenMesh-Client: cli"), "{config}");
+        assert!(
+            state.starts_with("GET /api/pages/mirror/state HTTP/1.1"),
+            "{state}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_mirror_add_puts_the_full_config_with_one_confirmed_entry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                requests.push(read_http_request(&mut socket).await);
+                let body = if index == 0 {
+                    serde_json::to_vec(&mirror_config_fixture()).expect("config json")
+                } else {
+                    serde_json::to_vec(&json!({
+                        "enabled": false,
+                        "mirror_site_key": "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220"
+                    }))
+                    .expect("put json")
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("head");
+                socket.write_all(&body).await.expect("body");
+            }
+            sender.send(requests).expect("send requests");
+        });
+
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "mirror",
+            "add",
+            "--id",
+            "trail-notes",
+            "--source-url",
+            "https://example.org/trails/notes",
+            "--path",
+            "index",
+            "--allow-host",
+            "example.org",
+            "--refresh-s",
+            "3600",
+            "--yes",
+        ]);
+        assert_eq!(
+            mirror_add(
+                &cli,
+                MirrorAddOptions {
+                    id: "trail-notes",
+                    source_url: "https://example.org/trails/notes",
+                    path: "index",
+                    refresh_s: Some(3600),
+                    allow_hosts: &["example.org".to_string()],
+                    operator: None,
+                    disabled: false,
+                    enable: false,
+                    yes: true,
+                },
+            )
+            .await
+            .expect("add"),
+            0
+        );
+        let requests = receiver.await.expect("requests");
+        server.await.expect("server");
+        let head_end = requests[1]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        let head = String::from_utf8_lossy(&requests[1][..head_end]);
+        let body: Value = serde_json::from_slice(&requests[1][head_end + 4..]).expect("put json");
+        assert!(head.starts_with("PUT /api/pages/mirror HTTP/1.1"), "{head}");
+        assert!(head.contains("X-OpenMesh-Confirm: true"), "{head}");
+        assert_eq!(body["confirm"], json!(true));
+        assert_eq!(body["enabled"], json!(false));
+        assert!(body.get("state").is_none(), "state is not config: {body}");
+        assert_eq!(body["entries"].as_array().expect("entries").len(), 2);
+        let added = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!("trail-notes"))
+            .expect("added entry");
+        assert_eq!(added["path"], json!("index"));
+        assert_eq!(
+            added["source_url"],
+            json!("https://example.org/trails/notes")
+        );
+        assert_eq!(added["refresh_s"], json!(3600));
+        assert_eq!(added["enabled"], json!(true));
+        assert_eq!(body["allow_hosts"], json!(["example.org"]));
+        assert!(!body.to_string().contains("MARKER_TOKEN"));
+        assert!(!body.to_string().contains("source_sha256"));
+        assert!(!body.to_string().contains("body_hex"));
+    }
+
+    #[tokio::test]
+    async fn pages_mirror_add_refuses_an_implicit_allowlist_widening() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request(&mut socket).await;
+            let body = serde_json::to_vec(&mirror_config_fixture()).expect("config json");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("head");
+            socket.write_all(&body).await.expect("body");
+        });
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "mirror",
+            "status",
+        ]);
+        let error = mirror_add(
+            &cli,
+            MirrorAddOptions {
+                id: "trail-notes",
+                source_url: "https://other.example/trails",
+                path: "index",
+                refresh_s: None,
+                allow_hosts: &[],
+                operator: None,
+                disabled: false,
+                enable: false,
+                yes: true,
+            },
+        )
+        .await
+        .expect_err("host not allowlisted");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        let text = format!("{error:#}");
+        assert!(text.contains("not in the mirror allowlist"), "{text}");
+        assert!(text.contains("--allow-host other.example"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pages_mirror_remove_and_refresh_use_the_documented_routes() {
+        // remove --purge
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let request = read_http_request(&mut socket).await;
+            let body = br#"{"ok":true,"removed":"trail-notes"}"#.to_vec();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("head");
+            socket.write_all(&body).await.expect("body");
+            sender.send(request).expect("send request");
+        });
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "mirror",
+            "remove",
+            "trail-notes",
+            "--purge",
+            "--yes",
+        ]);
+        mirror_remove(&cli, "trail-notes", true, true)
+            .await
+            .expect("remove");
+        let request = receiver.await.expect("request");
+        server.await.expect("server");
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        let head = String::from_utf8_lossy(&request[..head_end]);
+        assert!(
+            head.starts_with(
+                "DELETE /api/pages/mirror/entries/trail-notes?purge=true&confirm=true HTTP/1.1"
+            ),
+            "{head}"
+        );
+        assert!(head.contains("X-OpenMesh-Confirm: true"), "{head}");
+        let body: Value = serde_json::from_slice(&request[head_end + 4..]).expect("delete json");
+        assert_eq!(body["confirm"], json!(true));
+
+        // refresh one entry
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let request = read_http_request(&mut socket).await;
+            let body = br#"{"ok":true,"queued":1}"#.to_vec();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("head");
+            socket.write_all(&body).await.expect("body");
+            sender.send(request).expect("send request");
+        });
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "mirror",
+            "refresh",
+            "trail-notes",
+            "--yes",
+        ]);
+        mirror_refresh(&cli, Some("trail-notes"), true)
+            .await
+            .expect("refresh");
+        let request = receiver.await.expect("request");
+        server.await.expect("server");
+        let head_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("head end");
+        let head = String::from_utf8_lossy(&request[..head_end]);
+        let body: Value = serde_json::from_slice(&request[head_end + 4..]).expect("refresh json");
+        assert!(
+            head.starts_with("POST /api/pages/mirror/refresh HTTP/1.1"),
+            "{head}"
+        );
+        assert!(head.contains("X-OpenMesh-Confirm: true"), "{head}");
+        assert_eq!(body, json!({"confirm": true, "entry": "trail-notes"}));
     }
 }

@@ -1,0 +1,20 @@
+{
+  "blocks": [
+    {
+      "text": "This is a copy of example.org mirrored by oslo-backbone. It may be out of date and is not the original site.",
+      "title": "Mirrored copy",
+      "type": "callout",
+      "variant": "info"
+    },
+    {
+      "level": 1,
+      "text": "Trail notes",
+      "type": "heading"
+    },
+    {
+      "text": "Water is available at the hut until 20:00.",
+      "type": "paragraph"
+    }
+  ],
+  "v": 1
+}

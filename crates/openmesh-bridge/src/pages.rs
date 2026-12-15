@@ -38,9 +38,9 @@ use tokio::sync::broadcast;
 
 use openmesh_core::NodeId;
 use openmesh_core::pages::{
-    BlockId, CachedManifestVersion, ManifestBody, ManifestEnvelope, ManifestVersionState, Page,
-    PageEncoding, PagePath, SiteKey, VerifiedManifest, block_id, is_page_mime, limits,
-    verify_block, verify_manifest,
+    BlockId, CachedManifestVersion, ManifestBody, ManifestEnvelope, ManifestVersionState,
+    MirrorMetadata, Page, PageEncoding, PagePath, SiteKey, VerifiedManifest, block_id,
+    is_page_mime, limits, verify_block, verify_manifest,
 };
 use openmesh_core::pages_delta::{MIME_PAGE_DELTA_CBOR, PageDelta, delta_limits};
 use openmesh_core::services::cbor_from_bytes;
@@ -242,6 +242,9 @@ pub struct SiteRecord {
     pub stored_at_ms: u64,
     /// `"publish"`, `"resource"` or `"flow-c"`.
     pub source: String,
+    /// Signed mirror provenance from the manifest (ADR-0019), when this is a mirrored site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorMetadata>,
 }
 
 impl SiteRecord {
@@ -447,6 +450,12 @@ pub struct SiteDetail {
     pub pages: Vec<PageSummary>,
     /// Asset entries.
     pub assets: Vec<AssetRecord>,
+    /// `"mirror"` when this site was published by the opt-in OpenWeb mirror (ADR-0019).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Signed mirror provenance from the manifest, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorMetadata>,
 }
 
 /// Serialisable private-session accounting.
@@ -1428,6 +1437,7 @@ impl PageStore {
             last_used_ms: now,
             stored_at_ms: now,
             source: source.to_string(),
+            mirror: verified.body.mirror.clone(),
         }
     }
 
@@ -1843,6 +1853,25 @@ impl PageStore {
         pinned: bool,
         now: u64,
     ) -> Result<PublishOutcome, PageError> {
+        self.publish_bundle_with_source(envelope_bytes, blocks, public, pinned, "publish", now)
+    }
+
+    /// Like [`Self::publish_bundle`], but records a provenance label in the site metadata.
+    ///
+    /// `source` is `"publish"` for authored bundles and `"mirror"` for the opt-in OpenWeb mirror
+    /// (ADR-0019). It is local metadata only; the signed manifest (including any `mirror` map)
+    /// remains the authoritative provenance. It appears in the `page_site` event and the stored
+    /// site record, never in page text or the wire protocol.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_bundle_with_source(
+        &self,
+        envelope_bytes: &[u8],
+        blocks: Vec<(BlockId, Vec<u8>)>,
+        public: bool,
+        pinned: bool,
+        source: &str,
+        now: u64,
+    ) -> Result<PublishOutcome, PageError> {
         let _guard = self
             .write_lock
             .lock()
@@ -1931,7 +1960,7 @@ impl PageStore {
             envelope_bytes.len(),
             private,
             pinned,
-            "publish",
+            source,
             now,
             existing.as_ref(),
         );
@@ -2530,6 +2559,12 @@ impl PageStore {
             persisted,
             pages,
             assets: record.assets,
+            source: if record.source == "mirror" {
+                Some("mirror".to_string())
+            } else {
+                None
+            },
+            mirror: record.mirror.clone(),
         }))
     }
 
@@ -2571,7 +2606,11 @@ impl PageStore {
                 pinned: record.pinned,
                 last_used_ms: record.last_used_ms,
                 persisted,
-                source: None,
+                source: if record.source == "mirror" {
+                    Some("mirror".to_string())
+                } else {
+                    None
+                },
             });
         }
         out.sort_by(|a, b| {
@@ -2659,6 +2698,43 @@ impl PageStore {
             }
         }
         None
+    }
+
+    /// Delete one site record, its manifest and (immediately) its now-unreferenced blocks.
+    ///
+    /// Used by the confirmed mirror takedown (`DELETE /api/pages/mirror/entries/{id}?purge=true`).
+    /// Blocks shared with another site stay content-addressed and readable; only blocks with no
+    /// live manifest reference are removed. Returns `None` for an unknown site. The normal
+    /// [`UNREFERENCED_GRACE_MS`] grace does not apply: an explicit purge is immediate.
+    pub fn delete_site(&self, site: &SiteKey, now: u64) -> Result<Option<CacheReport>, PageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| PageError::Internal("page store lock poisoned".into()))?;
+        let site_hex = site.to_hex();
+        let mut existed = false;
+        if self.read_site(&site_hex)?.is_some() {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            Self::remove_site_txn(&txn, &site_hex)?;
+            txn.commit().map_err(db_err)?;
+            existed = true;
+        }
+        {
+            let mut session = self.session_lock()?;
+            if let Some(removed) = session.sites.remove(&site_hex) {
+                session.bytes = session
+                    .bytes
+                    .saturating_sub(self.session_bytes_for(&removed.blocks));
+                existed = true;
+            }
+        }
+        if !existed {
+            return Ok(None);
+        }
+        let _ = self.gc_blocks(now, true)?;
+        let report = self.cache_report()?;
+        self.emit("page_cache", report.clone());
+        Ok(Some(report))
     }
 
     /// Clear every cached page and the private session cache (confirmed `DELETE /api/pages/cache`).
