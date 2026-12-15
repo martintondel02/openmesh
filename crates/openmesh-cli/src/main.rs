@@ -53,10 +53,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use openmesh_core::crypto::Identity;
 use openmesh_core::pages::{
-    Block, BlockId, ChannelHint, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR, ManifestBody,
+    AssetEntry, Block, BlockId, ChannelHint, MIME_PAGE_BUNDLE_CBOR, MIME_PAGE_CBOR, ManifestBody,
     ManifestEnvelope, Page, PageAddress, PageEncoding, PageEntry, PagePath, SiteKey,
-    VerifiedManifest, block_id, limits, parse_link_target, validate_v08_pack, verify_block,
-    verify_manifest,
+    VerifiedManifest, block_id, is_image_asset_mime, limits, parse_link_target, validate_pack,
+    verify_block, verify_manifest,
 };
 use openmesh_core::pages_delta::{
     DeltaBlock, MIME_PAGE_DELTA_CBOR, PageDelta, TYPICAL_DELTA_PAYLOAD_MAX_BYTES,
@@ -2404,6 +2404,7 @@ struct SiteDescriptor {
     test_key: Option<[u8; 32]>,
     test_key_warning: Option<String>,
     pages: Vec<SitePageDescriptor>,
+    assets: Vec<SiteAssetDescriptor>,
 }
 
 #[derive(Debug, Clone)]
@@ -2413,12 +2414,48 @@ struct SitePageDescriptor {
     file: String,
 }
 
+/// One v0.9 image asset in the authoring `site.json`.
+///
+/// The descriptor entry is the signed manifest asset entry minus the computed `size`, plus the
+/// site-relative image file to read:
+///
+/// ```json
+/// { "block": "<64-hex SHA-256 of the file>", "mime": "image/png", "file": "images/ridge.png" }
+/// ```
+///
+/// `block` is required and is checked against the file bytes; the packer never invents a hash.
+/// `size` in the signed manifest is always computed from the file, so it cannot drift.
+#[derive(Debug, Clone)]
+struct SiteAssetDescriptor {
+    block: BlockId,
+    mime: String,
+    file: String,
+}
+
+/// One image asset loaded from a site descriptor and verified against its declared block id.
+#[derive(Debug, Clone)]
+struct BuiltAsset {
+    block: BlockId,
+    mime: String,
+    source: PathBuf,
+    bytes: Vec<u8>,
+}
+
 /// One page block inside a local `.ompb` bundle.
 #[derive(Debug, Clone)]
 struct BundleBlock {
     block: BlockId,
     mime: String,
     bytes: Vec<u8>,
+}
+
+/// A site descriptor rebuilt from its authoring files, before signing.
+struct BuiltSite {
+    descriptor: SiteDescriptor,
+    pages: Vec<BuiltPage>,
+    assets: Vec<BuiltAsset>,
+    manifest: ManifestBody,
+    envelope: Option<ManifestEnvelope>,
 }
 
 /// A parsed and structurally checked local `.ompb` bundle.
@@ -2477,8 +2514,19 @@ fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
     let mut summary = Vec::new();
 
     if descriptor_path.is_file() {
-        match build_site_from_descriptor(dir, None, None) {
-            Ok((_descriptor, pages, manifest, envelope)) => {
+        match build_site_from_descriptor(
+            dir,
+            None,
+            None,
+            cap.unwrap_or(limits::MAX_IMAGE_ASSET_BYTES),
+        ) {
+            Ok(BuiltSite {
+                pages,
+                assets,
+                manifest,
+                envelope,
+                ..
+            }) => {
                 let mut total = 0usize;
                 for (index, page) in pages.iter().enumerate() {
                     total += page.bytes.len();
@@ -2518,11 +2566,49 @@ fn validate_site_dir(dir: &Path, cap: Option<usize>) -> Result<u8> {
                             .to_string(),
                     );
                 }
+                if !assets.is_empty() {
+                    let total: usize = assets.iter().map(|asset| asset.bytes.len()).sum();
+                    summary.push(format!(
+                        "images: {} image asset(s), {} total ({} limit per profile)",
+                        assets.len(),
+                        util::format_bytes(total),
+                        cap.map_or_else(
+                            || format!(
+                                "{} absolute",
+                                util::format_bytes(limits::MAX_IMAGE_ASSET_BYTES)
+                            ),
+                            util::format_bytes,
+                        )
+                    ));
+                    for asset in &assets {
+                        summary.push(format!(
+                            "  image {:<12} {:>6}  {}  {}{}",
+                            asset.mime,
+                            util::format_bytes(asset.bytes.len()),
+                            asset.block.to_hex(),
+                            asset.source.display(),
+                            cap.and_then(|cap| {
+                                (cap > 0).then(|| {
+                                    format!(
+                                        "  ({} % of the target profile cap)",
+                                        asset.bytes.len() * 100 / cap
+                                    )
+                                })
+                            })
+                            .unwrap_or_default()
+                        ));
+                    }
+                }
                 summary.push(format!(
-                    "authoring site: {} page(s), {}, manifest v{}, index '{}', {} B total",
+                    "authoring site: {} page(s), {}, manifest v{}, site {}, index '{}', {} B total",
                     pages.len(),
-                    manifest.site.to_hex().chars().take(8).collect::<String>() + "…",
+                    if assets.is_empty() {
+                        "no image assets".to_string()
+                    } else {
+                        format!("{} image asset(s)", assets.len())
+                    },
                     manifest.version,
+                    manifest.site.to_hex().chars().take(8).collect::<String>() + "…",
                     manifest.index,
                     total
                 ));
@@ -2891,12 +2977,6 @@ fn block_issues(block: &Block) -> Vec<String> {
         ));
         return issues;
     }
-    if matches!(block, Block::Image { .. }) {
-        issues.push(
-            "images are not supported in v0.8 bundles (image tiers are a v0.9 deliverable)"
-                .to_string(),
-        );
-    }
     let one = Page::new(vec![block.clone()]);
     if let Err(error) = one.validate()
         && !issues
@@ -3084,7 +3164,10 @@ fn limits_hint(kind: &str) -> &'static str {
         "quote" => "text ≤ 1000 characters, attribution ≤ 80",
         "code" => "text ≤ 2000 characters, lang ≤ 16",
         "table" => "2–4 columns, 1–16 rows, each cell ≤ 120 characters",
-        "image" => "v0.8 rejects image blocks (v0.9 deliverable), alt ≤ 160 characters",
+        "image" => {
+            "alt ≤ 160 characters; the block must be listed in site.json assets with an image/png, \
+             image/jpeg, image/webp or image/avif MIME and fit this profile's cap"
+        }
         "link" => "text ≤ 80 characters; target must be a same-site path or om:// address",
         "divider" => "no fields",
         "callout" => "title ≤ 80 characters, text ≤ 500",
@@ -3105,12 +3188,8 @@ fn build_site_from_descriptor(
     dir: &Path,
     identity: Option<&Identity>,
     site_override: Option<SiteKey>,
-) -> Result<(
-    SiteDescriptor,
-    Vec<BuiltPage>,
-    ManifestBody,
-    Option<ManifestEnvelope>,
-)> {
+    max_block_bytes: usize,
+) -> Result<BuiltSite> {
     let descriptor = load_site_descriptor(dir)?;
     let signing_identity = identity
         .cloned()
@@ -3138,6 +3217,71 @@ fn build_site_from_descriptor(
             descriptor.pages.len(),
             limits::MAX_PAGES_PER_SITE
         );
+    }
+    if descriptor.assets.len() > limits::MAX_ASSETS_PER_SITE {
+        bail!(
+            "{}: {} image assets, over the limit of {} assets per site",
+            dir.join("site.json").display(),
+            descriptor.assets.len(),
+            limits::MAX_ASSETS_PER_SITE
+        );
+    }
+
+    let mut assets = Vec::with_capacity(descriptor.assets.len());
+    let mut asset_entries = Vec::with_capacity(descriptor.assets.len());
+    for (index_in_list, descriptor_asset) in descriptor.assets.iter().enumerate() {
+        if !is_image_asset_mime(&descriptor_asset.mime) {
+            bail!(
+                "{}: assets[{index_in_list}].mime '{}' is not a supported OMPage image type \
+                 (image/png, image/jpeg, image/webp or image/avif)",
+                dir.join("site.json").display(),
+                descriptor_asset.mime
+            );
+        }
+        let source = safe_join(dir, &descriptor_asset.file).with_context(|| {
+            format!(
+                "{}: assets[{index_in_list}].file must be a relative path inside the site directory",
+                dir.join("site.json").display()
+            )
+        })?;
+        let bytes = std::fs::read(&source)
+            .with_context(|| format!("reading image asset {}", source.display()))?;
+        verify_block(&bytes, &descriptor_asset.block).with_context(|| {
+            format!(
+                "{}: assets[{index_in_list}] declares block {}, but the file bytes hash to {}; \
+                 update the descriptor block or replace the image",
+                dir.join("site.json").display(),
+                descriptor_asset.block.to_hex(),
+                block_id(&bytes).to_hex()
+            )
+        })?;
+        if bytes.len() > max_block_bytes {
+            bail!(
+                "{}: image asset '{}' is {} B, over the {} B transport cap for this profile; \
+                 downscale or recompress the image, or pack for a faster profile",
+                source.display(),
+                descriptor_asset.mime,
+                bytes.len(),
+                max_block_bytes
+            );
+        }
+        let size = u32::try_from(bytes.len()).with_context(|| {
+            format!(
+                "{}: image asset is larger than 4 GiB (impossible under the schema limits)",
+                source.display()
+            )
+        })?;
+        asset_entries.push(AssetEntry {
+            block: descriptor_asset.block,
+            mime: descriptor_asset.mime.clone(),
+            size,
+        });
+        assets.push(BuiltAsset {
+            block: descriptor_asset.block,
+            mime: descriptor_asset.mime.clone(),
+            source,
+            bytes,
+        });
     }
 
     let mut pages = Vec::with_capacity(descriptor.pages.len());
@@ -3190,6 +3334,7 @@ fn build_site_from_descriptor(
         index,
         entries,
     );
+    manifest.assets = asset_entries;
     if let Some(channel) = descriptor.channel {
         manifest.channel = Some(ChannelHint::from_bytes(channel));
     }
@@ -3199,8 +3344,8 @@ fn build_site_from_descriptor(
     for page in &pages {
         let document = Page::from_cbor(&page.bytes)
             .with_context(|| format!("re-reading packed page {}", page.source.display()))?;
-        validate_v08_pack(&document, &manifest)
-            .with_context(|| format!("{}: not packable in v0.8", page.source.display()))?;
+        validate_pack(&document, &manifest, max_block_bytes)
+            .with_context(|| format!("{}: not packable as a v0.9 page", page.source.display()))?;
     }
     let envelope = match signing_identity {
         Some(identity) => Some(manifest.sign(&identity).with_context(|| {
@@ -3208,7 +3353,13 @@ fn build_site_from_descriptor(
         })?),
         None => None,
     };
-    Ok((descriptor, pages, manifest, envelope))
+    Ok(BuiltSite {
+        descriptor,
+        pages,
+        assets,
+        manifest,
+        envelope,
+    })
 }
 
 fn load_site_descriptor(dir: &Path) -> Result<SiteDescriptor> {
@@ -3227,16 +3378,34 @@ fn load_site_descriptor(dir: &Path) -> Result<SiteDescriptor> {
     let version = descriptor_u64(object, "version", &path)?;
     let updated_ms = descriptor_u64(object, "updated_ms", &path)?;
     let index = descriptor_string(object, "index", &path)?;
-    if object
-        .get("assets")
-        .and_then(Value::as_array)
-        .is_some_and(|assets| !assets.is_empty())
-    {
-        bail!(
-            "{}: v0.8 manifests carry an empty asset list; remove the descriptor assets or \
-             wait for the v0.9 image tiers",
+    let assets_value = match object.get("assets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(assets)) => assets.clone(),
+        Some(_) => bail!(
+            "{}: assets must be an array of image asset objects",
             path.display()
-        );
+        ),
+    };
+    let mut assets = Vec::with_capacity(assets_value.len());
+    for (index_in_list, asset) in assets_value.iter().enumerate() {
+        let asset = asset.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: assets[{index_in_list}] must be a JSON object",
+                path.display()
+            )
+        })?;
+        let block_hex = descriptor_string(asset, "block", &path)?;
+        let block = BlockId::from_hex(&block_hex).with_context(|| {
+            format!(
+                "{}: assets[{index_in_list}].block must be the 64-hex SHA-256 of the image file",
+                path.display()
+            )
+        })?;
+        assets.push(SiteAssetDescriptor {
+            block,
+            mime: descriptor_string(asset, "mime", &path)?,
+            file: descriptor_string(asset, "file", &path)?,
+        });
     }
     let pages_value = object
         .get("pages")
@@ -3318,6 +3487,7 @@ fn load_site_descriptor(dir: &Path) -> Result<SiteDescriptor> {
         test_key,
         test_key_warning,
         pages,
+        assets,
     })
 }
 
@@ -3521,7 +3691,13 @@ async fn pages_pack(
     }
     let (profile, region) = page_profile(profile_name, region_name)?;
     let cap = util::max_attachment_bytes(profile, region);
-    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None, None)?;
+    let BuiltSite {
+        descriptor,
+        pages,
+        assets,
+        manifest,
+        envelope,
+    } = build_site_from_descriptor(site_dir, None, None, cap)?;
     let (manifest, envelope) =
         sign_target_manifest(cli, site_dir, &descriptor, manifest, envelope).await?;
 
@@ -3539,6 +3715,20 @@ async fn pages_pack(
             );
         }
     }
+    for asset in &assets {
+        if asset.bytes.len() > cap {
+            bail!(
+                "{}: image asset ({}) is {} B, over the {} B transport cap for profile {} in {}; \
+                 downscale or recompress the image, or pack for a faster profile",
+                asset.source.display(),
+                asset.mime,
+                asset.bytes.len(),
+                cap,
+                profile.name,
+                region.name
+            );
+        }
+    }
     if envelope.size() > limits::MAX_MANIFEST_ENVELOPE_BYTES {
         bail!(
             "manifest envelope is {} B, over the hard limit of {} B; remove or shorten page \
@@ -3550,7 +3740,7 @@ async fn pages_pack(
 
     let manifest_bytes = envelope.to_bytes();
     let mut seen = std::collections::HashSet::new();
-    let mut block_values = Vec::with_capacity(pages.len());
+    let mut block_values = Vec::with_capacity(pages.len() + assets.len());
     for page in &pages {
         if !seen.insert(page.block) {
             continue;
@@ -3560,6 +3750,17 @@ async fn pages_pack(
             "mime": MIME_PAGE_CBOR,
             "size": page.bytes.len(),
             "bytes": hex_encode(&page.bytes),
+        }));
+    }
+    for asset in &assets {
+        if !seen.insert(asset.block) {
+            continue;
+        }
+        block_values.push(json!({
+            "block": asset.block.to_hex(),
+            "mime": asset.mime,
+            "size": asset.bytes.len(),
+            "bytes": hex_encode(&asset.bytes),
         }));
     }
     let bundle = json!({
@@ -3576,10 +3777,11 @@ async fn pages_pack(
         .with_context(|| format!("writing bundle {}", out.display()))?;
 
     println!(
-        "packed site {} v{} ({} page(s), index '{}') for {} / {}",
+        "packed site {} v{} ({} page(s), {} image asset(s), index '{}') for {} / {}",
         manifest.site.to_hex(),
         manifest.version,
         manifest.pages.len(),
+        manifest.assets.len(),
         manifest.index,
         profile.name,
         region.name
@@ -3598,6 +3800,15 @@ async fn pages_pack(
             util::format_bytes(page.bytes.len()),
             page.block.to_hex(),
             page.title
+        );
+    }
+    for asset in &assets {
+        println!(
+            "  image        {:>6}  {}  {} ({})",
+            util::format_bytes(asset.bytes.len()),
+            asset.block.to_hex(),
+            asset.mime,
+            asset.source.display()
         );
     }
     println!(
@@ -3641,7 +3852,13 @@ async fn pages_pack_delta(
     let (profile, region) = page_profile(profile_name, region_name)?;
     let cap = util::max_attachment_bytes(profile, region);
     let (base_bundle, base) = load_verified_base(base_path)?;
-    let (descriptor, pages, manifest, envelope) = build_site_from_descriptor(site_dir, None, None)?;
+    let BuiltSite {
+        descriptor,
+        pages,
+        manifest,
+        envelope,
+        ..
+    } = build_site_from_descriptor(site_dir, None, None, cap)?;
     let (manifest, envelope) =
         sign_target_manifest(cli, site_dir, &descriptor, manifest, envelope).await?;
 
@@ -3686,6 +3903,18 @@ async fn pages_pack_delta(
              pack again.",
             target.body.version,
             base.body.version
+        );
+    }
+    if target.body.assets != base.body.assets {
+        bail!(
+            "the update from v{} to v{} changes the site's image asset list ({} -> {} assets). \
+             v0.9 page deltas are page-level only and never carry asset/image blocks; publish \
+             the full target site instead (a full `.ompb` bundle with the manifest and every \
+             image block).",
+            base.body.version,
+            target.body.version,
+            base.body.assets.len(),
+            target.body.assets.len()
         );
     }
 
@@ -3877,6 +4106,35 @@ async fn pages_pack_delta(
     Ok(0)
 }
 
+/// Checked-in packed-site path for one image asset.
+///
+/// The fixture layout is `assets/<content-address>.<extension>` (extension from the signed MIME),
+/// so a packed directory can be reviewed without trusting a human file name. A plain
+/// `assets/<content-address>` file is also accepted for tooling that omits extensions.
+fn asset_file_path(dir: &Path, block: &BlockId, mime: &str) -> PathBuf {
+    let extension = match mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        _ => "bin",
+    };
+    let with_extension = dir
+        .join("assets")
+        .join(format!("{}.{extension}", block.to_hex()));
+    if with_extension.is_file() {
+        return with_extension;
+    }
+    dir.join("assets").join(block.to_hex())
+}
+
 fn validate_packed_site(dir: &Path, cap: Option<usize>) -> Result<Vec<String>> {
     let envelope_path = dir.join("manifest-envelope.cbor");
     let envelope_bytes = std::fs::read(&envelope_path)
@@ -3895,14 +4153,6 @@ fn validate_packed_site(dir: &Path, cap: Option<usize>) -> Result<Vec<String>> {
             envelope_path.display()
         )
     })?;
-    if !verified.body.assets.is_empty() {
-        bail!(
-            "{}: v0.8 manifests carry an empty asset list, found {} asset(s)",
-            envelope_path.display(),
-            verified.body.assets.len()
-        );
-    }
-
     let expected_path = dir.join("expected.json");
     if expected_path.is_file() {
         let expected: Value = serde_json::from_slice(
@@ -3972,8 +4222,12 @@ fn validate_packed_site(dir: &Path, cap: Option<usize>) -> Result<Vec<String>> {
                 issues.join("\n  ")
             );
         }
-        validate_v08_pack(&document, &verified.body)
-            .with_context(|| format!("{}: not a v0.8 page block", block_path.display()))?;
+        validate_pack(
+            &document,
+            &verified.body,
+            cap.unwrap_or(limits::MAX_IMAGE_ASSET_BYTES),
+        )
+        .with_context(|| format!("{}: not a v0.9 page block", block_path.display()))?;
         lines.push(format!(
             "  {:<12} {:>6}  {}  {}",
             page.path,
@@ -3982,14 +4236,58 @@ fn validate_packed_site(dir: &Path, cap: Option<usize>) -> Result<Vec<String>> {
             page.title
         ));
     }
+    for asset in &verified.body.assets {
+        let asset_path = asset_file_path(dir, &asset.block, &asset.mime);
+        let asset_bytes = std::fs::read(&asset_path).with_context(|| {
+            format!(
+                "{}: manifest references image asset {} but its file is missing",
+                asset_path.display(),
+                asset.block.to_hex()
+            )
+        })?;
+        verify_block(&asset_bytes, &asset.block).with_context(|| {
+            format!(
+                "{}: bytes do not match the manifest image block {}",
+                asset_path.display(),
+                asset.block.to_hex()
+            )
+        })?;
+        if asset_bytes.len() != asset.size as usize {
+            bail!(
+                "{}: image asset is {} B but the manifest records {} B",
+                asset_path.display(),
+                asset_bytes.len(),
+                asset.size
+            );
+        }
+        if let Some(cap) = cap
+            && asset_bytes.len() > cap
+        {
+            bail!(
+                "{}: image asset is {} B, over the transport cap of {} B for this profile; \
+                 downscale or recompress it, or use a faster profile",
+                asset_path.display(),
+                asset_bytes.len(),
+                cap
+            );
+        }
+        lines.push(format!(
+            "  image        {:>6}  {}  {}  {}",
+            util::format_bytes(asset_bytes.len()),
+            asset.block.to_hex(),
+            asset.mime,
+            asset_path.display()
+        ));
+    }
     lines.insert(
         0,
         format!(
-            "packed site: site {} v{}, index '{}', {} page(s), manifest {} B",
+            "packed site: site {} v{}, index '{}', {} page(s), {} image asset(s), manifest {} B",
             verified.body.site.to_hex(),
             verified.body.version,
             verified.body.index,
             verified.body.pages.len(),
+            verified.body.assets.len(),
             envelope_bytes.len()
         ),
     );
@@ -4067,6 +4365,15 @@ fn check_expected_manifest(
             hash,
             block_id(body_bytes).to_hex()
         );
+    }
+    if let Some(expected_assets) = expected.get("assets").and_then(Value::as_array) {
+        let actual = serde_json::to_value(&body.assets).context("asset entries serialize")?;
+        if actual != Value::Array(expected_assets.clone()) {
+            bail!(
+                "{}: expected assets do not match the signed manifest asset list",
+                path.display()
+            );
+        }
     }
     if let Some(expected_pages) = expected.get("pages").and_then(Value::as_array) {
         if expected_pages.len() != body.pages.len() {
@@ -4278,8 +4585,12 @@ fn validate_bundle_value(value: &Value, cap: Option<usize>) -> Result<LoadedBund
                 issues.join("\n  ")
             );
         }
-        validate_v08_pack(&document, &verified.body)
-            .with_context(|| format!("page '{}' is not a v0.8 page block", page.path))?;
+        validate_pack(
+            &document,
+            &verified.body,
+            cap.unwrap_or(limits::MAX_IMAGE_ASSET_BYTES),
+        )
+        .with_context(|| format!("page '{}' is not a v0.9 page block", page.path))?;
     }
     for asset in &verified.body.assets {
         referenced.insert(asset.block);
@@ -4298,6 +4609,24 @@ fn validate_bundle_value(value: &Value, cap: Option<usize>) -> Result<LoadedBund
                 asset.block.to_hex(),
                 block.mime,
                 asset.mime
+            );
+        }
+        if block.bytes.len() != asset.size as usize {
+            bail!(
+                "asset block {} is {} B but the manifest declares {} B",
+                asset.block.to_hex(),
+                block.bytes.len(),
+                asset.size
+            );
+        }
+        if let Some(cap) = cap
+            && block.bytes.len() > cap
+        {
+            bail!(
+                "asset block {} is {} B, over the transport cap of {} B for this profile",
+                asset.block.to_hex(),
+                block.bytes.len(),
+                cap
             );
         }
     }
@@ -4634,13 +4963,13 @@ fn publish_error(status: u16, response: &HttpResponse, token: &str) -> anyhow::E
             "authentication failed; pass --token/--token-file or set OPENMESH_TOKEN \
                 (the token is never printed)"
         }
-        404 | 405 => "this bridge has no pages publish endpoint (v0.8 pages support is missing)",
+        404 | 405 => "this bridge has no pages publish endpoint (pages support is missing)",
         409 => {
             "the bridge has a newer or different manifest version for this site key; bump \
                 site.json version, repack, and publish again"
         }
         413 => "the bundle is larger than the bridge page-store quota or request limit",
-        422 => "the bundle failed the bridge's signature/block verification or v0.8 pack rules",
+        422 => "the bundle failed the bridge's signature/block verification or page pack rules",
         _ => "the bridge returned an unexpected error",
     };
     if detail.is_empty() {
@@ -4685,7 +5014,7 @@ async fn pages_browse(cli: &Cli, address: &str) -> Result<u8> {
         let detail = redact_secret(&bridge_error_detail(&metadata_response), &token);
         if metadata_response.status == 404 {
             bail!(
-                "site {} is not cached on this bridge. The v0.8 CLI has no peer-fetch flag; \
+                "site {} is not cached on this bridge. This CLI has no peer-fetch flag; \
                  open the address from a node or web client that can fetch it explicitly, \
                  then browse it again. Bridge said: {detail}",
                 address.site.short_hex()
@@ -4836,7 +5165,7 @@ fn decode_page_response(response: &HttpResponse) -> Result<Page> {
         }
         bail!(
             "bridge page response has no v/blocks object, page wrapper or data/bytes field; \
-             the pages REST response shape is not defined by the v0.8 contract"
+             the pages REST response shape is not defined by the page contract"
         );
     }
     page_from_encoded_bytes(&response.body)
@@ -6637,6 +6966,10 @@ mod tests {
         repo_root().join("content/pages/fixtures/delta-site")
     }
 
+    fn fixture_image_site() -> PathBuf {
+        repo_root().join("content/pages/fixtures/image-site")
+    }
+
     fn fixture_delta() -> PathBuf {
         fixture_delta_site().join("delta.cbor")
     }
@@ -6822,6 +7155,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_pack_matches_the_image_site_fixture_and_is_deterministic() {
+        let site = fixture_image_site();
+        let dir = TempDir::new("image-pack");
+        let first = dir.join("first.ompb");
+        let second = dir.join("second.ompb");
+        let cli = Cli::parse_from(["openmesh-cli", "pages", "sites"]);
+        pages_pack(&cli, &site, &first, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the image site");
+        pages_pack(&cli, &site, &second, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the image site again");
+        assert_eq!(
+            std::fs::read(&first).expect("first bundle"),
+            std::fs::read(&second).expect("second bundle"),
+            "image bundle output must be deterministic"
+        );
+
+        let value =
+            try_parse_bundle_value(&std::fs::read(&first).expect("bundle")).expect("bundle value");
+        let bundle = validate_bundle_value(&value, None).expect("valid image bundle");
+        let expected: Value = serde_json::from_slice(
+            &std::fs::read(site.join("expected.json")).expect("expected image metadata"),
+        )
+        .expect("expected json");
+        assert_eq!(
+            bundle.manifest_bytes,
+            std::fs::read(site.join("manifest-envelope.cbor")).expect("manifest envelope"),
+            "the CLI must reproduce the checked-in image-site manifest"
+        );
+        assert_eq!(bundle.body.assets.len(), 1);
+        let asset = &bundle.body.assets[0];
+        assert_eq!(asset.block.to_hex(), expected["assets"][0]["block"]);
+        assert_eq!(asset.mime, "image/png");
+        assert_eq!(
+            asset.size as u64,
+            expected["asset_files"][0]["size"].as_u64().unwrap()
+        );
+        let image = std::fs::read(site.join(expected["asset_files"][0]["file"].as_str().unwrap()))
+            .expect("fixture image");
+        assert_eq!(
+            std::fs::read(site.join("blocks/index.cbor")).expect("page block"),
+            bundle
+                .blocks
+                .iter()
+                .find(|block| block.block == bundle.body.pages[0].block)
+                .expect("page block in bundle")
+                .bytes
+        );
+        assert!(
+            bundle
+                .blocks
+                .iter()
+                .any(|block| block.block == asset.block && block.bytes == image),
+            "the bundle must carry the exact image bytes"
+        );
+
+        // A directory check reports the page and the image tier without touching the network.
+        assert_eq!(
+            pages_validate(&site, Some("MEDIUM_FAST"), "EU868", None).unwrap(),
+            0
+        );
+        assert_eq!(
+            pages_validate(&site, Some("LONG_SLOW"), "EU868", None).unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn pages_delta_pack_matches_the_checked_in_fixture_and_is_deterministic() {
         let dir = TempDir::new("delta-pack");
         let base = dir.join("base.ompb");
@@ -6932,9 +7334,69 @@ mod tests {
             .await
             .expect("pack the v7 base");
 
-        // A page image block is not packable in v0.8 and cannot be reached by a page delta.
+        // A valid v0.9 image site packs, but a delta cannot carry its new asset block.
         let image_site = dir.join("image-site");
         std::fs::create_dir_all(image_site.join("pages")).expect("create pages dir");
+        std::fs::create_dir_all(image_site.join("images")).expect("create images dir");
+        let image_bytes = b"deterministic cli test image bytes";
+        let image_block = block_id(image_bytes);
+        std::fs::write(image_site.join("images/map.png"), image_bytes).expect("write image");
+        std::fs::write(
+            image_site.join("site.json"),
+            serde_json::to_vec(&json!({
+                "version": 9,
+                "updated_ms": 1_767_312_000_000u64,
+                "index": "index",
+                "test_key": { "seed_hex": "54".repeat(32), "warning": "TEST ONLY" },
+                "assets": [{
+                    "block": image_block.to_hex(),
+                    "mime": "image/png",
+                    "file": "images/map.png"
+                }],
+                "pages": [{ "path": "index", "title": "With image", "file": "pages/index.json" }]
+            }))
+            .expect("site json"),
+        )
+        .expect("write image site.json");
+        std::fs::write(
+            image_site.join("pages/index.json"),
+            page_json(json!([
+                { "type": "paragraph", "text": "image follows" },
+                { "type": "image", "block": image_block.to_hex(), "alt": "map" }
+            ])),
+        )
+        .expect("write image page");
+
+        // The same descriptor packs to a bundle whose blocks include the image bytes.
+        let image_bundle = dir.join("image.ompb");
+        pages_pack(&cli, &image_site, &image_bundle, "MEDIUM_FAST", "EU868")
+            .await
+            .expect("pack the image site");
+        let image_value = try_parse_bundle_value(&std::fs::read(&image_bundle).expect("bundle"))
+            .expect("bundle value");
+        let image_bundle =
+            validate_bundle_value(&image_value, Some(12 * 1024)).expect("valid image bundle");
+        assert_eq!(image_bundle.body.assets.len(), 1);
+        assert_eq!(image_bundle.body.assets[0].block, image_block);
+        assert_eq!(image_bundle.body.assets[0].size as usize, image_bytes.len());
+        assert_eq!(image_bundle.body.assets[0].mime, "image/png");
+        assert!(
+            image_bundle
+                .blocks
+                .iter()
+                .any(|block| block.block == image_block && block.bytes == image_bytes)
+        );
+
+        let image_out = dir.join("image.ompd");
+        let error = pages_pack_delta(&cli, &image_site, &image_out, &base, "MEDIUM_FAST", "EU868")
+            .await
+            .expect_err("asset changes must be refused by a page delta");
+        let text = format!("{error:#}");
+        assert!(text.contains("asset list"), "{text}");
+        assert!(text.contains("page-level only"), "{text}");
+        assert!(!image_out.exists());
+
+        // An image block whose asset is missing from the signed list is not packable.
         std::fs::write(
             image_site.join("site.json"),
             serde_json::to_vec(&json!({
@@ -6946,51 +7408,16 @@ mod tests {
             }))
             .expect("site json"),
         )
-        .expect("write image site.json");
-        std::fs::write(
-            image_site.join("pages/index.json"),
-            page_json(json!([
-                { "type": "paragraph", "text": "image follows" },
-                { "type": "image", "block": "11".repeat(32), "alt": "map" }
-            ])),
-        )
-        .expect("write image page");
-        let image_out = dir.join("image.ompd");
-        let error = pages_pack_delta(&cli, &image_site, &image_out, &base, "MEDIUM_FAST", "EU868")
+        .expect("write unlisted image site.json");
+        let unlisted = dir.join("unlisted.ompb");
+        let error = pages_pack(&cli, &image_site, &unlisted, "MEDIUM_FAST", "EU868")
             .await
-            .expect_err("image blocks must be refused");
-        let text = format!("{error:#}");
-        assert!(text.contains("images are not supported"), "{text}");
-        assert!(!image_out.exists());
-
-        // An asset-only change is likewise not representable as a v0.9 page delta.
-        let asset_site = dir.join("asset-site");
-        std::fs::create_dir_all(asset_site.join("pages")).expect("create pages dir");
-        std::fs::write(
-            asset_site.join("site.json"),
-            serde_json::to_vec(&json!({
-                "version": 9,
-                "updated_ms": 1_767_312_000_000u64,
-                "index": "index",
-                "test_key": { "seed_hex": "54".repeat(32), "warning": "TEST ONLY" },
-                "assets": [{ "block": "22".repeat(32), "mime": "image/png", "size": 1 }],
-                "pages": [{ "path": "index", "title": "With asset", "file": "pages/index.json" }]
-            }))
-            .expect("site json"),
-        )
-        .expect("write asset site.json");
-        std::fs::write(
-            asset_site.join("pages/index.json"),
-            page_json(json!([{ "type": "paragraph", "text": "asset site" }])),
-        )
-        .expect("write asset page");
-        let asset_out = dir.join("asset.ompd");
-        let error = pages_pack_delta(&cli, &asset_site, &asset_out, &base, "MEDIUM_FAST", "EU868")
-            .await
-            .expect_err("asset blocks must be refused");
-        let text = format!("{error:#}");
-        assert!(text.contains("asset"), "{text}");
-        assert!(!asset_out.exists());
+            .expect_err("an unlisted image block must be rejected");
+        assert!(
+            format!("{error:#}").contains("not listed in the manifest assets"),
+            "{error:#}"
+        );
+        assert!(!unlisted.exists());
     }
 
     #[tokio::test]
