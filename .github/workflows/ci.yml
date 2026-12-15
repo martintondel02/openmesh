@@ -177,3 +177,5 @@ jobs:
         run: python3 scripts/check_help.py
       - name: Verify OpenAPI documents every bridge route
         run: python3 scripts/check_openapi.py
+      - name: Verify release version surfaces (Cargo.toml is the source of truth)
+        run: python3 scripts/check_versions.py

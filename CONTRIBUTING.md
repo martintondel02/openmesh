@@ -58,6 +58,8 @@ docs: describe store-and-forward offer cadence
 Commits containing substantive AI output should carry an `AI-Assisted:` trailer, e.g.
 `AI-Assisted: DeepSeek Harness / DeepSeek v4.1-flash (code+tests)`.
 
+Release cuts are owner-only and follow [docs/operations/release.md](docs/operations/release.md); agents never tag, push or publish.
+
 ## PR checklist
 
 - [ ] AI assistance disclosed (tools/models, scope) and the change is understood by the human author

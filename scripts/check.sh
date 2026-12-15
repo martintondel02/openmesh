@@ -36,4 +36,10 @@ python3 scripts/check_docs.py
 python3 scripts/check_help.py
 python3 scripts/check_openapi.py
 
+echo "==> release version surfaces"
+python3 scripts/check_versions.py
+
+echo "==> release tooling tests"
+python3 -m unittest discover scripts/tests
+
 echo "OK"
