@@ -458,6 +458,7 @@ address, and is not returned by the API.
 | GET | `/api/pages/sites` | Cached page sites (durable + session-private), newest LRU first. |
 | GET | `/api/pages/sites/:key` | Cached site metadata, page list, MIME and reader diagnostics. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest (flow C, `202`). |
 | GET | `/api/pages/sites/:key/page?path=<page-path>` | Exact page document bytes with its page MIME; omit `path` for the manifest index. `?fetch=1&peer=<node-id>` explicitly pulls an uncached manifest/block (`202`). |
+| GET | `/api/pages/sites/:key/block/:id` | Exact bytes of one block referenced by the site's signed manifest: an image asset (`image/png`, `image/jpeg`, `image/webp` or `image/avif`) or a page document. Returns the signed MIME plus `X-OpenMesh-Site`, `X-OpenMesh-Block`, `X-OpenMesh-Version`, `X-OpenMesh-Size`, `X-OpenMesh-Asset` and `X-OpenMesh-Private`; the bridge re-hashes before serving. Token-authenticated; `404` unknown site/unreferenced/not-cached block, `400` non-64-hex id. This is the explicit image-tier read for the profile-aware "load image" action; it never accepts a URL or path. |
 | GET | `/api/pages/cache` | Page-store bytes/sites/blocks, quotas, LRU evictions and session-private accounting. |
 | DELETE | `/api/pages/cache` | Clear the page store; requires `{"confirm":true}` (or `?confirm=true`). |
 | GET | `/api/events` | Server-Sent Events stream (optional convenience; WS preferred). |

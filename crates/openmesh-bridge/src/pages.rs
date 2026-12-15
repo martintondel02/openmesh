@@ -322,6 +322,38 @@ pub struct PageContent {
     pub diagnostics: PageDiagnostics,
 }
 
+/// Snapshot of one manifest-referenced block (page document or image asset).
+#[derive(Clone, Debug)]
+pub struct BlockContent {
+    /// Lowercase hex site key.
+    pub site: String,
+    /// Manifest version.
+    pub version: u64,
+    /// Lowercase hex block id.
+    pub block: String,
+    /// MIME from the signed manifest (image asset MIME, or the page transport MIME).
+    pub mime: String,
+    /// Byte length of `bytes`.
+    pub size: u64,
+    /// Exact transported bytes, re-hashed before this value is returned.
+    pub bytes: Vec<u8>,
+    /// True when the block belongs to a private session-only site.
+    pub private: bool,
+    /// True when the block is an image asset rather than a page document.
+    pub asset: bool,
+}
+
+/// Result of looking up a content-addressed block for one site.
+#[derive(Clone, Debug)]
+pub enum BlockRead {
+    /// The site references the block and the bytes are present and verified.
+    Found(BlockContent),
+    /// The site is not cached.
+    UnknownSite,
+    /// The block is not referenced by this site or its bytes are not cached.
+    UnknownBlock,
+}
+
 /// Result of looking up a page without triggering a fetch.
 #[derive(Clone, Debug)]
 pub enum PageRead {
@@ -2003,6 +2035,11 @@ impl PageStore {
                 blocks_present += 1;
             }
         }
+        for asset in &record.assets {
+            if self.disk_block_size(&asset.block)?.is_some() {
+                blocks_present += 1;
+            }
+        }
         Ok(PublishOutcome {
             ok: true,
             site,
@@ -2371,6 +2408,63 @@ impl PageStore {
             bytes,
             private: record.private,
             diagnostics,
+        }))
+    }
+
+    /// Read one manifest-referenced block for a site.
+    ///
+    /// The route is generic (page documents and image assets), but only blocks the site's signed
+    /// manifest references are served: this is not a content-addressed free-for-all over the
+    /// bridge's whole block store. Private session sites resolve through the session map first and
+    /// are never served after a restart when `pages.cache_private` is off. Bytes are re-hashed on
+    /// read so a corrupted file is never returned as verified content.
+    pub fn block_read(&self, site: &SiteKey, block: &BlockId) -> Result<BlockRead, PageError> {
+        let site_hex = site.to_hex();
+        let Some(record) = self.site_any(&site_hex)? else {
+            return Ok(BlockRead::UnknownSite);
+        };
+        let block_hex = block.to_hex();
+        let asset = record
+            .assets
+            .iter()
+            .find(|asset| asset.block == block_hex)
+            .cloned();
+        let page = record
+            .pages
+            .iter()
+            .find(|page| page.block == block_hex)
+            .cloned();
+        if asset.is_none() && page.is_none() {
+            return Ok(BlockRead::UnknownBlock);
+        }
+        let Some(bytes) = self.block_bytes_any(&record, &block_hex)? else {
+            return Ok(BlockRead::UnknownBlock);
+        };
+        if block_id(&bytes) != *block {
+            return Err(PageError::Internal(format!(
+                "cached block {block_hex} failed its hash check"
+            )));
+        }
+        let (mime, asset_block) = match (&asset, &page) {
+            (Some(asset), _) => (asset.mime.clone(), true),
+            (None, Some(page)) => (
+                page.mime
+                    .clone()
+                    .unwrap_or_else(|| openmesh_core::pages::MIME_PAGE_CBOR.to_string()),
+                false,
+            ),
+            (None, None) => unreachable!("checked above"),
+        };
+        self.touch_site(&site_hex, None)?;
+        Ok(BlockRead::Found(BlockContent {
+            site: site_hex,
+            version: record.version,
+            block: block_hex,
+            mime,
+            size: bytes.len() as u64,
+            bytes,
+            private: record.private,
+            asset: asset_block,
         }))
     }
 

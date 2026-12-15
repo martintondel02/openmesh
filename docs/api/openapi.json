@@ -8219,6 +8219,148 @@
           }
         }
       }
+    },
+    "/api/pages/sites/{key}/block/{id}": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "Read one manifest-referenced page or image block",
+        "description": "Token-authenticated per-block read used by the web/Android renderers to load an image tier only after an explicit user action (pages.md §4.6/§6.3). The block must be referenced by the site's signed manifest (page entry or image asset); the bridge re-hashes the cached bytes before serving and never accepts a filesystem path or URL. Public sites, session-private sites and opt-in private caches follow the same visibility as `GET /api/pages/sites/{key}/page`. `404` when the site is unknown or the block is not referenced/cached; `400` for a non-64-hex id.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "Full 64-hex Ed25519 site key",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "64-hex SHA-256 content address of a block referenced by this site's signed manifest",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact verified block bytes. `Content-Type` is the signed image MIME for an asset, or the page MIME for a page document. `X-OpenMesh-Site`, `X-OpenMesh-Block`, `X-OpenMesh-Version`, `X-OpenMesh-Size`, `X-OpenMesh-Asset` and `X-OpenMesh-Private` are informational; a client still re-checks the size/hash for display.",
+            "headers": {
+              "X-OpenMesh-Site": {
+                "description": "Site key that references the block",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OpenMesh-Block": {
+                "description": "Block id served",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OpenMesh-Version": {
+                "description": "Manifest version",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OpenMesh-Size": {
+                "description": "Byte length of the body",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OpenMesh-Asset": {
+                "description": "`true` for an image asset, `false` for a page document",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-OpenMesh-Private": {
+                "description": "`true` for a session-private site",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/avif": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/openmesh-page+cbor": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/openmesh-page+json": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid site key or block id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown site, unreferenced block, or block not cached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

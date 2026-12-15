@@ -31,6 +31,7 @@ use openmesh_core::pages_delta::{DELTA_FORMAT_VERSION, PageDelta, delta_limits};
 
 const TEST_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const FIXTURE_SEED: [u8; 32] = [0x54; 32];
+const IMAGE_FIXTURE_SEED: [u8; 32] = [0x49; 32];
 
 struct TestEnv {
     dir: TempDir,
@@ -201,6 +202,44 @@ fn fixture_index_block() -> Vec<u8> {
 
 fn fixture_site() -> String {
     SiteKey::from_identity(&Identity::from_seed(&FIXTURE_SEED)).to_hex()
+}
+
+fn image_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../content/pages/fixtures/image-site")
+}
+
+fn image_fixture_manifest() -> Vec<u8> {
+    std::fs::read(image_fixture_dir().join("manifest-envelope.cbor"))
+        .expect("image fixture manifest")
+}
+
+fn image_fixture_page_block() -> Vec<u8> {
+    std::fs::read(image_fixture_dir().join("blocks/index.cbor")).expect("image page block")
+}
+
+/// The one checked-in PNG and its content address.
+fn image_fixture_asset() -> (String, Vec<u8>) {
+    let expected: Value = serde_json::from_slice(
+        &std::fs::read(image_fixture_dir().join("expected.json")).expect("image expected json"),
+    )
+    .expect("image expected json");
+    let file = expected["asset_files"][0]["file"]
+        .as_str()
+        .expect("asset file");
+    let bytes = std::fs::read(image_fixture_dir().join(file)).expect("image asset bytes");
+    (block_id(&bytes).to_hex(), bytes)
+}
+
+fn image_fixture_blocks() -> Vec<(String, Vec<u8>)> {
+    let page = image_fixture_page_block();
+    let asset = image_fixture_asset();
+    let mut blocks = vec![(block_id(&page).to_hex(), page), asset];
+    blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    blocks
+}
+
+fn image_fixture_site() -> String {
+    SiteKey::from_identity(&Identity::from_seed(&IMAGE_FIXTURE_SEED)).to_hex()
 }
 
 fn delta_fixture_dir() -> PathBuf {
@@ -440,6 +479,183 @@ async fn publish_lists_and_serves_fixture_pages() {
     .await;
     assert_eq!(invalid_key.status, 400);
 
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn image_assets_are_served_per_block_with_verified_headers() {
+    let env = TestEnv::new();
+    let bridge = env.start(true, None).await;
+    let site = image_fixture_site();
+    let manifest = image_fixture_manifest();
+    let blocks = image_fixture_blocks();
+    let (asset_block, asset_bytes) = image_fixture_asset();
+    let page_block = block_id(&image_fixture_page_block()).to_hex();
+
+    let published = publish(bridge.addr, &manifest, &blocks, true, true).await;
+    assert_eq!(
+        published.status,
+        200,
+        "image publish: {:?}",
+        published.json()
+    );
+    let body = published.json();
+    assert_eq!(body["site"], site);
+    assert_eq!(body["pages"], 1);
+    assert_eq!(body["blocks"], 2, "publish body: {body}");
+    assert_eq!(body["private"], false);
+
+    // The image block is served as its exact verified bytes with the signed MIME.
+    let image = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/{asset_block}"),
+        b"",
+    )
+    .await;
+    assert_eq!(image.status, 200, "image block: {:?}", image.json());
+    assert_eq!(image.body, asset_bytes);
+    assert_eq!(image.header("content-type"), Some("image/png"));
+    assert_eq!(image.header("x-openmesh-site"), Some(site.as_str()));
+    assert_eq!(image.header("x-openmesh-block"), Some(asset_block.as_str()));
+    assert_eq!(image.header("x-openmesh-version"), Some("1"));
+    assert_eq!(
+        image.header("x-openmesh-size"),
+        Some(asset_bytes.len().to_string().as_str())
+    );
+    assert_eq!(image.header("x-openmesh-asset"), Some("true"));
+    assert_eq!(image.header("x-openmesh-private"), Some("false"));
+
+    // Page documents use the same route; the MIME comes from the cached page entry.
+    let page = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/{page_block}"),
+        b"",
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.body, image_fixture_page_block());
+    assert_eq!(
+        page.header("content-type"),
+        Some("application/openmesh-page+cbor")
+    );
+    assert_eq!(page.header("x-openmesh-asset"), Some("false"));
+
+    // The block id must be exactly 64 hex characters; unknown ids and traversal are 404.
+    let unknown = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/{}", "cd".repeat(32)),
+        b"",
+    )
+    .await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.json()["code"], "block_missing");
+
+    let short = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/abcd"),
+        b"",
+    )
+    .await;
+    assert_eq!(short.status, 400, "short block ids are a bad request");
+
+    let non_hex = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/{}", "zz".repeat(32)),
+        b"",
+    )
+    .await;
+    assert_eq!(non_hex.status, 400, "non-hex block ids are a bad request");
+
+    let traversal = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/../etc"),
+        b"",
+    )
+    .await;
+    assert_eq!(
+        traversal.status, 404,
+        "a path-looking id never reaches the store"
+    );
+
+    let unknown_site = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{}/block/{asset_block}", "ab".repeat(32)),
+        b"",
+    )
+    .await;
+    assert_eq!(unknown_site.status, 404);
+    assert!(
+        unknown_site.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown site")
+    );
+
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_image_block_is_session_only_and_404_after_restart() {
+    let env = TestEnv::new();
+    let site = image_fixture_site();
+    let asset_block = image_fixture_asset().0;
+
+    {
+        let bridge = env.start(true, None).await;
+        let published = publish(
+            bridge.addr,
+            &image_fixture_manifest(),
+            &image_fixture_blocks(),
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(
+            published.status,
+            200,
+            "private image publish: {:?}",
+            published.json()
+        );
+        let body = published.json();
+        assert_eq!(body["private"], true);
+        assert_eq!(body["persisted"], false);
+
+        let image = raw_http(
+            bridge.addr,
+            "GET",
+            &format!("/api/pages/sites/{site}/block/{asset_block}"),
+            b"",
+        )
+        .await;
+        assert_eq!(
+            image.status, 200,
+            "session-private block is readable in-session"
+        );
+        assert_eq!(image.header("x-openmesh-private"), Some("true"));
+        assert_eq!(image.body, image_fixture_asset().1);
+
+        bridge.shutdown().await;
+    }
+
+    let bridge = env.start(true, None).await;
+    let gone = raw_http(
+        bridge.addr,
+        "GET",
+        &format!("/api/pages/sites/{site}/block/{asset_block}"),
+        b"",
+    )
+    .await;
+    assert_eq!(
+        gone.status, 404,
+        "session-only private blocks do not survive restart"
+    );
     bridge.shutdown().await;
 }
 

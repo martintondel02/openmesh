@@ -21,7 +21,9 @@ use crate::activity::{self, ActivityLog};
 use crate::attachments::{MAX_ATTACHMENT_BYTES, validate_mime};
 use crate::gateway::{GatewayManager, InboundOutcome};
 use crate::json::{b64, error_json, event_json, parse_node_id};
-use crate::pages::{MAX_DELTA_BODY_BYTES, MAX_PUBLISH_BODY_BYTES, PageError, PageRead};
+use crate::pages::{
+    BlockContent, BlockRead, MAX_DELTA_BODY_BYTES, MAX_PUBLISH_BODY_BYTES, PageError, PageRead,
+};
 use crate::runtime::{self, CommandError, CommandKind, Shared};
 use crate::store::Store;
 use crate::transport::backbone::BackboneManager;
@@ -1451,9 +1453,15 @@ async fn page_site_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpR
         Some(rest) => rest,
         None => return HttpResponse::error(404, "not_found"),
     };
-    let (key, page_route) = match rest.strip_suffix("/page") {
-        Some(key) => (key, true),
-        None => (rest, false),
+    // Split into exact segments rather than stripping suffixes: `/block/:id` must be one site
+    // key and one 64-hex block id, so `..`, an extra slash or a path-looking id can never reach
+    // the store as a file name. The block id parser also rejects non-hex input.
+    let segments: Vec<&str> = rest.split('/').collect();
+    let (key, route) = match segments.as_slice() {
+        [key] => (*key, PageRoute::Detail),
+        [key, "page"] => (*key, PageRoute::Page),
+        [key, "block", id] => (*key, PageRoute::Block(id)),
+        _ => return HttpResponse::error(404, "not_found"),
     };
     if key.is_empty() || key.contains('/') {
         return bad_request("site key must be one path segment");
@@ -1462,11 +1470,20 @@ async fn page_site_route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpR
         Ok(site) => site,
         Err(error) => return page_error_response(PageError::BadRequest(error.to_string())),
     };
-    if page_route {
-        page_content_route(request, state, site).await
-    } else {
-        site_detail_route(request, state, site).await
+    match route {
+        PageRoute::Page => page_content_route(request, state, site).await,
+        PageRoute::Block(id) => match BlockId::from_hex(id) {
+            Ok(block) => block_content_route(state, site, block).await,
+            Err(error) => page_error_response(PageError::BadRequest(error.to_string())),
+        },
+        PageRoute::Detail => site_detail_route(request, state, site).await,
     }
+}
+
+enum PageRoute<'a> {
+    Detail,
+    Page,
+    Block(&'a str),
 }
 
 async fn site_detail_route(
@@ -1559,6 +1576,61 @@ async fn page_content_route(
         ),
         Err(error) => page_error_response(error),
     }
+}
+
+/// `GET /api/pages/sites/:key/block/:id` — raw bytes of one manifest-referenced block.
+///
+/// This is the per-block read the web/Android renderers use to load an image tier only after the
+/// user explicitly asks for it (pages.md §4.6/§6.3). The route is token-authenticated by the
+/// global `/api/` check; it never accepts a URL or a filesystem path. Public sites, session-private
+/// sites and opt-in private caches follow the same visibility as the page route.
+async fn block_content_route(
+    state: &Arc<HttpState>,
+    site: SiteKey,
+    block: BlockId,
+) -> HttpResponse {
+    match state.shared.pages.block_read(&site, &block) {
+        Ok(BlockRead::Found(content)) => block_content_response(content),
+        Ok(BlockRead::UnknownBlock) => HttpResponse::json(
+            404,
+            serde_json::json!({
+                "error": "not_found",
+                "code": "block_missing",
+                "message": "the block is not cached for this site",
+                "block": block.to_hex(),
+            }),
+        ),
+        Ok(BlockRead::UnknownSite) => HttpResponse::json(
+            404,
+            serde_json::json!({ "error": "not_found", "message": "unknown site" }),
+        ),
+        Err(error) => page_error_response(error),
+    }
+}
+
+fn block_content_response(content: BlockContent) -> HttpResponse {
+    let mut response = HttpResponse::bytes(200, content.mime, content.bytes);
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Site".to_string(), content.site));
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Block".to_string(), content.block));
+    response.extra_headers.push((
+        "X-OpenMesh-Version".to_string(),
+        content.version.to_string(),
+    ));
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Size".to_string(), content.size.to_string()));
+    response
+        .extra_headers
+        .push(("X-OpenMesh-Asset".to_string(), content.asset.to_string()));
+    response.extra_headers.push((
+        "X-OpenMesh-Private".to_string(),
+        content.private.to_string(),
+    ));
+    response
 }
 
 fn page_content_response(content: crate::pages::PageContent) -> HttpResponse {
