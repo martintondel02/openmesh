@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.openmesh.android.data.model.DeliveryState
 import org.openmesh.android.data.model.Message
+import org.openmesh.android.data.model.key
 import org.openmesh.android.data.model.MessageKind
 import org.openmesh.android.data.model.PublicMesh
 import org.openmesh.android.data.repository.MediaKind
@@ -143,14 +144,19 @@ fun ChatThreadScreen(
             voiceError = null
             return
         }
-        val file = repository.attachmentFile(attachment.id)
+        val status = repository.attachmentStatus(attachment)
         playingMessageId = message.id
         voiceError = null
-        if (file == null) {
+        if (status !is org.openmesh.android.media.AttachmentStore.ReadResult.Ok) {
             voiceState = VoicePlaybackUiState.ERROR
-            voiceError = AttachmentUiPolicy.voiceFallbackText(fileExists = false)
+            voiceError = if (status is org.openmesh.android.media.AttachmentStore.ReadResult.Corrupt) {
+                "This voice note is damaged on this phone; ask the sender to send it again."
+            } else {
+                AttachmentUiPolicy.voiceFallbackText(fileExists = false)
+            }
             return
         }
+        val file = status.file
         voiceState = VoicePlaybackUiState.LOADING
         attachmentPlayer.play(
             file = file,
@@ -260,7 +266,7 @@ fun ChatThreadScreen(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(thread, key = { it.id }) { message ->
+            items(thread, key = { it.key }) { message ->
                 MessageBubble(
                     message = message,
                     isChannel = isChannel,
@@ -413,12 +419,12 @@ fun ChatThreadScreen(
             isChannel = isChannel,
             peerName = repository.displayNameFor(peerId),
             uploadUi = upload,
-            onCancel = { repository.cancelUpload(message.id) },
+            onCancel = { repository.cancelUpload(message) },
             onRetry = {
                 if (stalledUpload != null) {
-                    repository.retryUpload(message.id)
+                    repository.retryUpload(message)
                 } else {
-                    repository.retryMessage(message.id)
+                    repository.retryMessage(message)
                 }
                 statusMessage = null
             },
@@ -632,10 +638,11 @@ private fun AttachmentBubble(
     val outgoing = message.outgoing
     val kind = AttachmentUiPolicy.kindFor(attachment.mime)
     val name = AttachmentUiPolicy.displayName(attachment.name, attachment.mime, kind)
-    val file = repository.attachmentFile(attachment.id)
-    // Prefer the bytes actually on disk: a legacy row (or a re-delivery reusing a message id) can
-    // carry stale size metadata while the file holds the real payload.
-    val sizeBytes = file?.takeIf { it.isFile }?.length()?.toInt() ?: attachment.sizeBytes
+    // Verified on read: a truncated/corrupt file is never decoded as if it were valid. Legacy rows
+    // without a stored checksum still get the length check.
+    val attachStatus = repository.attachmentStatus(attachment)
+    val file = (attachStatus as? org.openmesh.android.media.AttachmentStore.ReadResult.Ok)?.file
+    val sizeBytes = file?.length()?.toInt() ?: attachment.sizeBytes
     val detail = AttachmentUiPolicy.attachmentLabel(attachment.mime, attachment.durationMs, sizeBytes)
     when (kind) {
         AttachmentViewKind.IMAGE -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -643,6 +650,11 @@ private fun AttachmentBubble(
             AttachmentThumbnail(
                 file = file,
                 contentDescription = "Attachment image: $name",
+                fallbackText = if (attachStatus is org.openmesh.android.media.AttachmentStore.ReadResult.Corrupt) {
+                    "This image is damaged on this phone; ask the sender to send it again."
+                } else {
+                    null
+                },
                 onOpen = { bitmap -> onOpenImage(bitmap, name) },
             )
             Text(
@@ -713,7 +725,11 @@ private fun AttachmentBubble(
             FileAttachmentRow(name = name, detail = detail)
             if (file == null) {
                 Text(
-                    "The file is not on this phone yet.",
+                    if (attachStatus is org.openmesh.android.media.AttachmentStore.ReadResult.Corrupt) {
+                        "This file is damaged on this phone; ask the sender to send it again."
+                    } else {
+                        "The file is not on this phone yet."
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MeshOnSurfaceVariant,
                 )
@@ -722,7 +738,7 @@ private fun AttachmentBubble(
     }
     if (outgoing) {
         if (message.delivery == DeliveryState.QUEUED || message.delivery == DeliveryState.SENT) {
-            TextButton(onClick = { repository.cancelUpload(message.id) }) {
+            TextButton(onClick = { repository.cancelUpload(message) }) {
                 Text("Cancel send", color = MeshError)
             }
         }
@@ -746,7 +762,7 @@ private fun AttachmentBubble(
                         style = MaterialTheme.typography.labelMedium,
                         color = MeshError,
                     )
-                    TextButton(onClick = { repository.retryUpload(message.id) }) {
+                    TextButton(onClick = { repository.retryUpload(message) }) {
                         Text("Retry upload", color = MeshPrimary)
                     }
                 }
@@ -759,7 +775,7 @@ private fun AttachmentBubble(
                         style = MaterialTheme.typography.labelMedium,
                         color = MeshTertiary,
                     )
-                    TextButton(onClick = { repository.retryUpload(message.id) }) {
+                    TextButton(onClick = { repository.retryUpload(message) }) {
                         Text("Retry now", color = MeshPrimary)
                     }
                 }
@@ -789,7 +805,7 @@ private fun AttachmentBubble(
                         style = MaterialTheme.typography.labelMedium,
                         color = MeshError,
                     )
-                    TextButton(onClick = { repository.retryUpload(message.id) }) {
+                    TextButton(onClick = { repository.retryUpload(message) }) {
                         Text("Retry upload", color = MeshPrimary)
                     }
                 }

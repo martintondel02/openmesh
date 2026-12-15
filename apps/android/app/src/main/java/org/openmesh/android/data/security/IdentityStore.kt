@@ -12,12 +12,27 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Boundary between "secret at rest" callers and the Keystore implementation.
+ *
+ * Testable on the JVM: tests substitute a fake reversible cipher for the AndroidKeyStore one.
+ * [open] returns null only when the value looks wrapped but cannot be decrypted; callers must
+ * surface that as a visible error rather than silently dropping the owning row.
+ */
+interface SecretCipher {
+    /** Wrap a UTF-8 secret into an `enc:v1:` value (null for null input). */
+    suspend fun seal(plain: String?): String?
+
+    /** Open an `enc:v1:` value. Legacy plaintext is returned unchanged; null means failed unwrap. */
+    suspend fun open(stored: String?): String?
+}
+
+/**
  * Owns the 32-byte identity seed. The seed is generated on the device and never leaves it in
  * plaintext storage: it is wrapped with an AES-GCM key held by AndroidKeyStore and only the
  * ciphertext (IV || cipher) is persisted in DataStore. Losing the Keystore (factory reset, key
  * invalidation) loses the identity, which matches the "no account recovery" rule.
  */
-class IdentityStore(context: Context) {
+class IdentityStore(context: Context) : SecretCipher {
     private val appContext = context.applicationContext
 
     suspend fun loadOrCreateSeed(prefs: AppPreferences): ByteArray {
@@ -40,17 +55,21 @@ class IdentityStore(context: Context) {
      * Keystore key used for the identity seed. Stored values carry an `enc:v1:` prefix so legacy
      * plaintext rows can be read and migrated on their next write.
      */
-    suspend fun wrapSecret(plain: String?): String? {
+    override suspend fun seal(plain: String?): String? {
         if (plain == null) return null
         return SecretAtRest.encode(encrypt(plain.toByteArray(Charsets.UTF_8)))
     }
 
     /** Unwrap a secret, returning legacy plaintext values unchanged (never throws). */
-    suspend fun unwrapSecret(stored: String?): String? {
+    override suspend fun open(stored: String?): String? {
         if (stored == null) return null
         if (!SecretAtRest.isWrapped(stored)) return stored
         return decrypt(SecretAtRest.payload(stored))?.toString(Charsets.UTF_8)
     }
+
+    suspend fun wrapSecret(plain: String?): String? = seal(plain)
+
+    suspend fun unwrapSecret(stored: String?): String? = open(stored)
 
     /** Exports the wrapped identity for an explicit backup (still requires the device Keystore). */
     suspend fun exportWrapped(prefs: AppPreferences): String? = prefs.current().identityCiphertext

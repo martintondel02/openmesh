@@ -1,7 +1,6 @@
 package org.openmesh.android.data.prefs
 
 import android.content.Context
-import android.util.Base64
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -36,6 +35,7 @@ data class LocalPrefs(
     val notificationsEnabled: Boolean = true,
     val demoMode: Boolean = false,
     val identityCiphertext: String? = null,
+    /** `enc:v1:`-wrapped engine-state blob (legacy rows are plain base64 and re-wrapped on write). */
     val engineStateB64: String? = null,
     val overrideEnabled: Boolean = false,
     val overrideAcknowledged: Boolean = false,
@@ -142,13 +142,15 @@ class AppPreferences(private val context: Context) {
     /** Factory reset: wipe every persisted app preference and engine state. */
     suspend fun clearAll() = edit { it.clear() }
 
-    suspend fun setEngineState(bytes: ByteArray) =
-        edit { it[Keys.engineState] = Base64.encodeToString(bytes, Base64.NO_WRAP) }
+    /**
+     * Persist the already-wrapped engine state (ADR-0017 §2.3). Callers get the sealed string from
+     * `ChannelSecretStore.sealBytes`; legacy plaintext base64 rows are still readable through
+     * [engineStateSealed] and are replaced by a wrapped value on the next write.
+     */
+    suspend fun setEngineStateSealed(value: String) = edit { it[Keys.engineState] = value }
 
-    suspend fun engineState(): ByteArray? {
-        val b64 = context.dataStore.data.first()[Keys.engineState] ?: return null
-        return runCatching { Base64.decode(b64, Base64.NO_WRAP) }.getOrNull()
-    }
+    /** Raw stored engine-state string: `enc:v1:…` for new rows, legacy base64 for old ones. */
+    suspend fun engineStateSealed(): String? = context.dataStore.data.first()[Keys.engineState]
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         context.dataStore.edit(block)

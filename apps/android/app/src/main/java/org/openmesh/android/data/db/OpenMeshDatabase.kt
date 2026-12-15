@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -14,14 +15,24 @@ import org.openmesh.android.data.model.Attachment
 import org.openmesh.android.data.model.Contact
 import org.openmesh.android.data.model.DeliveryState
 import org.openmesh.android.data.model.Message
+import org.openmesh.android.data.model.MessageKey
 import org.openmesh.android.data.model.MessageKind
 import org.openmesh.android.data.model.NodeClass
 import org.openmesh.android.data.model.NodeInfo
 import org.openmesh.android.data.model.Position
 
-@Entity(tableName = "messages")
+@Entity(
+    tableName = "messages",
+    primaryKeys = ["senderId", "id"],
+    indices = [Index("peerId")],
+)
 data class MessageEntity(
-    @PrimaryKey val id: Long,
+    /**
+     * Normalised sender node id (ADR-0017 §2.1). Message ids are sender-scoped: the primary key is
+     * `(senderId, id)` so a second sender reusing an id can never overwrite the first row.
+     */
+    val senderId: String,
+    val id: Long,
     val peerId: String,
     val fromId: String,
     val toId: String,
@@ -37,6 +48,8 @@ data class MessageEntity(
     val attachmentSize: Int?,
     val attachmentName: String?,
     val attachmentDurationMs: Int?,
+    /** SHA-256 of the stored attachment bytes, captured atomically on write (ADR-0017 §2.4). */
+    val attachmentSha256: String?,
     val positionLat: Double?,
     val positionLon: Double?,
     val viaStore: Boolean,
@@ -58,6 +71,7 @@ data class MessageEntity(
                 id = attachmentId,
                 mime = attachmentMime ?: "application/octet-stream",
                 sizeBytes = attachmentSize ?: 0,
+                sha256 = attachmentSha256,
                 durationMs = attachmentDurationMs,
                 name = attachmentName,
                 progress = 1f,
@@ -75,6 +89,7 @@ data class MessageEntity(
 
     companion object {
         fun fromModel(m: Message): MessageEntity = MessageEntity(
+            senderId = MessageKey.of(m.fromId, m.id).senderId,
             id = m.id,
             peerId = m.peerId,
             fromId = m.fromId,
@@ -91,6 +106,7 @@ data class MessageEntity(
             attachmentSize = m.attachment?.sizeBytes,
             attachmentName = m.attachment?.name,
             attachmentDurationMs = m.attachment?.durationMs,
+            attachmentSha256 = m.attachment?.sha256,
             positionLat = m.position?.lat,
             positionLon = m.position?.lon,
             viaStore = m.viaStore,
@@ -175,11 +191,14 @@ interface MeshDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(message: MessageEntity)
 
-    @Query("UPDATE messages SET delivery = :delivery, read = :read WHERE id = :id")
-    suspend fun updateDelivery(id: Long, delivery: String, read: Boolean)
+    @Query("SELECT * FROM messages WHERE senderId = :senderId AND id = :id LIMIT 1")
+    suspend fun message(senderId: String, id: Long): MessageEntity?
 
-    @Query("DELETE FROM messages WHERE id = :id")
-    suspend fun deleteMessage(id: Long)
+    @Query("UPDATE messages SET delivery = :delivery, read = :read WHERE senderId = :senderId AND id = :id")
+    suspend fun updateDelivery(senderId: String, id: Long, delivery: String, read: Boolean)
+
+    @Query("DELETE FROM messages WHERE senderId = :senderId AND id = :id")
+    suspend fun deleteMessage(senderId: String, id: Long)
 
     @Query("UPDATE messages SET read = 1 WHERE peerId = :peerId")
     suspend fun markThreadRead(peerId: String)
@@ -211,13 +230,16 @@ interface MeshDao {
 
 @Database(
     entities = [MessageEntity::class, ContactEntity::class, ChannelEntity::class, NodeEntity::class],
-    version = 1,
-    exportSchema = false,
+    version = OpenMeshDatabase.VERSION,
+    exportSchema = true,
 )
 abstract class OpenMeshDatabase : RoomDatabase() {
     abstract fun dao(): MeshDao
 
     companion object {
+        /** v2 added the sender-scoped message key and the attachment checksum (ADR-0017). */
+        const val VERSION = 2
+
         @Volatile
         private var instance: OpenMeshDatabase? = null
 
@@ -227,7 +249,12 @@ abstract class OpenMeshDatabase : RoomDatabase() {
                     context.applicationContext,
                     OpenMeshDatabase::class.java,
                     "openmesh.db",
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                )
+                    // Existing installs migrate in place; destructive fallback would silently lose
+                    // the message cache and is only acceptable for unknown (future) versions.
+                    .addMigrations(*OpenMeshMigrations.ALL)
+                    .build()
+                    .also { instance = it }
             }
     }
 }

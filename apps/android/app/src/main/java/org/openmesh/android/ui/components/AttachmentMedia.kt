@@ -112,6 +112,7 @@ fun AttachmentThumbnail(
     contentDescription: String,
     onOpen: (Bitmap) -> Unit,
     modifier: Modifier = Modifier,
+    fallbackText: String? = null,
 ) {
     val path = file?.absolutePath
     val lastModified = file?.lastModified() ?: 0L
@@ -123,7 +124,9 @@ fun AttachmentThumbnail(
         // Decode off the main thread: a large attachment image must never jank the message list.
         state = withContext(Dispatchers.IO) {
             if (file == null || !file.isFile) {
-                AttachmentImageState.Failed(AttachmentUiPolicy.imageFallbackText(fileExists = false))
+                AttachmentImageState.Failed(
+                    fallbackText ?: AttachmentUiPolicy.imageFallbackText(fileExists = false),
+                )
             } else {
                 val bitmap = runCatching { decodeAttachmentBitmap(file) }.getOrNull()
                 if (bitmap != null) {

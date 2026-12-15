@@ -7,6 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -46,7 +48,10 @@ import org.openmesh.android.data.model.Conversation
 import org.openmesh.android.data.model.DeliveryState
 import org.openmesh.android.data.model.DemoData
 import org.openmesh.android.data.model.Message
+import org.openmesh.android.data.model.MessageBook
+import org.openmesh.android.data.model.MessageKey
 import org.openmesh.android.data.model.MessageKind
+import org.openmesh.android.data.model.key
 import org.openmesh.android.data.model.NodeClass
 import org.openmesh.android.data.model.NodeInfo
 import org.openmesh.android.data.model.PublicMesh
@@ -54,6 +59,7 @@ import org.openmesh.android.data.model.Position
 import org.openmesh.android.data.model.RadioStatus
 import org.openmesh.android.data.notify.Notifications
 import org.openmesh.android.data.prefs.AppPreferences
+import org.openmesh.android.data.prefs.LocalPrefs
 import org.openmesh.android.data.prefs.SequenceFloorStore
 import org.openmesh.android.data.prefs.UiMode
 import org.openmesh.android.data.presets.AppliedPreset
@@ -63,8 +69,11 @@ import org.openmesh.android.data.presets.PresetLoader
 import org.openmesh.android.data.regulatory.RegionLimits
 import org.openmesh.android.data.regulatory.RegulatoryMapper
 import org.openmesh.android.data.regulatory.RegulatoryOverride
+import org.openmesh.android.data.security.BytesRead
+import org.openmesh.android.data.security.ChannelSecretStore
 import org.openmesh.android.data.security.IdentityException
 import org.openmesh.android.data.security.IdentityStore
+import org.openmesh.android.data.security.SecretRead
 import org.openmesh.android.data.transport.BleTransport
 import org.openmesh.android.data.transport.CompanionTransport
 import org.openmesh.android.data.transport.FramedCompanionClient
@@ -75,6 +84,7 @@ import org.openmesh.android.data.transport.RadioHealth
 import org.openmesh.android.data.transport.RadioHealthPolicy
 import org.openmesh.android.data.transport.RadioPhase
 import org.openmesh.android.data.transport.UsbSerialTransport
+import org.openmesh.android.media.AttachmentStore
 import org.openmesh.android.media.MediaMath
 import org.openmesh.android.media.OutgoingMediaPolicy
 import org.openmesh.android.media.OutgoingMediaSnapshot
@@ -87,6 +97,7 @@ import org.openmesh.android.media.MediaTierPolicy
 import org.openmesh.android.media.MediaTierPresets
 import org.openmesh.android.util.LoraProfile
 import org.openmesh.android.util.MeshLog
+import org.openmesh.android.util.Redaction
 import org.openmesh.android.util.Region
 import org.openmesh.android.util.estimateResourceTransfer
 import org.openmesh.android.util.wallClockMs
@@ -155,8 +166,19 @@ class MeshRepository(
     private val _selfIdentity = MutableStateFlow<String?>(null)
     val selfIdentity: StateFlow<String?> = _selfIdentity.asStateFlow()
 
-    private val _uiEvents = MutableSharedFlow<UiEvent>(extraBufferCapacity = 32)
+    // UI snackbars are advisory; persistent failures also live in RadioStatus/lastError and in the
+    // message rows. Replay keeps a recent error visible when a screen starts collecting, while the
+    // engine control/error path itself is lossless (EngineEventBus, ADR-0017 §2.6).
+    private val _uiEvents = MutableSharedFlow<UiEvent>(
+        replay = 8,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     val uiEvents: SharedFlow<UiEvent> = _uiEvents.asSharedFlow()
+
+    private fun postUiEvent(event: UiEvent) {
+        _uiEvents.tryEmit(event)
+    }
 
     // ---- Outgoing media upload tracking (in-memory only; progress is not persisted). ----
     private val _outgoingMedia = MutableStateFlow<Map<Long, OutgoingMediaSnapshot>>(emptyMap())
@@ -195,9 +217,44 @@ class MeshRepository(
     private var engine: EngineBridge = DemoEngineBridge()
     private var engineJobs: MutableList<Job> = mutableListOf()
     private var tickJob: Job? = null
-    private var startJob: Job? = null
-    private var started = false
-    private var startedLock = Any()
+
+    /** Attachment files are written atomically and verified on read (ADR-0017 §2.4). */
+    private val attachments = AttachmentStore(File(appContext.filesDir, "attachments"))
+
+    /** Invite URLs and the engine-state blob (which holds channel keys) at rest (ADR-0017 §2.3). */
+    private val channelSecrets = ChannelSecretStore(identityStore)
+
+    /**
+     * One mutex/state machine owns start, stop, reset and demo-mode switches (ADR-0017 §2.5).
+     * Engine construction stays in [startEngine]; the lifecycle only serializes and orders it.
+     */
+    private val lifecycle = MeshLifecycle(object : LifecycleHooks {
+        override suspend fun startEngine(): Boolean = this@MeshRepository.startEngine()
+
+        override suspend fun stopEngine() {
+            // Persist the sequence floor/state while the engine is still alive, then stop it.
+            persistSequenceFloor(force = true)
+            persistEngineStateNow()
+            engine.stop()
+        }
+
+        override fun cancelJobs() {
+            _engineReady.value = false
+            tickJob?.cancel()
+            tickJob = null
+            engineJobs.forEach { it.cancel() }
+            engineJobs = mutableListOf()
+            companionJob?.cancel()
+            companionJob = null
+        }
+
+        override suspend fun wipeStores() = wipeStoresForReset()
+
+        override fun onError(message: String) = postUiEvent(UiEvent.Error(Redaction.error(message)))
+    })
+
+    /** Observable lifecycle state for tests/UI diagnostics. */
+    val lifecycleState: StateFlow<LifecycleState> = lifecycle.state
 
     private val _engineReady = MutableStateFlow(false)
     val engineReady: StateFlow<Boolean> = _engineReady.asStateFlow()
@@ -224,9 +281,6 @@ class MeshRepository(
     /** Wall-clock of the last successful engine-state export (debounced + periodic writes). */
     @Volatile private var lastStatePersistMs = 0L
 
-    /** While a factory reset is wiping stores, no persistence may recreate old state. */
-    @Volatile private var factoryResetInProgress = false
-
     /** Cheap per-send frame sequence floor (SharedPreferences; survives process death). */
     private val seqFloorStore = SequenceFloorStore(appContext)
     @Volatile private var lastSeqFloorPersistMs = 0L
@@ -235,6 +289,8 @@ class MeshRepository(
     private val MAX_QUEUED_MESSAGES = 50
     private val HANDSHAKE_TIMEOUT_MS = 20_000L
     private val queueLock = Any()
+    /** Bumped on every reset so a queued-message flush from the previous generation aborts. */
+    @Volatile private var generation = 0
     private val outboundQueue = ArrayDeque<QueuedOutbound>()
     private val flushMutex = Mutex()
     private var nextLocalMessageId = -1L
@@ -243,16 +299,22 @@ class MeshRepository(
     private data class QueuedOutbound(
         val localId: Long,
         val peerId: String,
+        val senderId: String,
         val channel: Boolean,
         val text: String? = null,
         val attachmentMime: String? = null,
         val attachmentName: String? = null,
         val attachmentBytes: Int = 0,
+        val attachmentSha256: String? = null,
         val attachmentDurationMs: Long? = null,
         val attachmentFile: File? = null,
     )
 
     init {
+        val staleParts = attachments.discardStaleParts()
+        if (staleParts > 0) {
+            MeshLog.w("attachments: discarded $staleParts stale .part file(s) after an interrupted write")
+        }
         scope.launch { load() }
         // Liveness of a READY link: the companion client pings every 15 s; if the radio is silent
         // for ~30 s the UI switches to "not answering" (phase stays READY, health STALE).
@@ -299,6 +361,7 @@ class MeshRepository(
         latestPrefs = saved
         _settings.value = saved.toSettings()
         loadFromDatabase()
+        rewrapLegacyChannelSecrets()
         if (saved.demoMode) {
             seedDemo()
         } else {
@@ -386,28 +449,21 @@ class MeshRepository(
 
     /**
      * Starts the engine and suspends until the Rust core has actually been constructed and its
-     * state imported. JNA + UniFFI init can take seconds on first use, so callers must await this
-     * before configuring/creating channels. Returns false on timeout/failure.
+     * state imported. Concurrent callers share the lifecycle mutex, so exactly one start runs and
+     * the others observe RUNNING. Returns false on timeout/failure.
      */
     suspend fun ensureStartedAwait(timeoutMs: Long = 20_000): Boolean {
-        if (_engineReady.value && engine.status.value.running) return true
-        val job = synchronized(startedLock) {
-            started = true
-            if (startJob?.isActive != true) {
-                startJob = scope.launch { startEngine() }
-            }
-            startJob!!
-        }
-        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
-            job.join()
-            _engineReady.value && engine.status.value.running
+        val started = kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            lifecycle.start()
         } ?: false.also {
             MeshLog.w("engine start timed out after ${timeoutMs}ms")
-            _uiEvents.tryEmit(UiEvent.Error("The protocol engine did not start in time. Try again, or check logcat tag OpenMesh."))
+            postUiEvent(UiEvent.Error("The protocol engine did not start in time. Try again, or check logcat tag OpenMesh."))
         }
+        return started && _engineReady.value && engine.status.value.running
     }
 
-    private suspend fun startEngine() {
+    /** Construct/import the engine; only called by [MeshLifecycle] while it holds the lifecycle lock. */
+    private suspend fun startEngine(): Boolean {
         _engineReady.value = false
         MeshLog.i("engine start: begin")
         val saved = prefs.current()
@@ -415,11 +471,13 @@ class MeshRepository(
         val seed = try {
             identityStore.loadOrCreateSeed(prefs)
         } catch (e: IdentityException) {
-            MeshLog.e("engine start: identity error", e)
-            _uiEvents.tryEmit(UiEvent.Error(e.message ?: "identity error"))
-            synchronized(startedLock) { started = false }
-            return
+            MeshLog.error("engine start: identity error", e)
+            postUiEvent(UiEvent.Error(e.message ?: "identity error"))
+            return false
         }
+        // Defence in depth: the seed (and its usual encodings) can never reach logcat even if a
+        // future call interpolates it into a log line; Redaction.scrub masks it centrally.
+        Redaction.registerSecret(seed)
         engineJobs.forEach { it.cancel() }
         engineJobs = mutableListOf()
         runCatching { engine.stop() }
@@ -433,12 +491,42 @@ class MeshRepository(
             acceptChannels = true,
             announceIntervalS = saved.announceIntervalS,
         )
-        engine.start(seed, config)
-        val state = prefs.engineState()
-        if (state != null && state.isNotEmpty()) runCatching { engine.importState(state) }
+        val startResult = runCatching { engine.start(seed, config) }
+        if (startResult.isFailure) {
+            MeshLog.error("engine start failed", startResult.exceptionOrNull())
+            postUiEvent(UiEvent.Error("The protocol engine could not start. Check logcat tag OpenMesh."))
+            return false
+        }
+        if (!engine.status.value.running) {
+            // UniFFI reports invalid identity/config by leaving the node stopped instead of throwing.
+            MeshLog.error("engine start failed", engine.status.value.error ?: "engine is not running")
+            postUiEvent(UiEvent.Error("The protocol engine could not start. Check logcat tag OpenMesh."))
+            return false
+        }
+        // Channel-invite URLs (which embed the PSK) and the engine-state blob (which holds channel
+        // keys) are wrapped with the Keystore helper. Legacy plaintext stays readable and is
+        // re-wrapped on the next write (ADR-0017 §2.3).
+        var legacyState = false
+        var importedStateBytes: ByteArray? = null
+        when (val read = channelSecrets.readBytes(prefs.engineStateSealed())) {
+            is BytesRead.Available -> {
+                importedStateBytes = read.bytes
+                if (read.bytes.isNotEmpty()) runCatching { engine.importState(read.bytes) }
+                legacyState = read.legacyPlaintext
+                if (legacyState) {
+                    MeshLog.w("engine state: legacy plaintext blob read; it will be re-wrapped on the next write")
+                }
+            }
+            is BytesRead.Unreadable -> {
+                MeshLog.error("engine state unreadable", read.message)
+                // Visible error, but channels can still be healed from their invite rows below.
+                postUiEvent(UiEvent.Error(read.message))
+            }
+            BytesRead.Absent -> Unit
+        }
+        val importedFloor = EngineStatePersistence.sequenceFloorFromState(importedStateBytes)
         // Restore the frame sequence floor BEFORE any channel heal/announce/send. The persisted
         // per-send floor wins over a stale full-state export so peers never see a reused (src, seq).
-        val importedFloor = EngineStatePersistence.sequenceFloorFromState(state)
         val persistedFloor = seqFloorStore.read()
         val restoredFloor = EngineStatePersistence.restoredSequenceFloor(persistedFloor, importedFloor)
         if (restoredFloor > 0L) {
@@ -456,17 +544,7 @@ class MeshRepository(
         // Heal channel keys after a process restart. Engine state is exported on stop(); if the
         // process was killed (or the app updated) channels joined earlier can be missing from the
         // engine even though they are persisted in the DB, which made sending fail with UnknownNode.
-        runCatching {
-            val known = engine.channels().map { it.channelIdHex }.toSet()
-            for (row in dao.channels()) {
-                if (row.id in known) continue
-                val storedInvite = row.inviteUrl ?: continue
-                val plainInvite = identityStore.unwrapSecret(storedInvite) ?: continue
-                val invite = runCatching { QrInvite.parse(plainInvite) }.getOrNull() ?: continue
-                if (invite.kind != QrInvite.Kind.CHANNEL || invite.pskBase64.isEmpty()) continue
-                engine.joinChannel(invite.name, invite.pskBase64)
-            }
-        }.onFailure { MeshLog.w("channel restore failed: ${it.message}") }
+        restoreChannelKeys()
         ensurePublicMesh()
         _selfNodeId.value = engine.nodeIdHex()
         _selfIdentity.value = engine.publicIdentityB64()
@@ -502,26 +580,90 @@ class MeshRepository(
         applyResourcePaceHint()
         runCatching { engine.announce(System.currentTimeMillis()) }
         persistSequenceFloor(force = true)
+        if (legacyState) persistEngineState(force = true)
         if (saved.demoMode) seedDemo()
         _engineReady.value = true
         // Messages written while the engine/link was not ready are sent now (if the link is READY).
         if (_radio.value.phase == RadioPhase.READY) maybeFlushQueuedMessages()
         MeshLog.i("engine start: ready node=${engine.nodeIdHex() ?: "?"} name=${saved.nodeName} profile=${saved.profile}/${saved.region}")
+        return true
     }
 
-    /** Persist engine state and stop timers (called when the user stops the mesh). */
+    /**
+     * Re-wrap legacy plaintext channel invites (ADR-0017 §2.3) and surface rows that cannot be
+     * decrypted. The channel row itself is always kept — a failed unwrap is a visible error, not a
+     * silently dropped channel.
+     */
+    private suspend fun rewrapLegacyChannelSecrets() {
+        for (row in dao.channels()) {
+            when (val read = channelSecrets.read(row.inviteUrl)) {
+                is SecretRead.Plaintext -> {
+                    val sealed = runCatching { channelSecrets.seal(read.value) }.getOrNull()
+                    if (sealed != null) {
+                        dao.upsertChannel(row.copy(inviteUrl = sealed))
+                        MeshLog.i("channel invite re-wrapped at rest id=${row.id}")
+                    }
+                }
+                is SecretRead.Unreadable -> {
+                    MeshLog.error("channel invite unreadable id=${row.id}", read.message)
+                    postUiEvent(UiEvent.Error(read.message))
+                }
+                SecretRead.Absent, is SecretRead.Wrapped -> Unit
+            }
+        }
+    }
+
+    /** Restore channel keys from persisted invite rows (wrapped or legacy plaintext). */
+    private suspend fun restoreChannelKeys() {
+        val known = runCatching { engine.channels().map { it.channelIdHex }.toSet() }.getOrDefault(emptySet())
+        for (row in dao.channels()) {
+            if (row.id in known) continue
+            when (val read = channelSecrets.read(row.inviteUrl)) {
+                SecretRead.Absent -> Unit
+                is SecretRead.Unreadable -> {
+                    MeshLog.error("channel restore skipped (unreadable invite) id=${row.id}", read.message)
+                    // Keep the channel; tell the user it must be rejoined instead of dropping it.
+                    postUiEvent(UiEvent.Error(read.message))
+                }
+                is SecretRead.Plaintext -> joinRestoredChannel(row, read.value, reseal = true)
+                is SecretRead.Wrapped -> joinRestoredChannel(row, read.value, reseal = false)
+            }
+        }
+    }
+
+    private suspend fun joinRestoredChannel(
+        row: ChannelEntity,
+        plainInvite: String,
+        reseal: Boolean,
+    ) {
+        val invite = runCatching { QrInvite.parse(plainInvite) }.getOrNull()
+        if (invite == null || invite.kind != QrInvite.Kind.CHANNEL || invite.pskBase64.isEmpty()) {
+            MeshLog.w("channel restore: unusable invite id=${row.id} (row kept)")
+            return
+        }
+        Redaction.registerSecret(invite.pskBase64)
+        val joined = engine.joinChannel(invite.name, invite.pskBase64)
+        if (joined.isFailure) {
+            MeshLog.w("channel restore failed id=${row.id}: ${joined.exceptionOrNull()?.message}")
+            return
+        }
+        if (reseal) {
+            val sealed = runCatching { channelSecrets.seal(plainInvite) }.getOrNull()
+            if (sealed != null) {
+                dao.upsertChannel(row.copy(inviteUrl = sealed))
+                MeshLog.i("channel invite re-wrapped at rest id=${row.id}")
+            }
+        }
+    }
+
+    /** Stops the engine and timers (called when the user stops the mesh). */
     fun stop() {
         MeshLog.i("engine stop requested")
-        synchronized(startedLock) { started = false }
         _engineReady.value = false
-        tickJob?.cancel()
-        tickJob = null
-        persistSequenceFloor(force = true)
-        scope.launch { persistEngineStateNow() }
-        engineJobs.forEach { it.cancel() }
-        engineJobs = mutableListOf()
-        disconnectCompanion()
-        scope.launch { runCatching { engine.stop() } }
+        scope.launch {
+            lifecycle.stop()
+            disconnectCompanion()
+        }
     }
 
     fun selfNodeId(): String? = _selfNodeId.value
@@ -571,19 +713,27 @@ class MeshRepository(
         val target = if (channel) Target.Channel(peerId) else Target.Direct(peerId)
         val result = engine.sendText(target, trimmed)
         val id = result.getOrElse {
-            _uiEvents.tryEmit(UiEvent.Error(it.message ?: "send failed"))
+            postUiEvent(UiEvent.Error(it.message ?: "send failed"))
             System.currentTimeMillis()
         }
+        Redaction.registerMessageBody(trimmed)
         val message = Message(
             id = id,
             peerId = peerId,
-            fromId = _selfNodeId.value ?: "self",
+            fromId = selfSender(),
             toId = peerId,
             kind = MessageKind.TEXT,
             text = trimmed,
             sentAtMs = System.currentTimeMillis(),
             outgoing = true,
             delivery = if (result.isSuccess) DeliveryState.SENT else DeliveryState.FAILED,
+        )
+        MeshLog.message(
+            direction = "tx",
+            key = message.key,
+            channel = channel,
+            kind = message.kind.name,
+            bodyBytes = trimmed.toByteArray(Charsets.UTF_8).size,
         )
         appendMessage(peerId, message, channel)
         scope.launch { dao.upsertMessage(MessageEntity.fromModel(message)) }
@@ -632,31 +782,39 @@ class MeshRepository(
         channel: Boolean,
     ): Long {
         val target = if (channel) Target.Channel(peerId) else Target.Direct(peerId)
+        val sender = selfSender()
         val result = engine.sendAttachment(target, mime, name, data, durationMs)
         val id = result.getOrElse {
-            _uiEvents.tryEmit(UiEvent.Error(it.message ?: "attachment rejected (profile cap?)"))
+            postUiEvent(UiEvent.Error(it.message ?: "attachment rejected (profile cap?)"))
             System.currentTimeMillis()
         }
-        val local = File(attachmentsDir(), "att_$id").apply { writeBytes(data) }
+        val attachmentId = MessageKey.attachmentId(sender, id)
+        val stored = attachments.write(attachmentId, data).getOrElse { error ->
+            MeshLog.error("attachment store failed id=$attachmentId", error)
+            postUiEvent(UiEvent.Error("Could not save the attachment on this phone. Try again."))
+            null
+        }
         val message = Message(
             id = id,
             peerId = peerId,
-            fromId = _selfNodeId.value ?: "self",
+            fromId = sender,
             toId = peerId,
             kind = MessageKind.ATTACHMENT,
             text = name,
             sentAtMs = System.currentTimeMillis(),
             outgoing = true,
-            delivery = if (result.isSuccess) DeliveryState.SENT else DeliveryState.FAILED,
+            delivery = if (result.isSuccess && stored != null) DeliveryState.SENT else DeliveryState.FAILED,
             attachment = Attachment(
-                id = "att_$id",
+                id = attachmentId,
                 mime = mime,
-                sizeBytes = data.size,
+                sizeBytes = stored?.sizeBytes ?: data.size,
+                sha256 = stored?.sha256,
                 durationMs = durationMs?.toInt(),
                 name = name,
                 progress = 0f,
             ),
         )
+        MeshLog.attachment("tx", message.key, mime, data.size, stored != null)
         appendMessage(peerId, message, channel)
         scope.launch { dao.upsertMessage(MessageEntity.fromModel(message)) }
         trackOutgoingMedia(message, channel)
@@ -664,9 +822,13 @@ class MeshRepository(
         persistEngineState()
         persistSequenceFloor(force = true)
         if (engine.isDemo()) simulateAck(peerId, id, channel)
-        // Keep the local file reference for playback/retry.
-        local.absolutePath
         return id
+    }
+
+    /** Retry an outgoing message from the UI: only outgoing rows can be retried. */
+    fun retryMessage(message: Message) {
+        if (!message.outgoing) return
+        retryMessage(message.id)
     }
 
     fun retryMessage(messageId: Long) {
@@ -675,7 +837,7 @@ class MeshRepository(
             if (_radio.value.phase == RadioPhase.READY) {
                 maybeFlushQueuedMessages()
             } else {
-                _uiEvents.tryEmit(UiEvent.Snackbar("Connect a radio to send this message."))
+                postUiEvent(UiEvent.Snackbar("Connect a radio to send this message."))
             }
             return
         }
@@ -703,18 +865,20 @@ class MeshRepository(
                 null
             } else {
                 val id = nextLocalMessageId--
-                outboundQueue.addLast(QueuedOutbound(localId = id, peerId = peerId, channel = channel, text = text))
+                outboundQueue.addLast(
+                    QueuedOutbound(localId = id, peerId = peerId, senderId = selfSender(), channel = channel, text = text),
+                )
                 id
             }
         }
         if (localId == null) {
-            _uiEvents.tryEmit(UiEvent.Error("Too many queued messages (max $MAX_QUEUED_MESSAGES). Connect a radio to send them first."))
+            postUiEvent(UiEvent.Error("Too many queued messages (max $MAX_QUEUED_MESSAGES). Connect a radio to send them first."))
             return -1L
         }
         val message = Message(
             id = localId,
             peerId = peerId,
-            fromId = _selfNodeId.value ?: "self",
+            fromId = selfSender(),
             toId = peerId,
             kind = MessageKind.TEXT,
             text = text,
@@ -741,24 +905,29 @@ class MeshRepository(
             if (outboundQueue.size >= MAX_QUEUED_MESSAGES) null else nextLocalMessageId--
         }
         if (localId == null) {
-            _uiEvents.tryEmit(UiEvent.Error("Too many queued messages (max $MAX_QUEUED_MESSAGES). Connect a radio to send them first."))
+            postUiEvent(UiEvent.Error("Too many queued messages (max $MAX_QUEUED_MESSAGES). Connect a radio to send them first."))
             return -1L
         }
-        val local = File(attachmentsDir(), "att_$localId")
-        if (runCatching { local.writeBytes(data) }.isFailure) {
-            _uiEvents.tryEmit(UiEvent.Error("Could not save the queued attachment. Try again."))
+        val sender = selfSender()
+        val attachmentId = MessageKey.attachmentId(sender, localId)
+        val stored = attachments.write(attachmentId, data).getOrElse { error ->
+            MeshLog.error("queued attachment store failed id=$attachmentId", error)
+            postUiEvent(UiEvent.Error("Could not save the queued attachment. Try again."))
             return -1L
         }
+        val local = stored.file
         synchronized(queueLock) {
             outboundQueue.addLast(
                 QueuedOutbound(
                     localId = localId,
                     peerId = peerId,
+                    senderId = sender,
                     channel = channel,
                     text = name,
                     attachmentMime = mime,
                     attachmentName = name,
-                    attachmentBytes = data.size,
+                    attachmentBytes = stored.sizeBytes,
+                    attachmentSha256 = stored.sha256,
                     attachmentDurationMs = durationMs,
                     attachmentFile = local,
                 ),
@@ -767,7 +936,7 @@ class MeshRepository(
         val message = Message(
             id = localId,
             peerId = peerId,
-            fromId = _selfNodeId.value ?: "self",
+            fromId = sender,
             toId = peerId,
             kind = MessageKind.ATTACHMENT,
             text = name,
@@ -775,9 +944,10 @@ class MeshRepository(
             outgoing = true,
             delivery = DeliveryState.QUEUED,
             attachment = Attachment(
-                id = "att_$localId",
+                id = attachmentId,
                 mime = mime,
-                sizeBytes = data.size,
+                sizeBytes = stored.sizeBytes,
+                sha256 = stored.sha256,
                 durationMs = durationMs?.toInt(),
                 name = name,
                 progress = 1f,
@@ -803,8 +973,13 @@ class MeshRepository(
     private suspend fun flushQueuedMessages() {
         if (engine.isDemo() || _radio.value.phase != RadioPhase.READY) return
         if (!_engineReady.value && !ensureStartedAwait(20_000)) return
+        val flushGeneration = generation
         flushMutex.withLock {
+            // A reset while the queue was being flushed must not send old rows through the new
+            // engine (or recreate wiped state).
+            if (flushGeneration != generation) return@withLock
             while (true) {
+                if (flushGeneration != generation) return@withLock
                 if (engine.isDemo() || _radio.value.phase != RadioPhase.READY) return@withLock
                 val next = synchronized(queueLock) { outboundQueue.firstOrNull() } ?: return@withLock
                 val result = runCatching { sendQueuedNow(next) }
@@ -813,11 +988,20 @@ class MeshRepository(
                     if (outboundQueue.firstOrNull()?.localId == next.localId) outboundQueue.removeFirst()
                 }
                 refreshQueuedCount()
-                result.onSuccess { realId -> convertQueuedToSent(next, realId) }
+                result.onSuccess { realId ->
+                    // A reset may have wiped the store while this send was suspended; never
+                    // recreate a row for the previous generation.
+                    if (flushGeneration == generation) convertQueuedToSent(next, realId)
+                }
                     .onFailure { error ->
                         MeshLog.w("queued send failed local=${next.localId}: ${error.message}")
-                        updateDeliveryAnywhere(next.localId, DeliveryState.FAILED, next.channel)
-                        _uiEvents.tryEmit(UiEvent.Error("A queued message could not be sent: ${error.message ?: "radio busy"}"))
+                        updateDeliveryAnywhere(
+                            next.localId,
+                            DeliveryState.FAILED,
+                            next.channel,
+                            senderId = next.senderId,
+                        )
+                        postUiEvent(UiEvent.Error("A queued message could not be sent: ${error.message ?: "radio busy"}"))
                     }
             }
         }
@@ -827,14 +1011,21 @@ class MeshRepository(
         val target = if (queued.channel) Target.Channel(queued.peerId) else Target.Direct(queued.peerId)
         return when {
             queued.attachmentFile != null -> {
-                val data = queued.attachmentFile.readBytes()
-                engine.sendAttachment(
-                    target,
-                    queued.attachmentMime ?: "application/octet-stream",
-                    queued.attachmentName,
-                    data,
-                    queued.attachmentDurationMs,
-                )
+                val name = queued.attachmentFile.name
+                when (val read = attachments.read(name, queued.attachmentBytes, queued.attachmentSha256)) {
+                    is AttachmentStore.ReadResult.Ok ->
+                        engine.sendAttachment(
+                            target,
+                            queued.attachmentMime ?: "application/octet-stream",
+                            queued.attachmentName,
+                            read.file.readBytes(),
+                            queued.attachmentDurationMs,
+                        )
+                    is AttachmentStore.ReadResult.Missing ->
+                        Result.failure(IllegalStateException("The queued attachment file is missing."))
+                    is AttachmentStore.ReadResult.Corrupt ->
+                        Result.failure(IllegalStateException("The queued attachment is damaged (${read.reason})."))
+                }
             }
             queued.text != null -> engine.sendText(target, queued.text)
             else -> Result.failure(IllegalStateException("queued message has no content"))
@@ -844,25 +1035,33 @@ class MeshRepository(
     private fun convertQueuedToSent(queued: QueuedOutbound, realId: Long) {
         var attachment: Attachment? = null
         val source = queued.attachmentFile
+        val sender = selfSender()
         if (source != null) {
-            val realFile = File(attachmentsDir(), "att_$realId")
-            runCatching { source.copyTo(realFile, overwrite = true) }
-            runCatching { source.delete() }
-            attachment = Attachment(
-                id = "att_$realId",
-                mime = queued.attachmentMime ?: "application/octet-stream",
-                sizeBytes = queued.attachmentBytes,
-                durationMs = queued.attachmentDurationMs?.toInt(),
-                name = queued.attachmentName,
-                progress = 0f,
-            )
+            val bytes = runCatching { source.readBytes() }.getOrNull()
+            val newId = MessageKey.attachmentId(sender, realId)
+            val stored = bytes?.let { attachments.write(newId, it).getOrNull() }
+            if (stored != null) {
+                attachments.delete(source.name)
+                attachment = Attachment(
+                    id = newId,
+                    mime = queued.attachmentMime ?: "application/octet-stream",
+                    sizeBytes = stored.sizeBytes,
+                    sha256 = stored.sha256,
+                    durationMs = queued.attachmentDurationMs?.toInt(),
+                    name = queued.attachmentName,
+                    progress = 0f,
+                )
+            } else {
+                MeshLog.error("queued attachment could not be moved for id=$realId", "read or write failed")
+            }
         }
-        // Replace the temporary negative-id bubble with the real engine-id message.
-        removeMessageEverywhere(queued.localId)
+        // Replace the temporary negative-id bubble with the real engine-id message. The queued row
+        // may predate engine start (sender "self"), so removal uses its captured sender.
+        removeMessageEverywhere(MessageKey.of(queued.senderId, queued.localId))
         val message = Message(
             id = realId,
             peerId = queued.peerId,
-            fromId = _selfNodeId.value ?: "self",
+            fromId = sender,
             toId = queued.peerId,
             kind = if (attachment != null) MessageKind.ATTACHMENT else MessageKind.TEXT,
             text = queued.text,
@@ -876,14 +1075,14 @@ class MeshRepository(
         persistEngineState(force = true)
         persistSequenceFloor(force = true)
         scope.launch {
-            dao.deleteMessage(queued.localId)
+            dao.deleteMessage(MessageKey.normalizeSender(queued.senderId), queued.localId)
             dao.upsertMessage(MessageEntity.fromModel(message))
         }
         MeshLog.i("queued message sent local=${queued.localId} engine_id=$realId channel=${queued.channel}")
     }
 
-    private fun removeMessageEverywhere(id: Long) {
-        fun strip(list: List<Message>) = list.filterNot { it.id == id }
+    private fun removeMessageEverywhere(key: MessageKey) {
+        fun strip(list: List<Message>) = list.filterNot { it.key == key }
         _messages.value = _messages.value.mapValues { (_, list) -> strip(list) }
         _channelMessages.value = _channelMessages.value.mapValues { (_, list) -> strip(list) }
         rebuildConversations()
@@ -915,16 +1114,18 @@ class MeshRepository(
                     continue
                 }
                 val attachment = message.attachment
-                val file = attachment?.let { File(attachmentsDir(), it.id) }
+                val file = attachment?.let { attachments.file(it.id) }
                 outboundQueue.addLast(
                     QueuedOutbound(
                         localId = message.id,
                         peerId = message.peerId,
+                        senderId = message.key.senderId,
                         channel = message.peerId in channelIds,
                         text = if (message.kind == MessageKind.ATTACHMENT) null else message.text,
                         attachmentMime = attachment?.mime,
                         attachmentName = attachment?.name ?: message.text,
                         attachmentBytes = attachment?.sizeBytes ?: 0,
+                        attachmentSha256 = attachment?.sha256,
                         attachmentDurationMs = attachment?.durationMs?.toLong(),
                         attachmentFile = file?.takeIf { it.isFile },
                     ),
@@ -934,7 +1135,9 @@ class MeshRepository(
                 nextLocalMessageId = minOf(nextLocalMessageId, queuedRows.minOf { it.id } - 1)
             }
         }
-        overflow.forEach { updateDeliveryAnywhere(it.id, DeliveryState.FAILED, null) }
+        overflow.forEach {
+            updateDeliveryAnywhere(it.id, DeliveryState.FAILED, null, senderId = it.key.senderId)
+        }
         refreshQueuedCount()
         MeshLog.i("queued messages restored: ${outboundQueue.size} (failed overflow=${overflow.size})")
     }
@@ -953,10 +1156,32 @@ class MeshRepository(
         rebuildConversations()
     }
 
-    fun attachmentFile(attachmentId: String): File? =
-        File(attachmentsDir(), attachmentId).takeIf { it.isFile }
+    /**
+     * Verified attachment for the UI/player. A file whose length or checksum no longer matches the
+     * persisted metadata is reported as [AttachmentStore.ReadResult.Corrupt] (visible fallback copy),
+     * never handed to a decoder as if it were valid.
+     */
+    fun attachmentStatus(attachment: Attachment): AttachmentStore.ReadResult {
+        val expectedSize = attachment.sizeBytes.takeIf { it > 0 }
+        return attachments.read(attachment.id, expectedSize, attachment.sha256)
+    }
 
-    private fun attachmentsDir(): File = File(appContext.filesDir, "attachments").apply { mkdirs() }
+    /** Sender node id used for locally originated messages (stable once the engine has started). */
+    private fun selfSender(): String = MessageKey.normalizeSender(_selfNodeId.value ?: "self")
+
+    /**
+     * Wrap an invite URL before persisting it. A wrapping failure must not silently store the
+     * plaintext invite (or drop it): surface the error and store nothing.
+     */
+    private suspend fun sealChannelInvite(inviteUrl: String?): String? {
+        if (inviteUrl.isNullOrEmpty()) return null
+        val sealed = runCatching { channelSecrets.seal(inviteUrl) }.getOrNull()
+        if (sealed == null) {
+            MeshLog.error("channel invite wrap failed", "Keystore unavailable")
+            postUiEvent(UiEvent.Error("Could not protect a channel invite on this device; rejoin the channel if sending fails."))
+        }
+        return sealed
+    }
 
     private fun simulateAck(peerId: String, id: Long, channel: Boolean) {
         val isAttachment = findMessageWithThread(id)?.third?.attachment != null
@@ -998,46 +1223,55 @@ class MeshRepository(
      * [MessageMerge]. Only used for inbound events — locally sent messages replace their row.
      */
     private fun upsertReceivedMessage(peerId: String, incoming: Message, channel: Boolean): Message {
-        val existing = findMessageAnywhere(peerId, incoming.id)
+        val thread = if (channel) _channelMessages.value[peerId] else _messages.value[peerId]
+        val existing = MessageBook.findForIncoming(thread, incoming)
+            ?: findMessageAnywhere(incoming.key)
         val merged = MessageMerge.merge(existing, incoming)
-
-        fun upsert(list: List<Message>): List<Message> =
-            (list.filterNot { it.id == merged.id } + merged).sortedBy { it.sentAtMs }
         if (channel) {
-            val thread = _channelMessages.value[peerId].orEmpty()
-            _channelMessages.value = _channelMessages.value + (peerId to upsert(thread))
+            val updated = MessageBook.upsert(_channelMessages.value[peerId].orEmpty(), merged)
+            _channelMessages.value = _channelMessages.value + (peerId to updated)
         } else {
-            val thread = _messages.value[peerId].orEmpty()
-            _messages.value = _messages.value + (peerId to upsert(thread))
+            val updated = MessageBook.upsert(_messages.value[peerId].orEmpty(), merged)
+            _messages.value = _messages.value + (peerId to updated)
             rebuildConversations()
         }
         scope.launch { dao.upsertMessage(MessageEntity.fromModel(merged)) }
         return merged
     }
 
-    private fun findMessageAnywhere(peerId: String, id: Long): Message? =
-        _channelMessages.value[peerId]?.firstOrNull { it.id == id }
-            ?: _messages.value[peerId]?.firstOrNull { it.id == id }
+    /** Find a message by its sender-scoped key; threads are keyed separately by conversation. */
+    private fun findMessageAnywhere(key: MessageKey): Message? =
+        _channelMessages.value.values.asSequence().flatten().firstOrNull { it.key == key }
+            ?: _messages.value.values.asSequence().flatten().firstOrNull { it.key == key }
 
     private fun appendMessage(peerId: String, message: Message, channel: Boolean) {
-        // Upsert by message id: an own frame can be echoed back through the mesh (relay/loopback)
-        // and re-delivered as an inbound event, and the UI keys messages by id. Appending blindly
-        // produced duplicate ids which crashed the Compose LazyColumn ("Key ... was already used").
-        fun upsert(list: List<Message>): List<Message> =
-            (list.filterNot { it.id == message.id } + message).sortedBy { it.sentAtMs }
+        // Upsert by sender-scoped key: an own frame can be echoed back through the mesh
+        // (relay/loopback) and re-delivered as an inbound event; the UI also keys by the composite
+        // key. Appending blindly produced duplicate keys and crashed the Compose LazyColumn.
         if (channel) {
-            val thread = _channelMessages.value[peerId].orEmpty()
-            _channelMessages.value = _channelMessages.value + (peerId to upsert(thread))
+            val updated = MessageBook.upsert(_channelMessages.value[peerId].orEmpty(), message)
+            _channelMessages.value = _channelMessages.value + (peerId to updated)
         } else {
-            val thread = _messages.value[peerId].orEmpty()
-            _messages.value = _messages.value + (peerId to upsert(thread))
+            val updated = MessageBook.upsert(_messages.value[peerId].orEmpty(), message)
+            _messages.value = _messages.value + (peerId to updated)
             rebuildConversations()
         }
     }
 
-    private fun updateDeliveryAnywhere(id: Long, state: DeliveryState, channel: Boolean?) {
+    /**
+     * Apply a delivery/read state to a locally originated message. Delivery/read events only exist
+     * for our own sends, so the key is `(self, id)`; a second sender that reuses the id can never be
+     * updated by one of our acks.
+     */
+    private fun updateDeliveryAnywhere(
+        id: Long,
+        state: DeliveryState,
+        channel: Boolean?,
+        senderId: String = selfSender(),
+    ) {
+        val key = MessageKey.of(senderId, id)
         fun applyTo(message: Message): Message =
-            if (message.id == id && DeliveryPresentation.isUpgrade(message.delivery, state)) {
+            if (message.key == key && DeliveryPresentation.isUpgrade(message.delivery, state)) {
                 val completed = state == DeliveryState.DELIVERED || state == DeliveryState.READ
                 message.copy(
                     delivery = state,
@@ -1057,13 +1291,13 @@ class MeshRepository(
             clearOutgoingMedia(id)
         }
         scope.launch {
-            val entity = dao.messages().firstOrNull { it.id == id } ?: return@launch
+            val entity = dao.message(key.senderId, id) ?: return@launch
             val current = runCatching { DeliveryState.valueOf(entity.delivery) }
                 .getOrDefault(DeliveryState.QUEUED)
             // Status updates are monotonic: a late SENT/resource ack must not downgrade
             // DELIVERED/READ, and a stale FAILED must not override a confirmed delivery.
             if (DeliveryPresentation.isUpgrade(current, state)) {
-                dao.updateDelivery(id, state.name, entity.read)
+                dao.updateDelivery(key.senderId, id, state.name, entity.read)
             }
         }
     }
@@ -1100,6 +1334,7 @@ class MeshRepository(
      */
     private fun ensurePublicMesh() {
         if (engine.isDemo()) return
+        Redaction.registerSecret(PublicMesh.PSK_BASE64URL)
         val result = engine.joinChannel(PublicMesh.NAME, PublicMesh.PSK_BASE64URL)
         result.onSuccess { invite ->
             val id = invite.channelIdHex.lowercase()
@@ -1119,7 +1354,7 @@ class MeshRepository(
             MeshLog.i("public mesh ensured id=$id name=${PublicMesh.NAME}")
             scope.launch {
                 dao.upsertChannel(
-                    ChannelEntity(id, PublicMesh.NAME, true, identityStore.wrapSecret(invite.inviteUrl)),
+                    ChannelEntity(id, PublicMesh.NAME, true, sealChannelInvite(invite.inviteUrl)),
                 )
             }
             persistEngineState(force = true)
@@ -1137,60 +1372,73 @@ class MeshRepository(
 
     /**
      * Full factory reset: stop the engine/radio, wipe Room + prefs + engine state + identity keys,
-     * attachments and the frame-sequence floor, then leave the app in first-run/onboarding state.
-     * The next onboarding/start generates a NEW identity (node id/QR changes; old contacts/QRs are
-     * invalid) and [ensurePublicMesh] re-creates the public channel.
+     * attachments and the frame-sequence floor, then create a fresh engine exactly once (new
+     * identity; the next setup generates its node id/QR and [ensurePublicMesh] re-adds Public Mesh).
+     *
+     * Serialized by [MeshLifecycle]: a second reset while this one is wiping is rejected with a
+     * visible error instead of racing the wipe (ADR-0017 §2.5).
      */
     fun factoryReset() {
-        MeshLog.i("factory reset: begin (wipe DB/prefs/identity/state)")
-        factoryResetInProgress = true
-        synchronized(startedLock) { started = false }
-        _engineReady.value = false
-        tickJob?.cancel()
-        tickJob = null
-        engineJobs.forEach { it.cancel() }
-        engineJobs = mutableListOf()
-        companionJob?.cancel()
-        companionJob = null
-        scope.launch {
-            runCatching { engine.stop() }
-            runCatching { disconnectCompanion() }
-            synchronized(queueLock) {
-                outboundQueue.clear()
-                nextLocalMessageId = -1L
-            }
-            runCatching { database.clearAllTables() }
-            runCatching { File(appContext.filesDir, "attachments").deleteRecursively() }
-            runCatching { identityStore.clear(prefs) }
-            runCatching { prefs.clearAll() }
-            seqFloorStore.clear()
-            latestPrefs = org.openmesh.android.data.prefs.LocalPrefs()
-            // Reset in-memory state so no old rows/uploads/floors survive in this process.
-            _settings.value = AppSettings()
-            _nodes.value = emptyList()
-            _contacts.value = emptyList()
-            _channels.value = emptyList()
-            _messages.value = emptyMap()
-            _channelMessages.value = emptyMap()
-            _conversations.value = emptyList()
-            _outgoingMedia.value = emptyMap()
-            _outgoingMediaUi.value = emptyMap()
-            _radio.value = RadioStatus()
-            _stats.value = CoreStats()
-            _engineStatus.value = CoreStatus()
-            _selfNodeId.value = null
-            _selfIdentity.value = null
-            lastSeqFloorPersistMs = 0L
-            lastStatePersistMs = 0L
-            factoryResetInProgress = false
-            runCatching {
-                appContext.stopService(android.content.Intent(appContext, org.openmesh.android.service.MeshService::class.java))
-            }
-            _uiEvents.tryEmit(
-                UiEvent.Snackbar("Factory reset complete — set up your node again (new identity/QR)."),
-            )
-            MeshLog.i("factory reset: complete (fresh identity on next start; public mesh will be re-added)")
+        if (!lifecycle.claimReset { message -> postUiEvent(UiEvent.Error(message)) }) {
+            MeshLog.w("factory reset: rejected (another reset is already running)")
+            return
         }
+        MeshLog.i("factory reset: begin (wipe DB/prefs/identity/state)")
+        scope.launch {
+            when (val outcome = lifecycle.performClaimedReset(restart = true)) {
+                is ResetOutcome.Completed -> {
+                    if (!outcome.restarted) {
+                        MeshLog.w("factory reset: engine did not restart; onboarding will start it")
+                    }
+                    runCatching {
+                        appContext.stopService(
+                            android.content.Intent(appContext, org.openmesh.android.service.MeshService::class.java),
+                        )
+                    }
+                    postUiEvent(
+                        UiEvent.Snackbar("Factory reset complete — set up your node again (new identity/QR)."),
+                    )
+                    MeshLog.i("factory reset: complete (fresh identity; public mesh will be re-added)")
+                }
+                is ResetOutcome.Failed -> MeshLog.error("factory reset failed", outcome.message)
+                is ResetOutcome.Rejected -> postUiEvent(UiEvent.Error(outcome.message))
+            }
+        }
+    }
+
+    /** Wipe every store. Called by [MeshLifecycle] while the lifecycle lock is held. */
+    private suspend fun wipeStoresForReset() {
+        generation += 1
+        runCatching { disconnectCompanion() }
+        synchronized(queueLock) {
+            outboundQueue.clear()
+            nextLocalMessageId = -1L
+        }
+        runCatching { database.clearAllTables() }
+            .onFailure { MeshLog.error("factory reset: could not clear the database", it) }
+        runCatching { File(appContext.filesDir, "attachments").deleteRecursively() }
+        runCatching { identityStore.clear(prefs) }
+        runCatching { prefs.clearAll() }
+        seqFloorStore.clear()
+        latestPrefs = LocalPrefs()
+        // Reset in-memory state so no old rows/uploads/floors survive in this process.
+        _settings.value = AppSettings()
+        _nodes.value = emptyList()
+        _contacts.value = emptyList()
+        _channels.value = emptyList()
+        _messages.value = emptyMap()
+        _channelMessages.value = emptyMap()
+        _conversations.value = emptyList()
+        _outgoingMedia.value = emptyMap()
+        _outgoingMediaUi.value = emptyMap()
+        _radio.value = RadioStatus()
+        _stats.value = CoreStats()
+        _engineStatus.value = CoreStatus()
+        _selfNodeId.value = null
+        _selfIdentity.value = null
+        _lastChannelInvite.value = null
+        lastSeqFloorPersistMs = 0L
+        lastStatePersistMs = 0L
     }
 
     // ---------------------------------------------------------------- outgoing media uploads
@@ -1296,9 +1544,17 @@ class MeshRepository(
      * insert the new engine id) so the user still sees exactly one bubble. Message-id semantics on
      * the wire are unchanged; only this local row's technical id moves to the new attempt.
      */
+    fun retryUpload(message: Message, auto: Boolean = false) = retryUpload(message.key, auto)
+
     fun retryUpload(messageId: Long, auto: Boolean = false) {
-        val found = findMessageWithThread(messageId) ?: return
+        val found = findOutgoingMessageWithThread(messageId) ?: return
+        retryUpload(found.third.key, auto)
+    }
+
+    private fun retryUpload(key: MessageKey, auto: Boolean) {
+        val found = findMessageWithThread(key) ?: return
         val (peerId, channel, message) = found
+        val messageId = message.id
         if (!message.outgoing || message.kind != MessageKind.ATTACHMENT) return
         if (message.delivery == DeliveryState.DELIVERED ||
             message.delivery == DeliveryState.READ ||
@@ -1307,15 +1563,16 @@ class MeshRepository(
             return
         }
         if (shouldQueueLocally()) {
-            _uiEvents.tryEmit(UiEvent.Snackbar("Connect a radio to retry this upload."))
+            postUiEvent(UiEvent.Snackbar("Connect a radio to retry this upload."))
             return
         }
         val attachment = message.attachment ?: return
-        val file = attachmentFile(attachment.id)?.takeIf { it.isFile }
-        if (file == null) {
-            _uiEvents.tryEmit(UiEvent.Snackbar("The attachment file is not on this phone, so it can't be retried."))
+        val read = attachmentStatus(attachment)
+        if (read !is AttachmentStore.ReadResult.Ok) {
+            postUiEvent(UiEvent.Snackbar("The attachment file is missing or damaged, so it can't be retried."))
             return
         }
+        val file = read.file
         val now = System.currentTimeMillis()
         val previous = _outgoingMedia.value[messageId]
             ?: OutgoingMediaPolicy.initial(
@@ -1332,16 +1589,16 @@ class MeshRepository(
         }
         _outgoingMedia.value = _outgoingMedia.value + (messageId to marked)
         refreshOutgoingMediaUi()
-        updateDeliveryAnywhere(messageId, DeliveryState.SENT, channel)
+        updateDeliveryAnywhere(messageId, DeliveryState.SENT, channel, senderId = key.senderId)
         lastResourceActivityMs = now
         if (!auto) {
-            _uiEvents.tryEmit(UiEvent.Snackbar("Retrying upload — starting a fresh attempt."))
+            postUiEvent(UiEvent.Snackbar("Retrying upload — starting a fresh attempt."))
         }
         scope.launch {
             try {
             val bytes = runCatching { file.readBytes() }.getOrNull()
             if (bytes == null) {
-                _uiEvents.tryEmit(UiEvent.Snackbar("Could not read the attachment file; retry failed."))
+                postUiEvent(UiEvent.Snackbar("Could not read the attachment file; retry failed."))
                 clearOutgoingMedia(messageId)
                 return@launch
             }
@@ -1356,9 +1613,9 @@ class MeshRepository(
                 replaceMessageForRetry(peerId, channel, message, bytes, newId)
             }.onFailure { error ->
                 MeshLog.w("retry upload failed id=$messageId: ${error.message}")
-                updateDeliveryAnywhere(messageId, DeliveryState.FAILED, channel)
+                updateDeliveryAnywhere(messageId, DeliveryState.FAILED, channel, senderId = key.senderId)
                 clearOutgoingMedia(messageId)
-                _uiEvents.tryEmit(UiEvent.Error("Retry failed: ${error.message ?: "radio busy"}"))
+                postUiEvent(UiEvent.Error("Retry failed: ${error.message ?: "radio busy"}"))
             }
             } finally {
                 if (auto) autoRetryInFlight = false
@@ -1376,11 +1633,13 @@ class MeshRepository(
         if (newId == old.id) return
         val now = System.currentTimeMillis()
         val oldAttachmentId = old.attachment?.id
-        val newFile = File(attachmentsDir(), "att_$newId")
-        val written = runCatching { newFile.writeBytes(bytes) }.isSuccess
+        val newAttachmentId = MessageKey.attachmentId(old.key.senderId, newId)
+        val stored = attachments.write(newAttachmentId, bytes).getOrNull()
+        val written = stored != null
         val attachment = old.attachment?.copy(
-            id = "att_$newId",
-            sizeBytes = bytes.size,
+            id = newAttachmentId,
+            sizeBytes = stored?.sizeBytes ?: bytes.size,
+            sha256 = stored?.sha256,
             progress = 0f,
         )
         val replacement = old.copy(
@@ -1392,23 +1651,22 @@ class MeshRepository(
         val priorSnapshot = _outgoingMedia.value[old.id]
         val priorAttempts = priorSnapshot?.attempts ?: 1
         val priorAutoRetries = priorSnapshot?.autoRetries ?: 0
-        removeMessageEverywhere(old.id)
-        if (oldAttachmentId != null) runCatching { File(attachmentsDir(), oldAttachmentId).delete() }
+        removeMessageEverywhere(old.key)
+        if (oldAttachmentId != null) attachments.delete(oldAttachmentId)
         appendMessage(peerId, replacement, channel)
         if (attachment != null) {
-            _outgoingMedia.value = _outgoingMedia.value - old.id + (
-                newId to OutgoingMediaPolicy.initial(
-                    isChannel = channel,
-                    mime = attachment.mime,
-                    sizeBytes = attachment.sizeBytes,
-                    sentAtMs = now,
-                    expectedWindowMs = expectedMediaWindowMs(attachment.sizeBytes),
-                ).copy(attempts = priorAttempts + 1, autoRetries = priorAutoRetries)
-                )
+            val snapshot = OutgoingMediaPolicy.initial(
+                isChannel = channel,
+                mime = attachment.mime,
+                sizeBytes = attachment.sizeBytes,
+                sentAtMs = now,
+                expectedWindowMs = expectedMediaWindowMs(attachment.sizeBytes),
+            ).copy(attempts = priorAttempts + 1, autoRetries = priorAutoRetries)
+            _outgoingMedia.value = _outgoingMedia.value - old.id + (newId to snapshot)
             refreshOutgoingMediaUi()
         }
         scope.launch {
-            runCatching { dao.deleteMessage(old.id) }
+            runCatching { dao.deleteMessage(old.key.senderId, old.id) }
             runCatching { dao.upsertMessage(MessageEntity.fromModel(replacement)) }
         }
         persistEngineState()
@@ -1426,6 +1684,8 @@ class MeshRepository(
      * upload tracker (no auto retry) and persists. The engine's MessageCancelled event is
      * idempotent confirmation on the next tick. Cancelled rows reject Retry.
      */
+    fun cancelUpload(message: Message) = cancelUpload(message.id)
+
     fun cancelUpload(messageId: Long) {
         val found = findMessageWithThread(messageId) ?: return
         val (peerId, channel, message) = found
@@ -1434,7 +1694,7 @@ class MeshRepository(
             message.delivery == DeliveryState.READ ||
             message.delivery == DeliveryState.CANCELLED
         ) {
-            _uiEvents.tryEmit(UiEvent.Snackbar("This send already finished — it can't be cancelled."))
+            postUiEvent(UiEvent.Snackbar("This send already finished — it can't be cancelled."))
             return
         }
         if (messageId < 0L) {
@@ -1443,29 +1703,62 @@ class MeshRepository(
                 outboundQueue.removeAll { it.localId == messageId }
             }
             if (removed) {
-                updateDeliveryAnywhere(messageId, DeliveryState.CANCELLED, channel)
+                updateDeliveryAnywhere(
+                    messageId,
+                    DeliveryState.CANCELLED,
+                    channel,
+                    senderId = message.key.senderId,
+                )
                 clearOutgoingMedia(messageId)
                 refreshQueuedCount()
                 persistEngineState(force = true)
                 MeshLog.i("queued send cancelled local_id=$messageId channel=$channel")
-                _uiEvents.tryEmit(UiEvent.Snackbar("Queued send cancelled."))
+                postUiEvent(UiEvent.Snackbar("Queued send cancelled."))
             }
             return
         }
         val cancelled = runCatching { engine.cancelMessage(messageId) }.getOrDefault(false)
         if (cancelled) {
-            updateDeliveryAnywhere(messageId, DeliveryState.CANCELLED, channel)
+            updateDeliveryAnywhere(
+                messageId,
+                DeliveryState.CANCELLED,
+                channel,
+                senderId = message.key.senderId,
+            )
             clearOutgoingMedia(messageId)
             persistEngineState(force = true)
             MeshLog.i("send cancelled msg_id=$messageId channel=$channel")
-            _uiEvents.tryEmit(UiEvent.Snackbar("Send cancelled — no more airtime is used."))
+            postUiEvent(UiEvent.Snackbar("Send cancelled — no more airtime is used."))
         } else {
             MeshLog.i("send cancel declined msg_id=$messageId (already complete/unknown)")
-            _uiEvents.tryEmit(UiEvent.Snackbar("This send already finished — it can't be cancelled."))
+            postUiEvent(UiEvent.Snackbar("This send already finished — it can't be cancelled."))
         }
     }
 
+    private fun findMessageWithThread(key: MessageKey): Triple<String, Boolean, Message>? {
+        _messages.value.forEach { (peerId, list) ->
+            list.firstOrNull { it.key == key }?.let { return Triple(peerId, false, it) }
+        }
+        _channelMessages.value.forEach { (peerId, list) ->
+            list.firstOrNull { it.key == key }?.let { return Triple(peerId, true, it) }
+        }
+        return null
+    }
+
+    /**
+     * UI actions carry a whole [Message] (and therefore its sender); this legacy id-only lookup is
+     * used by the in-memory upload tracker, whose ids are always our own outgoing messages.
+     */
+    private fun findOutgoingMessageWithThread(id: Long): Triple<String, Boolean, Message>? =
+        findMessageWithThread(MessageKey.of(selfSender(), id)) ?: findMessageWithThread(id)
+
     private fun findMessageWithThread(id: Long): Triple<String, Boolean, Message>? {
+        _messages.value.forEach { (peerId, list) ->
+            list.firstOrNull { it.id == id && it.outgoing }?.let { return Triple(peerId, false, it) }
+        }
+        _channelMessages.value.forEach { (peerId, list) ->
+            list.firstOrNull { it.id == id && it.outgoing }?.let { return Triple(peerId, true, it) }
+        }
         _messages.value.forEach { (peerId, list) ->
             list.firstOrNull { it.id == id }?.let { return Triple(peerId, false, it) }
         }
@@ -1498,11 +1791,19 @@ class MeshRepository(
                 val incoming = event.message
                 if (incoming.outgoing) return
                 val channel = incoming.peerId in _channels.value.map { it.id }
-                val firstEventForMessage = findMessageAnywhere(incoming.peerId, incoming.id) == null
+                val firstEventForMessage = MessageBook.findForIncoming(
+                    if (channel) _channelMessages.value[incoming.peerId] else _messages.value[incoming.peerId],
+                    incoming,
+                ) == null && findMessageAnywhere(incoming.key) == null
                 val merged = upsertReceivedMessage(incoming.peerId, incoming, channel)
-                MeshLog.i(
-                    "rx message id=${incoming.id} channel=$channel first=$firstEventForMessage " +
-                        "kind=${merged.kind} attachment=${merged.attachment?.mime} text=${merged.text?.take(32)}",
+                Redaction.registerMessageBody(merged.text)
+                MeshLog.message(
+                    direction = "rx",
+                    key = incoming.key,
+                    channel = channel,
+                    kind = merged.kind.name,
+                    bodyBytes = merged.text?.toByteArray(Charsets.UTF_8)?.size ?: 0,
+                    attachmentMime = merged.attachment?.mime,
                 )
                 if (firstEventForMessage) {
                     if (channel) {
@@ -1566,7 +1867,7 @@ class MeshRepository(
                 )
                 // Oversized group-message envelopes arrive as a LongText resource with this mime.
                 // They are transport artifacts, not user attachments: both this envelope and the
-                // real payload use files/attachments/att_<msgId>, so persisting the envelope would
+                // real payload use the same sender-scoped attachment id, so persisting the envelope would
                 // overwrite the payload (the old bug) and create a bogus CBOR "attachment" row.
                 // The GroupMessage event carries the message text; the payload resource carries
                 // the real mime/size. Ordering-independent thanks to MessageMerge.
@@ -1574,10 +1875,13 @@ class MeshRepository(
                     MeshLog.i("rx resource: ignoring cbor envelope id=${event.messageId} bytes=${event.data.size}")
                     return
                 }
-                val existing = findMessageAnywhere(peerId, event.messageId)
-                val file = File(attachmentsDir(), "att_${event.messageId}")
-                if (runCatching { file.writeBytes(event.data) }.isFailure) {
-                    MeshLog.w("rx resource: could not store id=${event.messageId} bytes=${event.data.size}")
+                val senderKey = MessageKey.of(event.peerId, event.messageId)
+                val existing = findMessageAnywhere(senderKey)
+                val attachmentId = MessageKey.attachmentId(event.peerId, event.messageId)
+                val stored = attachments.write(attachmentId, event.data).getOrElse { error ->
+                    MeshLog.error("rx resource: could not store id=${event.messageId}", error)
+                    postUiEvent(UiEvent.Error("A received attachment could not be saved. Ask the sender to resend it."))
+                    null
                 }
                 val incoming = Message(
                     id = event.messageId,
@@ -1591,19 +1895,17 @@ class MeshRepository(
                     outgoing = false,
                     delivery = DeliveryState.DELIVERED,
                     attachment = Attachment(
-                        id = "att_${event.messageId}",
+                        id = attachmentId,
                         mime = event.mime,
-                        sizeBytes = event.data.size,
+                        sizeBytes = stored?.sizeBytes ?: event.data.size,
+                        sha256 = stored?.sha256,
                         durationMs = event.durationMs?.toInt(),
                         name = event.filename,
                         progress = 1f,
                     ),
                 )
                 val merged = upsertReceivedMessage(peerId, incoming, channel)
-                MeshLog.i(
-                    "rx attachment stored id=${event.messageId} file=${file.name} " +
-                        "merged_kind=${merged.kind} mime=${merged.attachment?.mime} size=${merged.attachment?.sizeBytes}",
-                )
+                MeshLog.attachment("rx", incoming.key, event.mime, event.data.size, stored != null)
                 if (existing == null && _settings.value.notificationsEnabled) {
                     val body = if (event.mime.startsWith("image/")) "📷 Photo" else if (event.mime.startsWith("audio/")) "🎤 Voice note" else "Attachment"
                     Notifications.showMessage(
@@ -1616,13 +1918,15 @@ class MeshRepository(
                 }
             }
 
-            is CoreEvent.StoreOffer -> _uiEvents.tryEmit(
+            is CoreEvent.StoreOffer -> postUiEvent(
                 UiEvent.Snackbar("${displayNameFor(event.relayId)} holds ${event.count} message(s) for you"),
             )
 
             is CoreEvent.CoreError -> {
-                MeshLog.w("core error: ${event.message}")
-                _uiEvents.tryEmit(UiEvent.Snackbar(event.message))
+                // Error text is metadata after redaction; the snackbar is best-effort, the log line
+                // never contains a body/PSK/seed (ADR-0017 §2.2).
+                MeshLog.error("core error", event.message)
+                postUiEvent(UiEvent.Snackbar(Redaction.error(event.message)))
             }
         }
     }
@@ -1746,7 +2050,7 @@ class MeshRepository(
                     "radio ready: fw=${hello?.firmwareVersion} node=${hello?.nodeIdHex} " +
                         "profile=${hello?.profile}/${hello?.region}",
                 )
-                _uiEvents.tryEmit(UiEvent.Snackbar("Radio ready: ${hello?.firmwareVersion ?: "connected"}"))
+                postUiEvent(UiEvent.Snackbar("Radio ready: ${hello?.firmwareVersion ?: "connected"}"))
                 // Announce once the companion session is up. The engine's startup announce fires
                 // before a radio is linked (and is dropped), so peers/bridge never learned our
                 // identity/public key otherwise.
@@ -1828,7 +2132,7 @@ class MeshRepository(
             }
 
             is FramedCompanionClient.CompanionEvent.RadioEvent ->
-                _uiEvents.tryEmit(UiEvent.Snackbar("Radio: ${event.kind} ${event.detail}"))
+                postUiEvent(UiEvent.Snackbar("Radio: ${event.kind} ${event.detail}"))
 
             is FramedCompanionClient.CompanionEvent.Failure ->
                 failCompanion(LinkError.UNKNOWN, event.message)
@@ -1944,7 +2248,7 @@ class MeshRepository(
      * bridge/peer silently deduplicates the phone's frames for its dedup TTL (the phone→PC media bug).
      */
     private fun persistEngineState(force: Boolean = false) {
-        if (factoryResetInProgress) return
+        if (lifecycle.state.value == LifecycleState.RESETTING) return
         val now = System.currentTimeMillis()
         if (!force && !EngineStatePersistence.shouldPersistAfterSend(lastStatePersistMs, now)) return
         lastStatePersistMs = now
@@ -1955,9 +2259,16 @@ class MeshRepository(
         val export = runCatching { engine.exportState() }.getOrNull()
             ?.takeIf { it.isNotEmpty() }
             ?: return
-        prefs.setEngineState(export)
+        // The opaque export contains the channel keys; wrap it with the same Keystore helper used
+        // for invite URLs (ADR-0017 §2.3). Legacy base64 rows are read once and re-wrapped here.
+        val sealed = runCatching { channelSecrets.sealBytes(export) }.getOrNull()
+        if (sealed == null) {
+            MeshLog.error("engine state persist failed", "secret wrapping returned null")
+            return
+        }
+        prefs.setEngineStateSealed(sealed)
         MeshLog.i(
-            "engine state persisted: bytes=${export.size} " +
+            "engine state persisted: bytes=${export.size} sealed=true " +
                 "seq_floor=${EngineStatePersistence.sequenceFloorFromState(export)}",
         )
     }
@@ -1975,7 +2286,7 @@ class MeshRepository(
      * Forced after sends/stops; throttled to ~1/s while frames flow. Never writes a lower value.
      */
     private fun persistSequenceFloor(force: Boolean = false) {
-        if (factoryResetInProgress) return
+        if (lifecycle.state.value == LifecycleState.RESETTING) return
         val seq = runCatching { engine.lastSeq() }.getOrNull()?.takeIf { it > 0L } ?: return
         val now = System.currentTimeMillis()
         if (!force && !EngineStatePersistence.shouldPersistSequenceFloor(lastSeqFloorPersistMs, now)) return
@@ -2027,20 +2338,38 @@ class MeshRepository(
                 if (_channels.value.none { it.id == channelId }) {
                     _channels.value = _channels.value + channel
                 }
+                if (invite.pskBase64.isNotEmpty()) Redaction.registerSecret(invite.pskBase64)
+                // Keep a healable invite even if the engine did not return one (e.g. join failed):
+                // the PSK-bearing URL is what the next start needs to restore the channel key.
+                val engineInviteUrl = joined.getOrNull()?.inviteUrl
+                val rebuiltInviteUrl = if (engineInviteUrl == null) {
+                    runCatching {
+                        QrInvite.channel(
+                            channelId,
+                            invite.name,
+                            invite.pskBase64,
+                            _settings.value.profile,
+                            _settings.value.region,
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                val inviteUrl = engineInviteUrl ?: rebuiltInviteUrl
                 scope.launch {
                     dao.upsertChannel(
                         ChannelEntity(
                             channelId,
                             invite.name,
                             channel.pskSet,
-                            identityStore.wrapSecret(joined.getOrNull()?.inviteUrl),
+                            sealChannelInvite(inviteUrl),
                         ),
                     )
                 }
             }
         }
         persistEngineState(force = true)
-        _uiEvents.tryEmit(UiEvent.InviteImported(invite.name, invite.kind == QrInvite.Kind.CHANNEL))
+        postUiEvent(UiEvent.InviteImported(invite.name, invite.kind == QrInvite.Kind.CHANNEL))
         invite
     }
 
@@ -2049,6 +2378,7 @@ class MeshRepository(
         result.onFailure { MeshLog.w("channel create failed: ${it.message}") }
         result.getOrNull()?.let { invite ->
             MeshLog.i("channel created ${invite.channelIdHex} name=${invite.name}")
+            invite.pskB64Once?.let(Redaction::registerSecret)
             _lastChannelInvite.value = invite.inviteUrl
             val channel = Channel(
                 invite.channelIdHex,
@@ -2058,7 +2388,7 @@ class MeshRepository(
             _channels.value = _channels.value.filterNot { it.id == channel.id } + channel
             scope.launch {
                 dao.upsertChannel(
-                    ChannelEntity(channel.id, channel.name, true, identityStore.wrapSecret(invite.inviteUrl)),
+                    ChannelEntity(channel.id, channel.name, true, sealChannelInvite(invite.inviteUrl)),
                 )
             }
             persistEngineState(force = true)
@@ -2069,6 +2399,8 @@ class MeshRepository(
     fun joinChannel(name: String, pskBase64: String): Result<ChannelInvite> {
         val result = engine.joinChannel(name, pskBase64)
         result.getOrNull()?.let { invite ->
+            Redaction.registerSecret(pskBase64)
+            invite.pskB64Once?.let(Redaction::registerSecret)
             _lastChannelInvite.value = invite.inviteUrl
             val channel = Channel(
                 invite.channelIdHex,
@@ -2078,7 +2410,7 @@ class MeshRepository(
             _channels.value = _channels.value.filterNot { it.id == channel.id } + channel
             scope.launch {
                 dao.upsertChannel(
-                    ChannelEntity(channel.id, channel.name, true, identityStore.wrapSecret(invite.inviteUrl)),
+                    ChannelEntity(channel.id, channel.name, true, sealChannelInvite(invite.inviteUrl)),
                 )
             }
             persistEngineState(force = true)
@@ -2276,7 +2608,7 @@ class MeshRepository(
             if (updated.defaultVoiceTier != previous.defaultVoiceTier) prefs.setDefaultVoiceTier(updated.defaultVoiceTier)
         }
         val nameChanged = updated.nodeName != previous.nodeName
-        if (started) {
+        if (lifecycle.isActive) {
             val patch = """{"name":${jsonString(updated.nodeName)},"profile":"${updated.profile}","region":"${updated.region}","storeForward":${updated.storeForward},"announceIntervalS":${updated.announceIntervalSec.toLong()}}"""
             runCatching { engine.setConfig(patch) }
             val radioChanged = updated.profile != previous.profile || updated.region != previous.region
@@ -2289,7 +2621,7 @@ class MeshRepository(
                 MeshLog.i("display name changed: '${previous.nodeName}' -> '${updated.nodeName}'; announcing now")
                 runCatching { engine.announce(System.currentTimeMillis()) }
                     .onFailure { MeshLog.w("announce after rename failed: ${it.message}") }
-                _uiEvents.tryEmit(
+                postUiEvent(
                     UiEvent.Snackbar("Display name saved — announcing “${updated.nodeName}” to the mesh"),
                 )
             }
@@ -2324,17 +2656,19 @@ class MeshRepository(
         updateSettings { it.copy(demoMode = enabled) }
         scope.launch {
             prefs.setDemoMode(enabled)
-            if (enabled) {
-                // Demo mode is a simulated mesh: drop any real link and show the demo radio status.
-                _radio.value = DemoData.radioStatus
-                disconnectCompanion()
-            } else {
-                // The demo seeds live only in memory; going back to the real engine must restore
-                // the persisted conversations/contacts/nodes, otherwise demo chats keep showing.
-                loadFromDatabase()
-                rebuildConversations()
+            // Serialized with start/stop/reset: one stop → configure → start transition, exactly once.
+            lifecycle.reconfigure {
+                if (enabled) {
+                    // Demo mode is a simulated mesh: drop any real link and show the demo radio status.
+                    _radio.value = DemoData.radioStatus
+                    disconnectCompanion()
+                } else {
+                    // The demo seeds live only in memory; going back to the real engine must restore
+                    // the persisted conversations/contacts/nodes, otherwise demo chats keep showing.
+                    loadFromDatabase()
+                    rebuildConversations()
+                }
             }
-            if (started) startEngine()
         }
     }
 

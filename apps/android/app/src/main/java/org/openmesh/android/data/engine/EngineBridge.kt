@@ -1,10 +1,8 @@
 package org.openmesh.android.data.engine
 
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.openmesh.android.data.model.Attachment
 import org.openmesh.android.data.model.DeliveryState
@@ -107,8 +105,16 @@ sealed interface CoreEvent {
  */
 interface EngineBridge {
     val status: StateFlow<CoreStatus>
-    val events: SharedFlow<CoreEvent>
-    val outbound: SharedFlow<OutboundFrame>
+
+    /**
+     * Control/error events are lossless; telemetry may be coalesced (ADR-0017 §2.6). The
+     * [Flow] is single-consumer (the repository owns it) and must be collected for the app's
+     * lifetime.
+     */
+    val events: Flow<CoreEvent>
+
+    /** Frames the service must hand to the radio, in order. Lossless like control events. */
+    val outbound: Flow<OutboundFrame>
 
     /** Create/restore the engine. Safe to call again after [stop] (e.g. mode change). */
     suspend fun start(seed: ByteArray, config: EngineConfig)
@@ -215,11 +221,11 @@ class UniFfiEngineBridge : EngineBridge {
     private val _status = MutableStateFlow(CoreStatus(running = false))
     override val status: StateFlow<CoreStatus> = _status.asStateFlow()
 
-    private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 128)
-    override val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
+    private val eventBus = EngineEventBus()
+    override val events: Flow<CoreEvent> = eventBus.events
 
-    private val _outbound = MutableSharedFlow<OutboundFrame>(extraBufferCapacity = 256)
-    override val outbound: SharedFlow<OutboundFrame> = _outbound.asSharedFlow()
+    private val outboundQueue = org.openmesh.android.util.ReliableEventQueue<OutboundFrame>()
+    override val outbound: Flow<OutboundFrame> = outboundQueue.flow
 
     private val msgIdFloor = AtomicLong(0)
 
@@ -283,7 +289,7 @@ class UniFfiEngineBridge : EngineBridge {
             try {
                 block(current)
             } catch (e: FfiException) {
-                _events.tryEmit(CoreEvent.CoreError(e.message ?: "engine error"))
+                eventBus.publish(CoreEvent.CoreError(e.message ?: "engine error"))
                 null
             }
         }
@@ -412,10 +418,10 @@ class UniFfiEngineBridge : EngineBridge {
             try {
                 Result.success(block(current))
             } catch (e: FfiException) {
-                _events.tryEmit(CoreEvent.CoreError(e.message ?: "engine error"))
+                eventBus.publish(CoreEvent.CoreError(e.message ?: "engine error"))
                 Result.failure(e)
             } catch (e: Exception) {
-                _events.tryEmit(CoreEvent.CoreError(e.message ?: "engine error"))
+                eventBus.publish(CoreEvent.CoreError(e.message ?: "engine error"))
                 Result.failure(e)
             }
         }
@@ -431,9 +437,9 @@ class UniFfiEngineBridge : EngineBridge {
     private fun dispatch(processed: FfiProcessed) {
         processed.outbound.forEach { out ->
             val peer = (out.mode as? FfiSendMode.Direct)?.peerHex
-            _outbound.tryEmit(OutboundFrame(out.frame, peer))
+            outboundQueue.offer(OutboundFrame(out.frame, peer))
         }
-        processed.events.forEach { event -> mapEvent(event)?.let { _events.tryEmit(it) } }
+        processed.events.forEach { event -> mapEvent(event)?.let { eventBus.publish(it) } }
         val s = runCatching { node?.stats() }.getOrNull()
         if (s != null) {
             _status.value = _status.value.copy(
@@ -560,10 +566,10 @@ class UniFfiEngineBridge : EngineBridge {
 class DemoEngineBridge : EngineBridge {
     private val _status = MutableStateFlow(CoreStatus(running = true, nodeIdHex = "a1b2c3d4e5f60718"))
     override val status: StateFlow<CoreStatus> = _status.asStateFlow()
-    private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 32)
-    override val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
-    private val _outbound = MutableSharedFlow<OutboundFrame>(extraBufferCapacity = 8)
-    override val outbound: SharedFlow<OutboundFrame> = _outbound.asSharedFlow()
+    private val eventBus = EngineEventBus()
+    override val events: Flow<CoreEvent> = eventBus.events
+    private val outboundQueue = org.openmesh.android.util.ReliableEventQueue<OutboundFrame>()
+    override val outbound: Flow<OutboundFrame> = outboundQueue.flow
     private val nextId = AtomicLong(10_000L)
 
     override suspend fun start(seed: ByteArray, config: EngineConfig) {

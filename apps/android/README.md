@@ -408,13 +408,29 @@ The copy rules live in `docs/design/ux-help-system.md` §6.1; the pure presentat
   **AndroidKeyStore**, and stored only as ciphertext in DataStore. Losing the Keystore/factory reset
   loses the identity; there is no account recovery. Export/backup is available in Settings (and the
   About screen explains the warning).
-* Room stores messages, contacts, channels and node cache. **Channel PSKs are never stored in the
-  database** — channel keys live in the engine state, exported opaquely and persisted locally.
+* **Message and media keys are sender-scoped** (`(sender node id, msg id)`), in memory, in Room
+  (primary key `(senderId, id)` since schema v2) and in the `files/attachments/att_<sender>_<id>`
+  names. A second sender reusing an id can no longer overwrite another conversation's cached
+  content. The v1 → v2 Room migration runs in place (no destructive rebuild).
+* **Channel PSK material is wrapped at rest** with the same Keystore AES-GCM helper (`enc:v1:`):
+  channel invite URLs (which embed `psk=…`) and the opaque engine-state blob (which holds the
+  channel keys). Legacy plaintext rows stay readable and are re-wrapped on the next write. A failed
+  unwrap is a visible error and the channel row is kept — never silently dropped.
+* **Attachments are crash-safe**: written to `*.part`, flushed with `fsync`, then renamed over the
+  final name; startup discards stale `.part` files; reads verify the stored length/SHA-256 and show
+  a "damaged" message instead of decoding corrupt bytes. Message rows persist the checksum.
+* **Logcat is metadata only.** `MeshLog` redacts centrally: no message bodies, attachment bytes,
+  PSKs, seeds, tokens or invite-`psk` values. Sizes, ids, kinds and durations are logged.
+* The engine lifecycle (start/stop/reset/demo switch) is serialized by one state machine. Factory
+  reset cancels jobs, stops the engine, wipes Room/DataStore/identity/attachments, then starts the
+  engine exactly once; a concurrent second reset is rejected with a clear error. Engine
+  control/error events are delivered through a lossless queue (telemetry may be coalesced), so a
+  disconnect or error is not silently lost under buffer pressure.
 * Message bodies are end-to-end encrypted by the engine; the radio and relays see ciphertext,
   metadata and timing only.
 * No analytics, no cloud calls, no accounts. Map tiles are the only optional network use (osmdroid);
   cache the area you need if fully offline.
-* API/MCP: the Android app has no local MCP server in v0.4.0. To give an AI agent control, run
+* API/MCP: the Android app has no local MCP server in v0.9.0. To give an AI agent control, run
   `openmesh-bridge mcp` on the machine that hosts a bridge/backbone; see `docs/agents/mcp.md`.
 
 ---
@@ -427,7 +443,7 @@ cd apps/android
 cargo test -p openmesh-ffi          # 8/8
 ```
 
-Current results: **77/77 JVM unit tests pass**, `lintDebug` passes, `assembleDebug` produces
+Current results: **274/274 JVM unit tests pass**, `lintDebug` passes, `assembleDebug` produces
 `app/build/outputs/apk/debug/app-debug.apk` (~23 MB), `assembleRelease` produces an unsigned
 ~5.1 MB APK. The APK contains `assets/help/*` (17 topics + index), `assets/presets/setup.json`, and
 `lib/{arm64-v8a,armeabi-v7a,x86_64}/libopenmesh_ffi.so`.
@@ -435,7 +451,11 @@ Current results: **77/77 JVM unit tests pass**, `lintDebug` passes, `assembleDeb
 The unit tests cover: preset parity against the real `content/presets/setup.json` (all roles,
 countries, fallback, security defaults), invite parse/build/validation, image caps + downscale +
 sample-size math, voice caps, notification preview rules, help-topic registry parity with the help
-index, SLIP/CRC/CBOR framing, airtime model.
+index, SLIP/CRC/CBOR framing, airtime model, and the ADR-0017 data-safety behaviour:
+sender-scoped keys (two senders reusing one id), a real SQLite v1 → v2 Room migration fixture,
+log-redaction regression paths, Keystore-wrap roundtrip/legacy/re-wrap/failure, atomic attachment
+write/interrupted-write/corrupt-file recovery, serialized lifecycle races (second reset rejected,
+reset restarts exactly once) and lossless control-event delivery under telemetry pressure.
 
 ---
 
@@ -477,7 +497,7 @@ apps/android/
 │   └── ui/                 # Compose screens, navigation, theme, components
 ├── app/src/ffiStub/        # local-only stub bindings (excluded when real bindings exist)
 ├── scripts/build-ffi.sh    # cargo-ndk + uniffi-bindgen
-└── app/src/test/           # 39 JVM unit tests
+└── app/src/test/           # 274 JVM unit tests
 ```
 
 ## Licence

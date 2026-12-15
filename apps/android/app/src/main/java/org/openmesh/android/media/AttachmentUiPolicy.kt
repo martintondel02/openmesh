@@ -86,10 +86,14 @@ object AttachmentUiPolicy {
         VoicePlaybackUiState.ERROR -> detail?.takeIf { it.isNotBlank() } ?: "This voice note could not be played."
     }
 
+    /** True for generated attachment ids (`att_<sender-token>_<id>` or legacy `att_<id>`). */
+    fun isGeneratedAttachmentId(value: String): Boolean =
+        value.matches(Regex("att_([0-9a-f]{16}_)?[-0-9]+"))
+
     /** Human label for the attachment: filename when present, else a sensible default. */
     fun displayName(name: String?, mime: String, kind: AttachmentViewKind): String {
         val trimmed = name?.trim().orEmpty()
-        if (trimmed.isNotEmpty() && !trimmed.matches(Regex("att_[-0-9]+"))) return trimmed
+        if (trimmed.isNotEmpty() && !isGeneratedAttachmentId(trimmed)) return trimmed
         return when (kind) {
             AttachmentViewKind.IMAGE -> when {
                 mime.contains("webp", ignoreCase = true) -> "Photo (WebP)"

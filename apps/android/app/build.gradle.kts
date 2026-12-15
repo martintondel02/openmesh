@@ -13,6 +13,11 @@ val repoRoot: File = rootProject.projectDir.parentFile.parentFile
 val generatedFfiDir = layout.projectDirectory.dir("src/main/java/uniffi/openmesh_ffi").asFile
 val hasGeneratedFfi = generatedFfiDir.isDirectory && generatedFfiDir.walkTopDown().any { it.extension == "kt" }
 
+ksp {
+    // Exported Room schemas are the fixture contract for the JVM migration test.
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 android {
     namespace = "org.openmesh.android"
     compileSdk = 35
@@ -189,5 +194,8 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    // Migration fixture tests replay OpenMeshMigrations against a real in-memory SQLite database
+    // on the JVM (no emulator/Robolectric). Test-only; not packaged into the app.
+    testImplementation("org.xerial:sqlite-jdbc:3.41.2.2")
     androidTestImplementation(libs.androidx.test.junit)
 }
