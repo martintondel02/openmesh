@@ -2,6 +2,9 @@ package org.openmesh.android.data.repository
 
 import android.content.Context
 import android.util.Base64
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -58,6 +62,17 @@ import org.openmesh.android.data.model.PublicMesh
 import org.openmesh.android.data.model.Position
 import org.openmesh.android.data.model.RadioStatus
 import org.openmesh.android.data.notify.Notifications
+import org.openmesh.android.data.pages.CatalogHint
+import org.openmesh.android.data.pages.FfiPageVerifier
+import org.openmesh.android.data.pages.MIME_PAGE_CATALOG_CBOR
+import org.openmesh.android.data.pages.PageCache
+import org.openmesh.android.data.pages.PageCatalogStore
+import org.openmesh.android.data.pages.PageFetchPipeline
+import org.openmesh.android.data.pages.PageFetchState
+import org.openmesh.android.data.pages.PagePeer
+import org.openmesh.android.data.pages.PageResource
+import org.openmesh.android.data.pages.isPageManifestMime
+import org.openmesh.android.data.pages.isPageWireMime
 import org.openmesh.android.data.prefs.AppPreferences
 import org.openmesh.android.data.prefs.LocalPrefs
 import org.openmesh.android.data.prefs.SequenceFloorStore
@@ -210,6 +225,138 @@ class MeshRepository(
 
     fun helpTopic(slug: String): org.openmesh.android.data.help.HelpTopic? = help.topic(slug)
 
+    // ---------------------------------------------------------------- OpenWeb pages
+
+    /**
+     * Fetch one page by `om://` site key/path: cache first, then flow-C over the mesh.
+     * The returned flow emits progress states and one terminal [PageFetchState.Cached],
+     * [PageFetchState.Verified] or [PageFetchState.Failed]. Never auto-crawls.
+     */
+    fun fetchSite(
+        siteKey: String,
+        pagePath: String? = null,
+        peerId: String? = null,
+        sessionOnly: Boolean = false,
+    ): Flow<PageFetchState> = pageFetchPipeline
+        .fetch(
+            siteKey = siteKey,
+            pagePath = pagePath ?: org.openmesh.android.data.pages.DEFAULT_INDEX_PATH,
+            requestedPeerId = peerId,
+            sessionOnly = sessionOnly,
+        )
+        .onEach { state ->
+            if (state is PageFetchState.Cached ||
+                state is PageFetchState.Verified ||
+                state is PageFetchState.Failed
+            ) {
+                refreshPageCacheStats()
+                refreshCatalogHints()
+            }
+        }
+
+    /** Known non-self peers available for an explicit page-request retry. */
+    fun pagePeers(): List<PagePeer> = currentPagePeers()
+
+    suspend fun refreshPageCacheStats() {
+        runCatching { pageCache.stats() }.onSuccess { _pageCacheStats.value = it }
+    }
+
+    suspend fun listCachedSites(): List<PageCache.CachedSiteSummary> =
+        runCatching { pageCache.listSites() }.getOrDefault(emptyList())
+
+    /** Explicit Clear action from the Pages screen (never automatic). */
+    suspend fun clearPageCache() {
+        pageCache.clear()
+        refreshPageCacheStats()
+        refreshCatalogHints()
+    }
+
+    suspend fun clearCatalogHints() {
+        pageCatalogStore.clear()
+        _catalogHints.value = emptyList()
+    }
+
+    /**
+     * Catalog hints are unverified; once a site manifest is verified at a higher version, hide
+     * the older hint rather than presenting its metadata as current (pages-catalog.md §6.3.7).
+     */
+    private suspend fun refreshCatalogHints() {
+        val now = System.currentTimeMillis()
+        val verified = runCatching {
+            pageCache.listSites().associate { it.siteKey to it.version }
+        }.getOrDefault(emptyMap())
+        val hints = runCatching { pageCatalogStore.all() }.getOrDefault(emptyList())
+        _catalogHints.value = hints
+            .filterNot { it.isExpired(now) }
+            .filter { hint -> (verified[hint.siteKey] ?: 0L) <= hint.version }
+            .sortedByDescending { it.updatedMs }
+    }
+
+    private fun currentPagePeers(): List<PagePeer> {
+        val now = System.currentTimeMillis()
+        return runCatching { engine.nodes() }.getOrDefault(emptyList()).map { node ->
+            PagePeer(
+                nodeId = node.nodeId,
+                name = node.name,
+                lastSeenMs = node.lastSeenMs,
+                online = now - node.lastSeenMs in 0..PageFetchPipeline.DEFAULT_ONLINE_WINDOW_MS,
+            )
+        }
+    }
+
+    private fun createPageDataStore(): DataStore<Preferences> {
+        val pagesDir = File(appContext.filesDir, "pages").also { it.mkdirs() }
+        return PreferenceDataStoreFactory.create(
+            produceFile = { File(pagesDir, "cache.preferences_pb") },
+        )
+    }
+
+    private fun handlePageResource(event: CoreEvent.ResourceReceived) {
+        if (event.mime.equals(MIME_PAGE_CATALOG_CBOR, ignoreCase = true)) {
+            if (event.channelId?.equals(PublicMesh.CANONICAL_CHANNEL_ID, ignoreCase = true) == true) {
+                val payload = event.data
+                val source = event.peerId
+                scope.launch {
+                    val verifiedVersions = runCatching {
+                        pageCache.listSites().associate { it.siteKey to it.version }
+                    }.getOrDefault(emptyMap())
+                    val outcome = pageCatalogStore.ingest(
+                        bytes = payload,
+                        sourceNodeId = source,
+                        nowMs = System.currentTimeMillis(),
+                        verifiedVersions = verifiedVersions,
+                    )
+                    if (outcome.accepted) {
+                        refreshCatalogHints()
+                        MeshLog.i(
+                            "page catalog accepted bytes=${payload.size} added=${outcome.report.added} " +
+                                "updated=${outcome.report.updated} unchanged=${outcome.report.unchanged} " +
+                                "stale=${outcome.report.stale} conflicts=${outcome.report.conflicts} " +
+                                "expired=${outcome.report.expired}",
+                        )
+                    } else {
+                        MeshLog.i("page catalog rejected bytes=${payload.size} reason=${outcome.reason ?: "invalid"}")
+                    }
+                }
+            } else {
+                MeshLog.i("page catalog ignored (catalog is only accepted on the Public Mesh channel)")
+            }
+            return
+        }
+        if (isPageManifestMime(event.mime) || org.openmesh.android.data.pages.isPageDocumentMime(event.mime)) {
+            pageFetchPipeline.onPageResource(
+                PageResource(
+                    peerId = event.peerId,
+                    channelId = event.channelId,
+                    mime = event.mime,
+                    data = event.data,
+                    filename = event.filename,
+                    messageId = event.messageId,
+                ),
+            )
+        }
+    }
+
     // ---------------------------------------------------------------- internals
     private val _lastChannelInvite = MutableStateFlow<String?>(null)
     val lastChannelInvite: StateFlow<String?> = _lastChannelInvite.asStateFlow()
@@ -223,6 +370,29 @@ class MeshRepository(
 
     /** Invite URLs and the engine-state blob (which holds channel keys) at rest (ADR-0017 §2.3). */
     private val channelSecrets = ChannelSecretStore(identityStore)
+
+    // ---- OpenWeb pages: on-device cache, Public Mesh catalog hints, flow-C fetch (pages.md §8) ----
+    private val pageDataStore: DataStore<Preferences> = createPageDataStore()
+    private val pageVerifier = FfiPageVerifier()
+    private val pageCache = PageCache(
+        dataStore = pageDataStore,
+        blocksDir = File(appContext.filesDir, "pages/blocks"),
+        verifier = pageVerifier,
+    )
+    private val pageCatalogStore = PageCatalogStore(pageDataStore)
+    private val pageFetchPipeline = PageFetchPipeline(
+        cache = pageCache,
+        verifier = pageVerifier,
+        peers = { currentPagePeers() },
+        selfNodeId = { engine.nodeIdHex() },
+        sendRequest = { peerId, siteKeyHex, blockIdHex, nowMs ->
+            engine.sendPageRequest(Target.Direct(peerId), siteKeyHex, blockIdHex, nowMs).map { Unit }
+        },
+    )
+    private val _catalogHints = MutableStateFlow<List<CatalogHint>>(emptyList())
+    val catalogHints: StateFlow<List<CatalogHint>> = _catalogHints.asStateFlow()
+    private val _pageCacheStats = MutableStateFlow(PageCache.PageCacheStats())
+    val pageCacheStats: StateFlow<PageCache.PageCacheStats> = _pageCacheStats.asStateFlow()
 
     /**
      * One mutex/state machine owns start, stop, reset and demo-mode switches (ADR-0017 §2.5).
@@ -371,6 +541,11 @@ class MeshRepository(
         if (!saved.demoMode && saved.autoConnect && saved.radioKind != "none" && saved.setupCompleted) {
             connectCompanion(if (saved.radioKind == "usb") CompanionKind.USB else CompanionKind.BLE)
         }
+        runCatching {
+            pageCatalogStore.load(System.currentTimeMillis())
+            refreshCatalogHints()
+        }.onFailure { MeshLog.w("page catalog load failed: ${it.message}") }
+        refreshPageCacheStats()
         _initialized.value = true
         MeshLog.i("repository loaded: setup_completed=${saved.setupCompleted} mode=${saved.uiMode.wire} radio=${saved.radioKind}")
     }
@@ -1417,6 +1592,8 @@ class MeshRepository(
         runCatching { database.clearAllTables() }
             .onFailure { MeshLog.error("factory reset: could not clear the database", it) }
         runCatching { File(appContext.filesDir, "attachments").deleteRecursively() }
+        runCatching { pageCache.clear() }
+        runCatching { pageCatalogStore.clear() }
         runCatching { identityStore.clear(prefs) }
         runCatching { prefs.clearAll() }
         seqFloorStore.clear()
@@ -1437,6 +1614,8 @@ class MeshRepository(
         _selfNodeId.value = null
         _selfIdentity.value = null
         _lastChannelInvite.value = null
+        _catalogHints.value = emptyList()
+        _pageCacheStats.value = PageCache.PageCacheStats()
         lastSeqFloorPersistMs = 0L
         lastStatePersistMs = 0L
     }
@@ -1790,6 +1969,16 @@ class MeshRepository(
             is CoreEvent.MessageReceived -> {
                 val incoming = event.message
                 if (incoming.outgoing) return
+                // Flow-C requests are protocol chatter, never chat rows (pages.md §6.3).
+                val controlText = incoming.text
+                if (controlText != null && (
+                        runCatching {
+                            uniffi.openmesh_ffi.openmeshPageRequestParse(controlText) != null
+                        }.getOrElse { controlText.startsWith("OM/page/1 ") }
+                        )
+                ) {
+                    return
+                }
                 val channel = incoming.peerId in _channels.value.map { it.id }
                 val firstEventForMessage = MessageBook.findForIncoming(
                     if (channel) _channelMessages.value[incoming.peerId] else _messages.value[incoming.peerId],
@@ -1865,6 +2054,12 @@ class MeshRepository(
                     "rx resource id=${event.messageId} mime=${event.mime} bytes=${event.data.size} " +
                         "filename=${event.filename} duration=${event.durationMs} channel=$channel",
                 )
+                // Page and catalog resources belong to the page pipeline / Public Mesh hint list,
+                // never to a chat attachment bubble (pages.md §6.1, pages-catalog.md §6).
+                if (isPageWireMime(event.mime)) {
+                    handlePageResource(event)
+                    return
+                }
                 // Oversized group-message envelopes arrive as a LongText resource with this mime.
                 // They are transport artifacts, not user attachments: both this envelope and the
                 // real payload use the same sender-scoped attachment id, so persisting the envelope would

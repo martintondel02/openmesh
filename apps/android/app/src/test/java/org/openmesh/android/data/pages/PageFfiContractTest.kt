@@ -32,8 +32,8 @@ class PageFfiContractTest {
             line.contains("fun `openmeshPage") && line.contains("(")
         }
         assertEquals(
-            "expected decode/manifest/page/blocks entry points",
-            4,
+            "expected decode/manifest/page/blocks plus request/block-id helpers",
+            8,
             declarations.size,
         )
         val forbidden = Regex("(?i)seed|secret|psk|private|identity")
@@ -42,6 +42,10 @@ class PageFfiContractTest {
         }
         assertTrue(declarations.any { it.contains("openmeshPageVerify") })
         assertTrue(declarations.any { it.contains("openmeshPageVerifyBlocks") })
+        assertTrue(declarations.any { it.contains("openmeshPageBlockIdHex") })
+        assertTrue(declarations.any { it.contains("openmeshPageRequestRoot") })
+        assertTrue(declarations.any { it.contains("openmeshPageRequestBlock") })
+        assertTrue(declarations.any { it.contains("openmeshPageRequestParse") })
     }
 
     @Test

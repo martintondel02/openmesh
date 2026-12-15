@@ -318,7 +318,72 @@ export interface PageOpenSuccess {
   update?: PageSiteUpdate | null;
 }
 
-export type PageOpenResult = PageOpenSuccess | { ok: false; failure: PageFailure; cached?: PageCachedCopy };
+export type PageOpenResult =
+  | PageOpenSuccess
+  | {
+      ok: false;
+      failure: PageFailure;
+      cached?: PageCachedCopy;
+      /** What an explicit flow-C "Fetch over radio" request would target. */
+      fetchTarget?: PageFetchTarget;
+    };
+
+/** Site/page target for an explicit flow-C pull (`?fetch=1&peer=`). */
+export interface PageFetchTarget {
+  site: string;
+  /** Page path, or `null` for the site manifest itself. */
+  path: string | null;
+}
+
+/** Bridge answer to a flow-C fetch request (HTTP 202 / cached shortcut). */
+export interface PageFetchStart {
+  requested: boolean;
+  cached: boolean;
+  site: string;
+  peer: string | null;
+  kind: string | null;
+  block: string | null;
+  path: string | null;
+}
+
+/** One `page_fetch_progress` WS event (`WEBSOCKET-API.md` §3.16). */
+export interface PageFetchEvent {
+  site: string;
+  peer: string;
+  stage: 'requested' | 'verified' | 'failed' | 'timeout';
+  block: string | null;
+  path: string | null;
+  version: number | null;
+  bytes: number | null;
+  error: string | null;
+}
+
+/** Repository result for an explicit flow-C pull request. */
+export type PageFetchStartResult =
+  | { ok: true; request: PageFetchStart }
+  | { ok: false; failure: PageFailure };
+
+/** Client-facing progress for an explicit flow-C pull (never auto-initiated). */
+export interface PageFetchProgress {
+  site: string;
+  /** Target page path, or `null` when only the site manifest was requested. */
+  path: string | null;
+  peer: string;
+  stage: 'requesting' | 'fetching' | 'verified' | 'failed';
+  /** Stable bridge/event error code when `stage` is `failed`. */
+  errorCode: string | null;
+  /** Plain-language failure for the failed state (with a next action). */
+  failure: PageFailure | null;
+  updatedMs: number;
+}
+
+/** One known node offered as a flow-C peer; only recently heard nodes qualify. */
+export interface FetchPeerCandidate {
+  nodeId: string;
+  name: string;
+  hops: number;
+  lastSeenMs: number;
+}
 
 export interface PagesCatalogEntry extends PageSiteSummary {
   pages: PageSummary[];
@@ -448,4 +513,9 @@ export interface PagesSource {
   getCatalog?(options?: { fresh?: boolean; limit?: number }): Promise<PageCatalogSnapshot>;
   /** Optional local hint clear (`DELETE /api/pages/catalog`). Returns the cleared count. */
   clearCatalog?(): Promise<number>;
+  /**
+   * Optional explicit flow-C pull (`GET /api/pages/sites/:key[/page]?fetch=1&peer=<id>`).
+   * Only called after the user chooses a peer and presses "Fetch over radio".
+   */
+  fetchOverRadio?(siteKey: string, path: string | null, peer: string): Promise<PageFetchStart>;
 }

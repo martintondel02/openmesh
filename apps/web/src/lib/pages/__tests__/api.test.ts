@@ -4,10 +4,13 @@ import {
   CATALOG_LIMIT_MAX,
   PagesApiError,
   PagesRestClient,
+  isValidPeerId,
   normalizePageSiteEvent,
   parseCatalogResponse,
   parsePageCacheEvent,
   parsePageCatalogEvent,
+  parsePageFetchProgressEvent,
+  parsePageFetchStart,
 } from '../api';
 import { failureFromApiError, unsupportedVersionFailure } from '../failures';
 import { FIXTURE_PAGE_BLOCKS } from '../fixture-blocks';
@@ -15,6 +18,7 @@ import { FIXTURE_PAGE_BLOCKS } from '../fixture-blocks';
 const BASE = 'http://127.0.0.1:8787';
 const TOKEN = 'test-token-not-a-secret';
 const SITE = '9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220';
+const PEER = 'a16d63142854cef4';
 
 function fakeFetch(handler: (url: string, init?: RequestInit) => Response | Promise<Response>) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -638,5 +642,128 @@ describe('v0.9 public site catalog REST + WS', () => {
     expect(parsePageCatalogEvent({ id: 'd'.repeat(64) })).toBeNull();
     expect(parsePageCatalogEvent(null)).toBeNull();
     expect(parsePageCatalogEvent([])).toBeNull();
+  });
+});
+
+describe('web-initiated flow-C pull', () => {
+  it('asks for one page over radio with the documented route, path, fetch and peer params', async () => {
+    const block = 'c'.repeat(64);
+    const { calls, impl } = fakeFetch(() =>
+      json(
+        {
+          requested: true,
+          cached: false,
+          site: SITE,
+          peer: PEER,
+          kind: 'block',
+          block,
+          path: 'about',
+        },
+        202,
+      ),
+    );
+    const started = await new PagesRestClient({ baseUrl: BASE, token: TOKEN, fetchImpl: impl }).fetchOverRadio(
+      SITE,
+      'about',
+      PEER.toUpperCase(),
+    );
+    expect(calls[0]!.url).toBe(
+      `${BASE}/api/pages/sites/${SITE}/page?path=about&fetch=1&peer=${PEER}`,
+    );
+    expect(calls[0]!.init?.method).toBeUndefined();
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(headers['X-OpenMesh-Client']).toBe('web');
+    expect(started).toMatchObject({
+      requested: true,
+      cached: false,
+      site: SITE,
+      peer: PEER,
+      kind: 'block',
+      block,
+      path: 'about',
+    });
+  });
+
+  it('asks for an uncached site manifest with no path parameter', async () => {
+    const { calls, impl } = fakeFetch(() =>
+      json({ requested: true, cached: false, site: SITE, peer: PEER, kind: 'manifest', block: null, path: null }, 202),
+    );
+    const started = await new PagesRestClient({ baseUrl: BASE, fetchImpl: impl }).fetchOverRadio(SITE, null, PEER);
+    expect(calls[0]!.url).toBe(`${BASE}/api/pages/sites/${SITE}?fetch=1&peer=${PEER}`);
+    expect(started).toMatchObject({ requested: true, cached: false, kind: 'manifest', path: null });
+  });
+
+  it('accepts the cached shortcut and ignores unknown response fields', async () => {
+    const started = parsePageFetchStart(
+      { requested: false, cached: true, site: SITE, path: 'index', future: true },
+      SITE,
+      'index',
+      PEER,
+    );
+    expect(started).toMatchObject({
+      requested: false,
+      cached: true,
+      site: SITE,
+      peer: PEER,
+      kind: null,
+      block: null,
+      path: 'index',
+    });
+    expect(parsePageFetchStart({ site: 'f'.repeat(64) }, SITE, null, PEER)).toBeNull();
+    expect(parsePageFetchStart({ site: SITE, peer: 'short' }, SITE, null, PEER)).toBeNull();
+    expect(parsePageFetchStart('nope', SITE, null, PEER)).toBeNull();
+  });
+
+  it('validates the site, path and peer before asking the bridge', async () => {
+    const { impl, calls } = fakeFetch(() => json({}, 202));
+    const client = new PagesRestClient({ baseUrl: BASE, fetchImpl: impl });
+    await expect(client.fetchOverRadio('short', null, PEER)).rejects.toMatchObject({ status: 400 });
+    await expect(client.fetchOverRadio(SITE, 'UPPER', PEER)).rejects.toMatchObject({ status: 400 });
+    await expect(client.fetchOverRadio(SITE, null, 'not-a-peer')).rejects.toMatchObject({ status: 400 });
+    expect(calls).toHaveLength(0);
+    expect(isValidPeerId(PEER)).toBe(true);
+    expect(isValidPeerId(PEER.toUpperCase())).toBe(false);
+    expect(isValidPeerId('a'.repeat(15))).toBe(false);
+  });
+
+  it('parses page_fetch_progress events and drops invalid or unknown shapes', () => {
+    expect(
+      parsePageFetchProgressEvent({
+        site: SITE,
+        peer: PEER,
+        stage: 'requested',
+        block: null,
+        path: 'index',
+        version: 7,
+        bytes: null,
+        error: null,
+      }),
+    ).toEqual({
+      site: SITE,
+      peer: PEER,
+      stage: 'requested',
+      block: null,
+      path: 'index',
+      version: 7,
+      bytes: null,
+      error: null,
+    });
+    expect(
+      parsePageFetchProgressEvent({
+        site: SITE,
+        peer: PEER,
+        stage: 'failed',
+        path: '../etc',
+        block: 'short',
+        error: 'not_found',
+        future: true,
+      }),
+    ).toMatchObject({ stage: 'failed', path: null, block: null, error: 'not_found' });
+    expect(parsePageFetchProgressEvent({ site: 'bad', peer: PEER, stage: 'failed' })).toBeNull();
+    expect(parsePageFetchProgressEvent({ site: SITE, peer: 'bad', stage: 'failed' })).toBeNull();
+    expect(parsePageFetchProgressEvent({ site: SITE, peer: PEER, stage: 'weird' })).toBeNull();
+    expect(parsePageFetchProgressEvent(null)).toBeNull();
+    expect(parsePageFetchProgressEvent([])).toBeNull();
   });
 });

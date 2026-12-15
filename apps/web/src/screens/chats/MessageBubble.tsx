@@ -28,6 +28,7 @@ import { Modal } from '../../components/ui/overlay';
 import { HelpLink } from '../../components/ui/help';
 import { codec2PayloadDurationMs, imageExtensionForMime, isCodec2Mime, voiceAttachmentLabel, voiceTierForMime } from '../../lib/media-tiers';
 import { playCodec2Payload } from '../../voice/pcm';
+import { extractMessageLinks } from '../../lib/message-links';
 
 export type AnyChatMessage = ChatMessage | ChatGroupMessage;
 
@@ -522,6 +523,47 @@ function MediaTransferLine({
 }
 
 /* ------------------------------------------------------------------ */
+/* Message text with explicit mesh-link buttons                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Render message text as React text nodes, turning only valid `om://` addresses into
+ * explicit buttons. Pressing one asks the Pages screen to confirm first; it never
+ * fetches or navigates automatically.
+ */
+function MessageText({
+  text,
+  onOpenAddress,
+  className,
+}: {
+  text: string;
+  onOpenAddress: (address: string) => void;
+  className?: string;
+}) {
+  const segments = useMemo(() => extractMessageLinks(text), [text]);
+  return (
+    <p className={cn('whitespace-pre-wrap break-words [overflow-wrap:anywhere]', className)}>
+      {segments.map((segment, index) =>
+        segment.type === 'text' ? (
+          <span key={index}>{segment.text}</span>
+        ) : (
+          <button
+            key={index}
+            type="button"
+            onClick={() => onOpenAddress(segment.address.raw)}
+            title="Open this mesh address in Pages (confirmation first; nothing is fetched automatically)"
+            aria-label={`Open mesh address ${segment.address.raw} in Pages`}
+            className="focus-ring inline rounded font-medium text-sky-300 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-200"
+          >
+            {segment.text}
+          </button>
+        ),
+      )}
+    </p>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* Message bubble                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -571,6 +613,7 @@ export function MessageBubble({ message, peerName, showAvatar, showSender, resol
     error: message.error,
   });
   const config = useAppStore((state) => state.config);
+  const requestConfirmOpenPage = useAppStore((state) => state.requestConfirmOpenPage);
   const ownAttachment = own && message.kind === 'attachment' && Boolean(message.attachment);
   const mediaClock = useMediaClock(
     ownAttachment &&
@@ -714,21 +757,25 @@ export function MessageBubble({ message, peerName, showAvatar, showSender, resol
             {message.kind === 'attachment' && message.attachment?.mime.startsWith('image/') ? (
               <>
                 <ImageAttachment message={message} own={own} />
-                {message.text ? <p className="mt-1.5 whitespace-pre-wrap break-words">{message.text}</p> : null}
+                {message.text ? (
+                  <MessageText text={message.text} onOpenAddress={requestConfirmOpenPage} className="mt-1.5" />
+                ) : null}
               </>
             ) : null}
 
             {message.kind === 'attachment' && message.attachment?.mime.startsWith('audio/') ? (
               <>
                 <VoiceAttachment message={message} own={own} />
-                {message.text ? <p className="mt-1.5 whitespace-pre-wrap break-words">{message.text}</p> : null}
+                {message.text ? (
+                  <MessageText text={message.text} onOpenAddress={requestConfirmOpenPage} className="mt-1.5" />
+                ) : null}
               </>
             ) : null}
 
             {message.kind === 'position' ? <PositionCard position={message.position} own={own} /> : null}
 
             {message.kind === 'text' || (!message.attachment && message.kind !== 'position') ? (
-              message.text ? <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{message.text}</p> : null
+              message.text ? <MessageText text={message.text} onOpenAddress={requestConfirmOpenPage} /> : null
             ) : null}
 
             <div className={cn('mt-1 flex items-center gap-1.5', own ? 'justify-end' : 'justify-start')}>

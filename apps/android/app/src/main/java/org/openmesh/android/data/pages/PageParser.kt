@@ -258,29 +258,7 @@ object PageParser {
 
     /** Reject U+0000, C0 (except \n and \t), C1, DEL and Unicode Bidi_Control characters. */
     private fun checkTextSafety(text: String) {
-        var index = 0
-        while (index < text.length) {
-            val character = text[index]
-            if (Character.isHighSurrogate(character)) {
-                if (index + 1 >= text.length || !Character.isLowSurrogate(text[index + 1])) {
-                    throw UnsafePageTextException()
-                }
-                index += 2
-                continue
-            }
-            if (Character.isLowSurrogate(character)) throw UnsafePageTextException()
-            val code = character.code
-            val forbidden = code in 0x00..0x08 ||
-                code == 0x0B || code == 0x0C ||
-                code in 0x0E..0x1F ||
-                code == 0x7F ||
-                code in 0x80..0x9F ||
-                code == 0x061C || code == 0x200E || code == 0x200F ||
-                code in 0x202A..0x202E ||
-                code in 0x2066..0x2069
-            if (forbidden) throw UnsafePageTextException()
-            index += 1
-        }
+        if (!PageTextSafety.isSafe(text)) throw UnsafePageTextException()
     }
 
     private fun hasCanonicalFieldOrder(obj: JsonObject, order: List<String>): Boolean {

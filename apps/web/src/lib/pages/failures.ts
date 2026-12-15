@@ -286,3 +286,149 @@ export const EXAMPLE_SITE_EXPLANATION =
 
 export const MIRRORED_COPY_EXPLANATION =
   'This is a mirrored copy: a mesh operator saved and signed it. That signature does not prove the original page said this, that the copy is current, or that it is safe. It is mirrored, not authored — the source address is shown as text and never opened as a web page.';
+
+/**
+ * Flow-C pull failure from a `page_fetch_progress` event error code. Every answer has
+ * a next action: choose another peer, retry, or read the saved copy.
+ */
+export function fetchFailureFromEventCode(code: string | null | undefined): PageFailure {
+  const normalized = (code ?? '').toLowerCase();
+  if (normalized === 'no_answer' || normalized === 'timeout') {
+    return {
+      kind: 'not-cached',
+      title: 'No answer from that peer',
+      message:
+        'The peer did not answer within 20 seconds. Check that it is online and has this site saved, or choose another peer and try again.',
+      helpTopic: 'pages',
+      retryable: true,
+    };
+  }
+  if (normalized === 'not_found') {
+    return {
+      kind: 'not-cached',
+      title: 'That peer does not have this page',
+      message:
+        'The peer answered but could not find this site or page. Choose another peer that has it, or open a saved copy.',
+      helpTopic: 'pages',
+      retryable: false,
+    };
+  }
+  if (normalized === 'too_large') {
+    return {
+      kind: 'unknown',
+      title: 'The fetched copy is too large',
+      message:
+        'The page did not fit the bridge’s size limit, so it was not saved. The saved copy is unchanged; try another peer.',
+      helpTopic: 'pages',
+      retryable: true,
+    };
+  }
+  if (normalized === 'bad_request' || normalized === 'invalid_page') {
+    return {
+      kind: 'unknown',
+      title: 'The fetch request was not accepted',
+      message:
+        'The bridge or peer rejected the fetch request. Choose a known peer and try again; the saved copy was not changed.',
+      helpTopic: 'pages',
+      retryable: true,
+    };
+  }
+  return {
+    kind: 'unknown',
+    title: 'The radio fetch failed',
+    message:
+      'The bridge could not complete the fetch. Choose a peer and try again; saved pages are unchanged.',
+    helpTopic: 'pages',
+    retryable: true,
+  };
+}
+
+/** Flow-C request failure (HTTP 4xx/5xx before a `202` was queued). */
+export function fetchFailureFromApiError(error: PagesErrorLike): PageFailure {
+  const status = error.status ?? 0;
+  const code = (error.code ?? '').toLowerCase();
+  const detail = error.message ?? undefined;
+  if (code === 'fetch_in_progress') {
+    return {
+      kind: 'unknown',
+      title: 'A fetch for this site is already in progress',
+      message: 'Wait for the current radio request to finish, then try again. Nothing was replaced.',
+      helpTopic: 'pages',
+      detail,
+      retryable: true,
+    };
+  }
+  if (code === 'radio_busy') {
+    return {
+      kind: 'unknown',
+      title: 'The radio is busy',
+      message: 'The bridge could not send the request right now. Wait a moment, then try again.',
+      helpTopic: 'radio-and-region',
+      detail,
+      retryable: true,
+    };
+  }
+  if (code === 'too_many_requests' || status === 429) {
+    return {
+      kind: 'unknown',
+      title: 'Too many fetch requests',
+      message: 'The bridge is handling other page fetches. Wait a moment, then try again.',
+      helpTopic: 'pages',
+      detail,
+      retryable: true,
+    };
+  }
+  if (code === 'unknown_peer') {
+    return {
+      kind: 'unknown',
+      title: 'That peer cannot be asked',
+      message:
+        'Choose a known node that is online and has announced its identity, then try again.',
+      helpTopic: 'contacts-identity',
+      detail,
+      retryable: true,
+    };
+  }
+  if (code === 'not_found') return notCachedFailure(detail);
+  if (status === 503 || code === 'timeout' || code === 'unavailable') {
+    return {
+      kind: 'unknown',
+      title: 'The bridge could not start the fetch',
+      message:
+        'The bridge engine is not running or the radio is unavailable. Start the bridge (not --api-only), then retry.',
+      helpTopic: 'troubleshooting',
+      detail,
+      retryable: true,
+    };
+  }
+  if (status === 0) return offlineFailure(detail);
+  if (status === 401 || status === 403) {
+    return {
+      kind: 'unauthorized',
+      title: 'The bridge wants its token',
+      message: 'This bridge rejected the request. Add its API token in Settings, then try again.',
+      helpTopic: 'security',
+      detail,
+      retryable: true,
+    };
+  }
+  if (status === 501 || status === 405) {
+    return {
+      kind: 'unsupported',
+      title: 'This bridge cannot fetch over radio',
+      message: 'Update the bridge to a version that includes explicit OpenWeb page pulls, then retry.',
+      helpTopic: 'install',
+      detail,
+      retryable: false,
+    };
+  }
+  return {
+    kind: 'unknown',
+    title: 'The fetch could not be started',
+    message:
+      'The bridge rejected the fetch request. Choose a known peer and try again; saved pages are unchanged.',
+    helpTopic: 'pages',
+    detail,
+    retryable: true,
+  };
+}

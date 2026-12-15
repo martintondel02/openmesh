@@ -19,6 +19,9 @@ function resetPagesState(): void {
     pagesActiveAddress: null,
     pagesPageLoading: false,
     pagesPageFailure: null,
+    pagesFetch: null,
+    pagesFetchTarget: null,
+    pagesConfirmAddress: null,
     pagesUpdates: {},
     pagesBridgeCache: null,
     pagesBridgeCacheFailure: null,
@@ -373,5 +376,236 @@ describe('v0.9 Public Mesh catalog through the store', () => {
     expect(state.pagesCatalogClearing).toBe(false);
     expect(state.pagesCatalogHidden).toEqual([DEMO_SITE_KEY]);
     expect(state.toasts.some((toast) => toast.title === 'Catalog cleared')).toBe(true);
+  });
+});
+
+describe('web-initiated flow C and message link routing', () => {
+  const SITE = '9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220';
+  const PEER = 'a16d63142854cef4';
+
+  function jsonResponse(payload: unknown, status = 200): Response {
+    return new Response(JSON.stringify(payload), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  beforeEach(() => {
+    resetPagesState();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('routes a message om:// address to Pages with confirmation and no automatic fetch', () => {
+    const { impl } = liveFetch();
+    useAppStore.setState({
+      screen: 'chats',
+      pagesConfirmAddress: null,
+      pagesFetch: null,
+    });
+
+    useAppStore.getState().requestConfirmOpenPage(`  om://${SITE.toUpperCase()}/index  `);
+    let state = useAppStore.getState();
+    expect(state.screen).toBe('pages');
+    expect(state.pagesConfirmAddress).toBe(`om://${SITE}/index`);
+    expect(state.pagesPageLoading).toBe(false);
+    expect(impl).not.toHaveBeenCalled();
+
+    useAppStore.getState().clearConfirmOpenPage();
+    state = useAppStore.getState();
+    expect(state.pagesConfirmAddress).toBeNull();
+  });
+
+  it('starts a flow-C pull only on the explicit action and tracks requested/fetching/verified/failed', async () => {
+    const { calls } = liveFetch((url) => {
+      if (url.includes('fetch=1')) {
+        return jsonResponse(
+          {
+            requested: true,
+            cached: false,
+            site: SITE,
+            peer: PEER,
+            kind: 'manifest',
+            block: null,
+            path: 'index',
+          },
+          202,
+        );
+      }
+      return jsonResponse({ error: 'not_found', code: 'not_found', message: 'unknown site' }, 404);
+    });
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'connected',
+      screen: 'pages',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesFetch: null,
+      pagesFetchTarget: { site: SITE, path: 'index' },
+      pagesPageLoading: false,
+      pagesPageFailure: null,
+      pagesActiveSite: null,
+      pagesActivePage: null,
+      pagesActiveDocument: null,
+      pagesActiveProvenance: null,
+    });
+    // Nothing happens before the user action.
+    expect(calls).toEqual([]);
+
+    await useAppStore.getState().startPageFetch(SITE, 'index', PEER);
+    expect(calls).toEqual([`http://127.0.0.1:8787/api/pages/sites/${SITE}/page?path=index&fetch=1&peer=${PEER}`]);
+    expect(useAppStore.getState().pagesFetch).toMatchObject({
+      site: SITE,
+      path: 'index',
+      peer: PEER,
+      stage: 'fetching',
+      failure: null,
+    });
+
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_fetch_progress',
+      data: {
+        site: SITE,
+        peer: PEER,
+        stage: 'requested',
+        block: null,
+        path: 'index',
+        version: null,
+        bytes: null,
+        error: null,
+      },
+    });
+    expect(useAppStore.getState().pagesFetch?.stage).toBe('fetching');
+
+    // A manifest-only verified event is not the final page success.
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_fetch_progress',
+      data: {
+        site: SITE,
+        peer: PEER,
+        stage: 'verified',
+        block: null,
+        path: null,
+        version: 7,
+        bytes: 567,
+        error: null,
+      },
+    });
+    expect(useAppStore.getState().pagesFetch?.stage).toBe('fetching');
+
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_fetch_progress',
+      data: {
+        site: SITE,
+        peer: PEER,
+        stage: 'failed',
+        block: null,
+        path: 'index',
+        version: null,
+        bytes: null,
+        error: 'no_answer',
+      },
+    });
+    expect(useAppStore.getState().pagesFetch).toMatchObject({
+      stage: 'failed',
+      errorCode: 'no_answer',
+      failure: { kind: 'not-cached', retryable: true },
+    });
+  });
+
+  it('reloads the page after the final verified progress event', async () => {
+    const { calls } = liveFetch((url) => {
+      if (url.includes('fetch=1')) {
+        return jsonResponse(
+          {
+            requested: true,
+            cached: false,
+            site: SITE,
+            peer: PEER,
+            kind: 'block',
+            block: 'c'.repeat(64),
+            path: 'index',
+          },
+          202,
+        );
+      }
+      return jsonResponse({ error: 'not_found', code: 'not_found', message: 'unknown site' }, 404);
+    });
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'connected',
+      screen: 'pages',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesFetch: null,
+      pagesFetchTarget: { site: SITE, path: 'index' },
+      pagesPageLoading: false,
+      pagesPageFailure: null,
+      pagesActiveSite: null,
+      pagesActivePage: null,
+      pagesActiveDocument: null,
+      pagesActiveProvenance: null,
+    });
+    await useAppStore.getState().startPageFetch(SITE, 'index', PEER);
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_fetch_progress',
+      data: {
+        site: SITE,
+        peer: PEER,
+        stage: 'verified',
+        block: 'c'.repeat(64),
+        path: 'index',
+        version: 7,
+        bytes: 314,
+        error: null,
+      },
+    });
+    expect(useAppStore.getState().pagesFetch?.stage).toBe('verified');
+    expect(calls.some((url) => url.endsWith(`/api/pages/sites/${SITE}`))).toBe(true);
+  });
+
+  it('reports an API fetch failure with an actionable state instead of tamper or a dead end', async () => {
+    liveFetch(() =>
+      jsonResponse(
+        { error: 'fetch_in_progress', code: 'fetch_in_progress', message: 'already outstanding' },
+        409,
+      ),
+    );
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'connected',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesFetch: null,
+      pagesFetchTarget: { site: SITE, path: 'index' },
+    });
+    await useAppStore.getState().startPageFetch(SITE, 'index', PEER);
+    expect(useAppStore.getState().pagesFetch).toMatchObject({
+      stage: 'failed',
+      failure: {
+        kind: 'unknown',
+        title: 'A fetch for this site is already in progress',
+        retryable: true,
+      },
+    });
+  });
+
+  it('refuses to start flow C while the bridge is offline and explains why', async () => {
+    const { calls } = liveFetch();
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'offline',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesFetch: null,
+    });
+    await useAppStore.getState().startPageFetch(SITE, null, PEER);
+    expect(calls).toEqual([]);
+    expect(useAppStore.getState().pagesFetch).toMatchObject({
+      stage: 'failed',
+      failure: { kind: 'offline', retryable: true },
+    });
   });
 });

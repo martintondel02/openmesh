@@ -18,6 +18,10 @@ explicitly.
   guide and owner-gate artifacts (field-QA plan, external security-review packet).
 
 
+### Added
+- OpenWeb follow-ups (no OMP/1 wire or API change): MCP read tool `openmesh_pages_catalog` reads `GET /api/pages/catalog` with `fresh?`/`limit?` and marks every entry `verified: false` / unverified hint (never authority; catalog table updated, 33 tools total, 17 read-only); the web Pages screen adds "Fetch over radio" for a missing/not-cached site or page with a known-peer selector, live `page_fetch_progress` stages (requesting/fetching/verified/failed) and reload on success; `om://` addresses in direct and channel message text render as explicit buttons that open Pages only after the existing "Open this mesh site?" confirmation; `openmesh-cli pages fetch <om://...> --peer <node-id>` triggers a flow-C pull and polls the bridge until the verified page is cached.
+
+
 ### Security
 - Static-analysis hardening from the open CodeQL code-scanning alerts: the AVIF encoder worker no
   longer accepts an absolute WASM URL over `postMessage` (it derives the fixed asset itself and

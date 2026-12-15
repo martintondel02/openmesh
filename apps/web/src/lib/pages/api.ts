@@ -5,6 +5,8 @@
  *   GET /api/pages/sites
  *   GET /api/pages/sites/:key
  *   GET /api/pages/sites/:key/page?path=<page-path>
+ *   GET /api/pages/sites/:key?fetch=1&peer=<16hex>       (explicit flow-C pull)
+ *   GET /api/pages/sites/:key/page?path=<p>&fetch=1&peer=<16hex>
  *   GET /api/pages/cache
  *
  * Auth follows the existing web clients: `Authorization: Bearer <token>` and the
@@ -18,6 +20,8 @@ import type {
   PageCatalogEvent,
   PageCatalogHint,
   PageCatalogSnapshot,
+  PageFetchEvent,
+  PageFetchStart,
   PageMirrorPage,
   PageMirrorProvenance,
   PageMirrorState,
@@ -615,6 +619,74 @@ export function normalizePageSiteEvent(raw: unknown): PageSiteDetail | null {
   }
 }
 
+const PEER_HEX_RE = /^[0-9a-f]{16}$/;
+
+/** A flow-C peer is a 16-hex node id (the same shape as `NodeId` on the wire). */
+export function isValidPeerId(value: string): boolean {
+  return PEER_HEX_RE.test(value);
+}
+
+/**
+ * Parse a `page_fetch_progress` event (`WEBSOCKET-API.md` §3.16).
+ *
+ * Flow-C progress is metadata only: it never carries page text, and receiving it never
+ * triggers a request. Events with an invalid site/peer id or an unknown stage are
+ * dropped (`null`) rather than guessed at.
+ */
+export function parsePageFetchProgressEvent(raw: unknown): PageFetchEvent | null {
+  if (!isRecord(raw)) return null;
+  const site = str(raw, 'site', 'site_key')?.trim().toLowerCase() ?? '';
+  if (!isValidSiteKey(site)) return null;
+  const peer = str(raw, 'peer', 'node_id')?.trim().toLowerCase() ?? '';
+  if (!isValidPeerId(peer)) return null;
+  const stage = str(raw, 'stage');
+  if (stage !== 'requested' && stage !== 'verified' && stage !== 'failed' && stage !== 'timeout') {
+    return null;
+  }
+  const rawPath = str(raw, 'path');
+  const path = rawPath && isValidPagePath(rawPath) ? rawPath : null;
+  const block = hashHex(raw, 'block', 'block_id');
+  const versionRaw = num(raw, 'version');
+  const bytesRaw = num(raw, 'bytes');
+  const errorRaw = str(raw, 'error');
+  return {
+    site,
+    peer,
+    stage,
+    block,
+    path,
+    version: versionRaw !== null ? Math.max(0, Math.floor(versionRaw)) : null,
+    bytes: bytesRaw !== null ? Math.max(0, Math.floor(bytesRaw)) : null,
+    error: errorRaw ? sanitizePageText(errorRaw).slice(0, 64) : null,
+  };
+}
+
+/** Normalise the bridge's 202 (or cached-shortcut) answer to a flow-C request. */
+export function parsePageFetchStart(
+  raw: unknown,
+  requestedSite: string,
+  requestedPath: string | null,
+  requestedPeer: string,
+): PageFetchStart | null {
+  if (!isRecord(raw)) return null;
+  const site = (str(raw, 'site', 'site_key') ?? requestedSite).trim().toLowerCase();
+  if (!isValidSiteKey(site) || site !== requestedSite) return null;
+  const peer = (str(raw, 'peer') ?? requestedPeer).trim().toLowerCase();
+  if (!isValidPeerId(peer)) return null;
+  const rawPath = str(raw, 'path');
+  const path = rawPath && isValidPagePath(rawPath) ? rawPath : requestedPath;
+  const kind = str(raw, 'kind');
+  return {
+    requested: bool(raw, 'requested'),
+    cached: bool(raw, 'cached'),
+    site,
+    peer,
+    kind: kind === 'manifest' || kind === 'block' ? kind : null,
+    block: hashHex(raw, 'block', 'block_id'),
+    path,
+  };
+}
+
 /** Parse a `page_cache` event (WEBSOCKET-API §3.17); same shape as `GET /api/pages/cache`. */
 export function parsePageCacheEvent(raw: unknown): BridgePagesCacheReport | null {
   try {
@@ -857,6 +929,42 @@ export class PagesRestClient implements PagesSource {
       mime,
       bytes: response.bytes,
     };
+  }
+
+  /**
+   * Explicit flow-C pull (`GET /api/pages/sites/:key[/page]?fetch=1&peer=<16hex>`).
+   *
+   * Only called after the user selects a known peer and presses "Fetch over radio".
+   * The bridge answers `202` with `{requested:true,cached:false,...}`; progress then
+   * arrives on the `page_fetch_progress` WS event and the page is reloaded on success.
+   * No page content is carried by this call.
+   */
+  async fetchOverRadio(siteKey: string, path: string | null, peer: string): Promise<PageFetchStart> {
+    const site = siteKey.trim().toLowerCase();
+    if (!isValidSiteKey(site)) {
+      throw new PagesApiError('That site key is not valid.', 400, 'bad_request');
+    }
+    if (path !== null && !isValidPagePath(path)) {
+      throw new PagesApiError('That page path is not valid.', 400, 'bad_request');
+    }
+    const normalizedPeer = peer.trim().toLowerCase();
+    if (!isValidPeerId(normalizedPeer)) {
+      throw new PagesApiError('Choose a known peer (16 hex characters) for the radio fetch.', 400, 'bad_request');
+    }
+    const params = new URLSearchParams();
+    if (path !== null) params.set('path', path);
+    params.set('fetch', '1');
+    params.set('peer', normalizedPeer);
+    const route =
+      path === null
+        ? `/api/pages/sites/${encodeURIComponent(site)}`
+        : `/api/pages/sites/${encodeURIComponent(site)}/page`;
+    const payload = await this.request(`${route}?${params.toString()}`);
+    const start = parsePageFetchStart(payload, site, path, normalizedPeer);
+    if (!start) {
+      throw new PagesApiError('The bridge returned an unreadable fetch answer.', 502, 'invalid_response');
+    }
+    return start;
   }
 
   async getCache(): Promise<BridgePagesCacheReport> {

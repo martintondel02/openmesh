@@ -67,6 +67,7 @@ Read-only tools (always available):
 | `openmesh_activity` | `limit?` | recent write actions with source (`user` / `cli` / `web` / `agent:<name>` / `gateway:<id>`) |
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
 | `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
+| `openmesh_pages_catalog` | `fresh?`, `limit?` (1–200) | Public Mesh site-catalog hints with an explicit `verified: false` / unverified-hint marker; never authority — open a site to verify its signed manifest |
 | `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
 | `openmesh_pages_mirror` | — | mirror policy summary, operator, mirror site key, allowlist and per-entry refresh metadata (no page text or source bodies) |
 

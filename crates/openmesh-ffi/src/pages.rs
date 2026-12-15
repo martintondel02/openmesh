@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use openmesh_core::pages::{
-    Block, MANIFEST_FORMAT_VERSION, ManifestBody, ManifestEnvelope, Page, PageEntry, PagePath,
-    SiteKey, block_id, limits,
+    Block, BlockId, MANIFEST_FORMAT_VERSION, ManifestBody, ManifestEnvelope, Page, PageEntry,
+    PagePath, SiteKey, block_id, limits,
 };
 use openmesh_core::services::cbor_from_bytes;
 use openmesh_core::{Error, VerifiedManifest};
@@ -28,6 +28,12 @@ pub const MAX_PAGES_PER_VERIFY: usize = limits::MAX_PAGES_PER_SITE;
 
 /// Ed25519 signature length accepted with a raw canonical manifest body.
 pub const MANIFEST_SIGNATURE_LEN: usize = 64;
+
+/// Control-message prefix of a flow-C page request (`pages.md` §6.3).
+pub const PAGE_REQUEST_PREFIX: &str = "OM/page/1";
+
+/// Maximum length in characters of a flow-C page request (fits one direct data frame).
+pub const MAX_PAGE_REQUEST_CHARS: usize = 80;
 
 fn to_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -167,6 +173,21 @@ pub struct FfiSiteVerification {
     pub missing_paths: Vec<String>,
     /// True when every page referenced by the manifest was supplied and verified.
     pub complete: bool,
+}
+
+/// One parsed flow-C (`OM/page/1`) page request from a peer's control message.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPageRequest {
+    /// `OM/page/1 root <64-hex site key>`: request the signed manifest envelope.
+    Root {
+        /// Normalized lowercase 64-character site public key.
+        site_key_hex: String,
+    },
+    /// `OM/page/1 block <64-hex block id>`: request one page or asset block.
+    Block {
+        /// Normalized lowercase 64-character block id.
+        block_id_hex: String,
+    },
 }
 
 /// Typed OMPage verification failure with stable variant names.
@@ -512,6 +533,92 @@ fn parse_page_path(path: &str) -> Result<PagePath, PageVerifyError> {
     PagePath::parse(path).map_err(|_| PageVerifyError::InvalidInput {
         detail: format!("page path {path:?} is not a valid same-site page path"),
     })
+}
+
+fn parse_block_id(block_id_hex: &str) -> Result<BlockId, PageVerifyError> {
+    BlockId::from_hex(block_id_hex.trim()).map_err(|_| PageVerifyError::InvalidInput {
+        detail: "block id must be exactly 64 hexadecimal characters".into(),
+    })
+}
+
+fn root_request_text(site: &SiteKey) -> String {
+    let text = format!("{PAGE_REQUEST_PREFIX} root {}", site.to_hex());
+    debug_assert!(text.len() <= MAX_PAGE_REQUEST_CHARS);
+    text
+}
+
+fn block_request_text(block: &BlockId) -> String {
+    let text = format!("{PAGE_REQUEST_PREFIX} block {}", block.to_hex());
+    debug_assert!(text.len() <= MAX_PAGE_REQUEST_CHARS);
+    text
+}
+
+fn parse_page_request(text: &str) -> Option<FfiPageRequest> {
+    let mut parts = text.split_whitespace();
+    if parts.next()? != PAGE_REQUEST_PREFIX {
+        return None;
+    }
+    match parts.next()? {
+        "root" => {
+            let site = SiteKey::from_hex(parts.next()?).ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(FfiPageRequest::Root {
+                site_key_hex: site.to_hex(),
+            })
+        }
+        "block" => {
+            let block = BlockId::from_hex(parts.next()?).ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(FfiPageRequest::Block {
+                block_id_hex: block.to_hex(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Build the exact flow-C root request text for a site key.
+///
+/// Returns `OM/page/1 root <lowercase site key>`, the same grammar the bridge accepts and emits.
+/// The site key must be the full 64-character Ed25519 public key; input case is normalized.
+#[uniffi::export]
+pub fn openmesh_page_request_root(site_key_hex: String) -> Result<String, PageVerifyError> {
+    let site = parse_site_key(&site_key_hex)?;
+    Ok(root_request_text(&site))
+}
+
+/// Build the exact flow-C block request text for a block id.
+///
+/// Returns `OM/page/1 block <lowercase block id>`. The block id must be the 64-character SHA-256
+/// content address (use [`openmesh_page_block_id_hex`] to compute it from block bytes).
+#[uniffi::export]
+pub fn openmesh_page_request_block(block_id_hex: String) -> Result<String, PageVerifyError> {
+    let block = parse_block_id(&block_id_hex)?;
+    Ok(block_request_text(&block))
+}
+
+/// Parse a control-message text body as a flow-C page request.
+///
+/// Returns `None` for unrelated control text and for malformed requests, matching the bridge's
+/// silent-ignore rule. A parsed request carries normalized lowercase hex; clients must ignore
+/// control chatter in the chat UI and may optionally serve cached public pages.
+#[uniffi::export]
+pub fn openmesh_page_request_parse(text: String) -> Option<FfiPageRequest> {
+    parse_page_request(&text)
+}
+
+/// Compute the OMPage block id of exact received bytes: lowercase hex SHA-256.
+///
+/// This is the content address used by manifests and flow-C block requests. It hashes the bytes
+/// as given and performs no validation; verify a block's size and content address against a
+/// signed manifest with [`openmesh_page_verify`] or [`openmesh_page_verify_blocks`].
+#[uniffi::export]
+pub fn openmesh_page_block_id_hex(bytes: Vec<u8>) -> String {
+    block_id(&bytes).to_hex()
 }
 
 /// Decode and reader-validate one canonical-CBOR OMPage document.
@@ -1004,5 +1111,84 @@ mod tests {
         let info = openmesh_page_manifest_verify(envelope_input(), SITE_KEY.to_string())
             .expect("valid fixture");
         assert_eq!(info.site_key_hex, SITE_KEY);
+    }
+
+    #[test]
+    fn page_request_helpers_build_and_parse_exact_bridge_grammar() {
+        let root = openmesh_page_request_root(SITE_KEY.to_uppercase()).expect("root request");
+        assert_eq!(root, format!("OM/page/1 root {SITE_KEY}"));
+        assert!(root.len() <= MAX_PAGE_REQUEST_CHARS);
+        assert_eq!(
+            openmesh_page_request_parse(root),
+            Some(FfiPageRequest::Root {
+                site_key_hex: SITE_KEY.to_string(),
+            })
+        );
+
+        let block = openmesh_page_request_block(INDEX_BLOCK.to_uppercase()).expect("block request");
+        assert_eq!(block, format!("OM/page/1 block {INDEX_BLOCK}"));
+        assert!(block.len() <= MAX_PAGE_REQUEST_CHARS);
+        assert_eq!(
+            openmesh_page_request_parse(block),
+            Some(FfiPageRequest::Block {
+                block_id_hex: INDEX_BLOCK.to_string(),
+            })
+        );
+
+        assert_eq!(
+            openmesh_page_request_parse("unrelated control text".into()),
+            None
+        );
+        assert_eq!(
+            openmesh_page_request_parse("OM/page/1 root not-hex".into()),
+            None
+        );
+        assert_eq!(
+            openmesh_page_request_parse(format!("OM/page/1 root {SITE_KEY} extra")),
+            None
+        );
+        assert!(matches!(
+            openmesh_page_request_root("not-hex".into()),
+            Err(PageVerifyError::InvalidSiteKey { .. })
+        ));
+        assert!(matches!(
+            openmesh_page_request_block("not-hex".into()),
+            Err(PageVerifyError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn block_id_helper_matches_fixture_manifest_entries() {
+        assert_eq!(openmesh_page_block_id_hex(INDEX_PAGE.to_vec()), INDEX_BLOCK);
+        assert_eq!(
+            openmesh_page_block_id_hex(MANIFEST_ENVELOPE.to_vec()),
+            ENVELOPE_HASH
+        );
+        let info = openmesh_page_manifest_verify(envelope_input(), SITE_KEY.to_string())
+            .expect("verify envelope");
+        for entry in &info.pages {
+            let bytes = match entry.path.as_str() {
+                "index" => INDEX_PAGE,
+                "about" => ABOUT_PAGE,
+                "notes" => NOTES_PAGE,
+                "visit" => VISIT_PAGE,
+                "contact" => CONTACT_PAGE,
+                other => panic!("unexpected fixture page {other}"),
+            };
+            assert_eq!(
+                openmesh_page_block_id_hex(bytes.to_vec()),
+                entry.block_id_hex
+            );
+        }
+    }
+
+    #[test]
+    fn block_id_helper_does_not_validate() {
+        // Hash of arbitrary bytes is still SHA-256; verification, not hashing, is the gate.
+        assert_eq!(openmesh_page_block_id_hex(Vec::new()).len(), 64);
+        assert_eq!(
+            openmesh_page_block_id_hex(b"abc".to_vec()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

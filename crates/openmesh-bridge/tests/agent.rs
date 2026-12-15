@@ -17,6 +17,7 @@ use openmesh_core::Identity;
 use openmesh_core::pages::{
     Block, CalloutVariant, ListVariant, ManifestBody, Page, PageEntry, PagePath, SiteKey, block_id,
 };
+use openmesh_core::pages_catalog::{CatalogDocument, CatalogEntry};
 
 const API_TOKEN: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
 
@@ -790,7 +791,7 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         .request(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }))
         .await;
     let tools = tools["result"]["tools"].as_array().expect("tools").clone();
-    assert_eq!(tools.len(), 32, "full MCP tool catalog");
+    assert_eq!(tools.len(), 33, "full MCP tool catalog");
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
@@ -803,6 +804,7 @@ async fn mcp_initialize_tools_resources_prompts_and_confirm_flow() {
         "openmesh_activity",
         "openmesh_help",
         "openmesh_pages_get",
+        "openmesh_pages_catalog",
         "openmesh_pages_cache",
         "openmesh_pages_mirror",
         "openmesh_pages_mirror_refresh",
@@ -1038,7 +1040,7 @@ async fn mcp_read_only_hides_and_refuses_writes() {
         .request(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
         .await;
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert!(!tools.is_empty());
+    assert_eq!(tools.len(), 17, "read-only MCP tool catalog");
     assert!(
         tools
             .iter()
@@ -1049,6 +1051,7 @@ async fn mcp_read_only_hides_and_refuses_writes() {
         || tool["name"] == "openmesh_pages_publish"));
     for expected in [
         "openmesh_pages_get",
+        "openmesh_pages_catalog",
         "openmesh_pages_cache",
         "openmesh_pages_mirror",
     ] {
@@ -1317,6 +1320,214 @@ async fn mcp_pages_get_reads_site_metadata_and_renders_the_page_outline() {
 
     mcp.shutdown().await;
     bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_pages_catalog_marks_hints_unverified_and_never_treats_them_as_authority() {
+    let dir = TempDir::new().unwrap();
+    let bridge = start_bridge(dir.path()).await;
+    let addr = bridge.addr;
+    let now = openmesh_core::util::now_ms();
+    let first = SiteKey::from_bytes([0x41; 32]);
+    let second = SiteKey::from_bytes([0x42; 32]);
+    let document = CatalogDocument::new(vec![
+        CatalogEntry {
+            site: first,
+            version: 3,
+            title: "Trail hint".into(),
+            pages: 2,
+            bytes: 512,
+            updated_ms: now,
+            expires_ms: None,
+            channel: None,
+            description: Some("unsigned".into()),
+        },
+        CatalogEntry {
+            site: second,
+            version: 1,
+            title: "Field notes".into(),
+            pages: 1,
+            bytes: 256,
+            updated_ms: now,
+            expires_ms: None,
+            channel: None,
+            description: None,
+        },
+    ])
+    .expect("catalog");
+    let bytes = document.canonical_bytes().expect("catalog bytes");
+    let announced = post(
+        addr,
+        "/api/pages/catalog/announce",
+        json!({ "confirm": true, "catalog": openmesh_bridge::json::b64(&bytes) }),
+    )
+    .await;
+    assert_eq!(announced.status, 202, "announce: {:?}", announced.json());
+
+    // Read-only mode keeps the catalog tool and exposes all read-only tools.
+    let mut mcp = spawn_mcp(addr, true, "catalog-reader", None).await;
+    let _ = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+    let tools = mcp
+        .request(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .await;
+    let tools = tools["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 17, "read-only MCP tool catalog");
+    let catalog_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "openmesh_pages_catalog")
+        .expect("catalog tool in read-only mode");
+    assert_eq!(catalog_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(catalog_tool["inputSchema"]["required"], json!([]));
+    assert!(catalog_tool["inputSchema"]["properties"]["fresh"].is_object());
+    assert_eq!(
+        catalog_tool["inputSchema"]["properties"]["limit"]["minimum"],
+        1
+    );
+    assert_eq!(
+        catalog_tool["inputSchema"]["properties"]["limit"]["maximum"],
+        200
+    );
+
+    let call = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_catalog",
+                "arguments": { "fresh": true, "limit": 1 }
+            }
+        }))
+        .await;
+    let result = &call["result"];
+    assert_ne!(result["isError"], true, "catalog: {result}");
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["verified"], false);
+    assert_eq!(structured["unverified_hint"], true);
+    assert_eq!(structured["authority"], "none");
+    assert_eq!(structured["fresh_only"], true);
+    assert_eq!(structured["limit"], 1);
+    let entries = structured["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "limit is forwarded to the bridge");
+    let entry = &entries[0];
+    assert_eq!(entry["site_key"], first.to_hex());
+    assert_eq!(entry["verified"], false);
+    assert_eq!(entry["unverified_hint"], true);
+    assert_eq!(entry["title"], "Trail hint");
+    assert_eq!(entry["version"], 3);
+    let text = result["content"][0]["text"].as_str().expect("text");
+    assert!(text.contains("unverified hint"), "{text}");
+    assert!(text.contains("not authority"), "{text}");
+    assert!(text.contains(&first.to_hex()), "{text}");
+    assert!(text.contains("Trail hint"), "{text}");
+
+    let both = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "openmesh_pages_catalog",
+                "arguments": { "fresh": false, "limit": 2 }
+            }
+        }))
+        .await;
+    assert_ne!(
+        both["result"]["isError"], true,
+        "catalog: {}",
+        both["result"]
+    );
+    assert_eq!(
+        both["result"]["structuredContent"]["entries"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        both["result"]["structuredContent"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["verified"] == false && entry["unverified_hint"] == true)
+    );
+
+    for (index, arguments) in [
+        json!({ "limit": 0 }),
+        json!({ "limit": 201 }),
+        json!({ "limit": "5" }),
+        json!({ "fresh": "yes" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rejected = mcp
+            .request(json!({
+                "jsonrpc": "2.0", "id": 5 + index, "method": "tools/call",
+                "params": { "name": "openmesh_pages_catalog", "arguments": arguments }
+            }))
+            .await;
+        assert_eq!(rejected["result"]["isError"], true, "{arguments}");
+        assert_eq!(
+            rejected["result"]["structuredContent"]["error"]["code"], "bad_request",
+            "{arguments}"
+        );
+        assert_eq!(
+            rejected["result"]["structuredContent"]["error"]["help_topic"],
+            "pages"
+        );
+    }
+
+    mcp.shutdown().await;
+    bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_pages_catalog_reports_unknown_tool_and_unreachable_bridge_errors() {
+    // Reserve an ephemeral port and drop the listener so the MCP child has no bridge to reach.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = unused.local_addr().unwrap();
+    drop(unused);
+    let mut mcp = spawn_mcp(addr, false, "catalog-unreachable", None).await;
+    let _ = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+
+    let unknown = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "openmesh_pages_catalog_nope", "arguments": {} }
+        }))
+        .await;
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool")
+    );
+
+    let unreachable = mcp
+        .request(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "openmesh_pages_catalog", "arguments": {} }
+        }))
+        .await;
+    assert_eq!(unreachable["result"]["isError"], true);
+    let error = &unreachable["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "unreachable");
+    assert_eq!(error["help_topic"], "troubleshooting");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot reach the bridge API"),
+        "{error}"
+    );
+    mcp.shutdown().await;
 }
 
 #[tokio::test]

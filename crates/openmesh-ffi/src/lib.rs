@@ -46,6 +46,12 @@ pub const MAX_FRAME_LEN: usize = openmesh_core::MTU;
 ///
 /// Keyed by `(sender, msg_id)`: ids are only unique per sender (ADR-0015 §2.2).
 type IncomingAttachmentMeta = (Option<String>, Option<u64>);
+/// Message id and MIME of one outgoing resource transfer, for progress/sent events.
+#[derive(Clone, Debug)]
+struct OutgoingResourceMeta {
+    msg_id: u32,
+    mime: String,
+}
 /// Chunk size advertised in outgoing attachment references (matches PROTOCOL.md §9).
 const ATTACHMENT_CHUNK_BYTES: u16 = 180;
 /// Relay store-and-forward window used when `storeForward` is enabled.
@@ -248,6 +254,13 @@ pub enum FfiEvent {
         from: String,
         /// Message id chosen by the sender.
         msg_id: i64,
+        /// Application message kind: `text`, `position`, `attachment`, `group_invite`,
+        /// `telemetry` or `control`.
+        ///
+        /// Flow-C page requests arrive as `control` messages with text `OM/page/1 ...`; the
+        /// client should hide all control chatter from the chat UI and may parse the text with
+        /// `openmesh_page_request_parse` when it serves cached pages.
+        kind: String,
         /// Text payload when the message carries text.
         text: Option<String>,
         /// Local (embedder) time when the event was produced, in Unix milliseconds.
@@ -263,6 +276,9 @@ pub enum FfiEvent {
         from: String,
         /// Message id.
         msg_id: i64,
+        /// Application message kind (`text`, `position`, `attachment`, `group_invite`,
+        /// `telemetry` or `control`).
+        kind: String,
         /// Text payload when present.
         text: Option<String>,
     },
@@ -308,7 +324,8 @@ pub enum FfiEvent {
     ResourceProgress {
         /// Peer the transfer is with, lowercase hex.
         peer: String,
-        /// Message that owns the resource (0 when unknown for incoming transfers).
+        /// Message that owns the resource (resolved from the incoming manifest when available,
+        /// otherwise 0).
         msg_id: i64,
         /// Resource id.
         res_id: i64,
@@ -316,6 +333,15 @@ pub enum FfiEvent {
         received: i64,
         /// Total chunks expected.
         total: i64,
+        /// MIME type from the resource manifest when known.
+        ///
+        /// For incoming transfers this is available from the manifest and includes page MIMEs
+        /// (`application/openmesh-page-manifest+cbor`, `application/openmesh-page+cbor`) before
+        /// the transfer completes, so callers can route page resources early. For outgoing
+        /// transfers it is the MIME passed to [`OpenMeshNode::send_attachment`].
+        mime: Option<String>,
+        /// Original filename when the transfer was announced by an attachment message.
+        filename: Option<String>,
     },
     /// A resource transfer completed, verified and decrypted.
     ResourceReceived {
@@ -325,11 +351,15 @@ pub enum FfiEvent {
         channel: Option<String>,
         /// Message that owns the resource.
         msg_id: i64,
-        /// MIME type from the manifest.
+        /// Resource id of the completed transfer (matches `ResourceProgress.res_id`).
+        res_id: i64,
+        /// MIME type from the manifest (page manifests and blocks carry
+        /// `application/openmesh-page-manifest+cbor` or `application/openmesh-page+cbor`).
         mime: String,
         /// Original filename when known.
         filename: Option<String>,
-        /// Decrypted payload (attachment bytes; long text arrives as CBOR).
+        /// Decrypted payload (attachment bytes; page block or manifest bytes for page MIMEs;
+        /// long text arrives as CBOR).
         data: Vec<u8>,
         /// Audio duration in milliseconds when applicable.
         duration_ms: Option<i64>,
@@ -426,8 +456,8 @@ pub struct OpenMeshNode {
     node_id_hex: String,
     public_identity: Vec<u8>,
     last_now_ms: AtomicU64,
-    /// Outgoing resource id → message id, for `AttachmentSent`.
-    outgoing_resources: Mutex<HashMap<u32, u32>>,
+    /// Outgoing resource id → message id and MIME, for `ResourceProgress`/`AttachmentSent`.
+    outgoing_resources: Mutex<HashMap<u32, OutgoingResourceMeta>>,
     /// Received attachment `(sender, msg_id)` → (filename, duration_ms), for `ResourceReceived`.
     incoming_attachments: Mutex<HashMap<(NodeId, u32), IncomingAttachmentMeta>>,
     /// Received direct `(sender, msg_id)` pairs, for read receipts (`markRead`/`markReadFrom`).
@@ -888,7 +918,67 @@ impl OpenMeshNode {
         self.outgoing_resources
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(res_id, msg_id);
+            .insert(res_id, OutgoingResourceMeta { msg_id, mime });
+        let mut result = self.map_processed(processed)?;
+        result.msg_id = Some(i64::from(msg_id));
+        Ok(result)
+    }
+
+    /// Send a flow-C page request as a direct `MessageKind::Control` message.
+    ///
+    /// `site_hex` is the full 64-hex Ed25519 site public key; when `block_hex_or_none` is `None`
+    /// the text is `OM/page/1 root <site>`, otherwise `OM/page/1 block <block>`. The request is an
+    /// ordinary direct application message (no new frame type or wire field). A peer that has the
+    /// manifest/block cached answers with an ordinary `ResourceKind::Attachment` resource whose
+    /// MIME is `application/openmesh-page-manifest+cbor` or `application/openmesh-page+cbor`;
+    /// that arrives as [`FfiEvent::ResourceReceived`] (and progress events while it transfers).
+    ///
+    /// Requests are explicit only: this method never retries, prefetches or crawls. The caller
+    /// enforces the 20 s client timeout and one outstanding request per site, and ignores control
+    /// messages in the chat UI (`FfiEvent::Message::kind == "control"`).
+    pub fn send_page_request(
+        &self,
+        target: FfiTarget,
+        site_hex: String,
+        block_hex_or_none: Option<String>,
+        now_ms: i64,
+    ) -> Result<FfiProcessed, FfiError> {
+        let text = match block_hex_or_none {
+            Some(block_hex) => pages::openmesh_page_request_block(block_hex),
+            None => pages::openmesh_page_request_root(site_hex),
+        }
+        .map_err(|error| FfiError::invalid(error.to_string()))?;
+        let target = parse_target(&target)?;
+        if !matches!(target, Target::Direct(_)) {
+            return Err(FfiError::invalid(
+                "page requests are direct control messages; use a direct target",
+            ));
+        }
+        let now_ms = to_u64(now_ms, "nowMs")?;
+        self.note_now(now_ms);
+        let msg_id = {
+            let mut engine = self.lock_engine()?;
+            engine.allocate_message_id()
+        };
+        let message = AppMessage {
+            id: msg_id,
+            kind: MessageKind::Control,
+            sent_at_ms: now_ms,
+            text: Some(text),
+            reply_to: None,
+            thread: None,
+            attachment: None,
+            position: None,
+            telemetry: None,
+            sender: None,
+            signature: None,
+        };
+        let processed = {
+            let mut engine = self.lock_engine()?;
+            engine
+                .send_message(target, message, now_ms)
+                .map_err(map_core_error)?
+        };
         let mut result = self.map_processed(processed)?;
         result.msg_id = Some(i64::from(msg_id));
         Ok(result)
@@ -1356,6 +1446,7 @@ impl OpenMeshNode {
                 FfiEvent::Message {
                     from: received.from.to_hex(),
                     msg_id: i64::from(received.message.id),
+                    kind: message_kind_str(received.message.kind).to_string(),
                     text: received.message.text,
                     received_at_ms: now_ms as i64,
                     channel: None,
@@ -1374,6 +1465,7 @@ impl OpenMeshNode {
                     channel: received.channel.to_hex(),
                     from: received.sender.to_hex(),
                     msg_id: i64::from(received.message.id),
+                    kind: message_kind_str(received.message.kind).to_string(),
                     text: received.message.text,
                 }
             }
@@ -1428,19 +1520,43 @@ impl OpenMeshNode {
                 received,
                 total,
             } => {
-                let msg_id = self
+                let outgoing = self
                     .outgoing_resources
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(&res_id)
-                    .copied()
-                    .unwrap_or(0);
+                    .cloned();
+                let (msg_id, mime, filename) = match outgoing {
+                    Some(meta) => (meta.msg_id, Some(meta.mime), None),
+                    None => {
+                        let manifest = match self.engine.lock() {
+                            Ok(engine) => engine.incoming_resource_manifest(peer, res_id),
+                            Err(poisoned) => poisoned
+                                .into_inner()
+                                .incoming_resource_manifest(peer, res_id),
+                        };
+                        match manifest {
+                            Some(manifest) => {
+                                let filename = self
+                                    .incoming_attachments
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .get(&(peer, manifest.msg_id))
+                                    .and_then(|(name, _)| name.clone());
+                                (manifest.msg_id, Some(manifest.mime), filename)
+                            }
+                            None => (0, None, None),
+                        }
+                    }
+                };
                 FfiEvent::ResourceProgress {
                     peer: peer.to_hex(),
                     msg_id: i64::from(msg_id),
                     res_id: i64::from(res_id),
                     received: i64::from(received),
                     total: i64::from(total),
+                    mime,
+                    filename,
                 }
             }
             Event::ResourceReceived {
@@ -1459,6 +1575,7 @@ impl OpenMeshNode {
                     peer: peer.to_hex(),
                     channel: channel.map(|id| id.to_hex()),
                     msg_id: i64::from(manifest.msg_id),
+                    res_id: i64::from(manifest.res_id),
                     mime: manifest.mime,
                     filename,
                     data,
@@ -1471,6 +1588,7 @@ impl OpenMeshNode {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&res_id)
+                    .map(|meta| meta.msg_id)
                     .unwrap_or(0);
                 FfiEvent::AttachmentSent {
                     peer: peer.to_hex(),
@@ -1762,6 +1880,17 @@ fn ack_kind_str(kind: AckKind) -> &'static str {
     }
 }
 
+fn message_kind_str(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Text => "text",
+        MessageKind::Position => "position",
+        MessageKind::Attachment => "attachment",
+        MessageKind::GroupInvite => "group_invite",
+        MessageKind::Telemetry => "telemetry",
+        MessageKind::Control => "control",
+    }
+}
+
 fn node_to_ffi(info: NodeInfo) -> FfiNode {
     let (lat, lon) = info
         .last_position
@@ -2006,6 +2135,16 @@ pub fn openmesh_resource_pace_interval_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE_SITE_KEY: &str = "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220";
+    const PAGE_INDEX_BLOCK: &str =
+        "1a5533e856e9867fe97e78aff15cb46bcd671e93754ac098f8123286bcab8224";
+    const PAGE_MANIFEST_MIME: &str = "application/openmesh-page-manifest+cbor";
+    const PAGE_BLOCK_MIME: &str = "application/openmesh-page+cbor";
+    const PAGE_MANIFEST_ENVELOPE: &[u8] =
+        include_bytes!("../../../content/pages/fixtures/text-site/manifest-envelope.cbor");
+    const PAGE_INDEX_BYTES: &[u8] =
+        include_bytes!("../../../content/pages/fixtures/text-site/blocks/index.cbor");
 
     fn node(name: &str, seed_byte: u8) -> Arc<OpenMeshNode> {
         let config = FfiConfig {
@@ -2559,7 +2698,13 @@ mod tests {
         node.outgoing_resources
             .lock()
             .expect("outgoing resources")
-            .insert(active, 123);
+            .insert(
+                active,
+                OutgoingResourceMeta {
+                    msg_id: 123,
+                    mime: "image/jpeg".into(),
+                },
+            );
         let fresh = 0xC011_3001;
         let mut candidates = [active, 0, fresh].into_iter();
         let allocated =
@@ -2569,8 +2714,9 @@ mod tests {
             node.outgoing_resources
                 .lock()
                 .expect("outgoing resources")
-                .get(&active),
-            Some(&123)
+                .get(&active)
+                .map(|meta| meta.msg_id),
+            Some(123)
         );
     }
 
@@ -2771,6 +2917,290 @@ mod tests {
                 |event| matches!(event, FfiEvent::AttachmentSent { peer, .. } if peer == &bob)
             )
         );
+    }
+
+    #[test]
+    fn send_page_request_sends_exact_control_text_and_is_visible() {
+        let a = node("requester", 71);
+        let b = node("responder", 72);
+        let alice = a.node_id();
+        let bob = b.node_id();
+        let now = 1_000;
+        let pa = a.announce(now).expect("announce a");
+        let pb = b.announce(now).expect("announce b");
+        deliver(&a, &b, &pa, now, &mut Vec::new());
+        deliver(&b, &a, &pb, now, &mut Vec::new());
+        let target = FfiTarget::Direct {
+            node_id_hex: bob.clone(),
+        };
+
+        let root = a
+            .send_page_request(target.clone(), PAGE_SITE_KEY.into(), None, 2_000)
+            .expect("root request");
+        let root_id = root.msg_id.expect("root msg id");
+        let expected_root = format!("OM/page/1 root {PAGE_SITE_KEY}");
+        let mut events = Vec::new();
+        deliver(&a, &b, &root, 2_000, &mut events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                FfiEvent::Message { from, msg_id, kind, text, .. }
+                    if from == &alice
+                        && *msg_id == root_id
+                        && kind == "control"
+                        && text.as_deref() == Some(expected_root.as_str())
+            )),
+            "root control message not visible: {events:?}"
+        );
+
+        let block = a
+            .send_page_request(
+                target,
+                PAGE_SITE_KEY.into(),
+                Some(PAGE_INDEX_BLOCK.into()),
+                3_000,
+            )
+            .expect("block request");
+        let block_id = block.msg_id.expect("block msg id");
+        let expected_block = format!("OM/page/1 block {PAGE_INDEX_BLOCK}");
+        events.clear();
+        deliver(&a, &b, &block, 3_000, &mut events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                FfiEvent::Message { from, msg_id, kind, text, .. }
+                    if from == &alice
+                        && *msg_id == block_id
+                        && kind == "control"
+                        && text.as_deref() == Some(expected_block.as_str())
+            )),
+            "block control message not visible: {events:?}"
+        );
+
+        assert!(
+            a.send_page_request(
+                FfiTarget::Direct { node_id_hex: bob },
+                "not-hex".into(),
+                None,
+                4_000,
+            )
+            .is_err(),
+            "invalid site key must fail"
+        );
+        assert!(
+            a.send_page_request(
+                FfiTarget::Direct {
+                    node_id_hex: a.node_id(),
+                },
+                PAGE_SITE_KEY.into(),
+                Some("not-hex".into()),
+                4_000,
+            )
+            .is_err(),
+            "invalid block id must fail"
+        );
+        assert!(
+            a.send_page_request(
+                FfiTarget::Channel {
+                    channel_id_hex: "01".repeat(8),
+                },
+                PAGE_SITE_KEY.into(),
+                None,
+                4_000,
+            )
+            .is_err(),
+            "page requests are direct only"
+        );
+    }
+
+    #[test]
+    fn flow_c_page_resources_arrive_with_page_mime_and_progress_metadata() {
+        let a = node("sender", 73);
+        let b = node("receiver", 74);
+        let alice = a.node_id();
+        let bob = b.local_node_id();
+        let now = 1_000;
+        let pa = a.announce(now).expect("announce a");
+        let pb = b.announce(now).expect("announce b");
+        deliver(&a, &b, &pa, now, &mut Vec::new());
+        deliver(&b, &a, &pb, now, &mut Vec::new());
+
+        // Flow-C responses are bare resources (no attachment app message) with a page MIME.
+        let manifest_res_id = 0x0A01_0001u32;
+        let manifest_msg_id;
+        let processed = {
+            let mut engine = a.lock_engine().expect("engine a");
+            let msg_id = engine.allocate_message_id();
+            manifest_msg_id = msg_id;
+            engine
+                .send_resource(
+                    Target::Direct(bob),
+                    msg_id,
+                    manifest_res_id,
+                    ResourceKind::Attachment,
+                    PAGE_MANIFEST_MIME,
+                    PAGE_MANIFEST_ENVELOPE,
+                    2_000,
+                )
+                .expect("send manifest resource")
+        };
+        let processed = a.map_processed(processed).expect("map manifest resource");
+        let mut events = Vec::new();
+        deliver(&a, &b, &processed, 2_000, &mut events);
+        if !events.iter().any(|event| {
+            matches!(
+                event,
+                FfiEvent::ResourceReceived { mime, .. } if mime == PAGE_MANIFEST_MIME
+            )
+        }) {
+            events.extend(pump(&a, &b, 2_000, |events| {
+                events.iter().any(|event| {
+                    matches!(
+                        event,
+                        FfiEvent::ResourceReceived { mime, .. } if mime == PAGE_MANIFEST_MIME
+                    )
+                })
+            }));
+        }
+        let manifest = events
+            .iter()
+            .find_map(|event| match event {
+                FfiEvent::ResourceReceived {
+                    peer,
+                    channel,
+                    msg_id,
+                    res_id,
+                    mime,
+                    filename,
+                    data,
+                    duration_ms,
+                } if mime == PAGE_MANIFEST_MIME => Some((
+                    peer.clone(),
+                    channel.clone(),
+                    *msg_id,
+                    *res_id,
+                    filename.clone(),
+                    data.clone(),
+                    *duration_ms,
+                )),
+                _ => None,
+            })
+            .expect("manifest resource received");
+        assert_eq!(manifest.0, alice);
+        assert_eq!(manifest.1, None);
+        assert_eq!(manifest.2, i64::from(manifest_msg_id));
+        assert_eq!(manifest.3, i64::from(manifest_res_id));
+        assert_eq!(manifest.4, None);
+        assert_eq!(manifest.5.as_slice(), PAGE_MANIFEST_ENVELOPE);
+        assert_eq!(manifest.6, None);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                FfiEvent::ResourceProgress { peer, msg_id, res_id, mime, filename, .. }
+                    if peer == &alice
+                        && *msg_id == i64::from(manifest_msg_id)
+                        && *res_id == i64::from(manifest_res_id)
+                        && mime.as_deref() == Some(PAGE_MANIFEST_MIME)
+                        && filename.is_none()
+            )),
+            "incoming page progress must carry mime and msg_id: {events:?}"
+        );
+        let info = crate::pages::openmesh_page_manifest_verify(
+            crate::pages::FfiManifestInput::Envelope {
+                bytes: manifest.5.clone(),
+            },
+            PAGE_SITE_KEY.into(),
+        )
+        .expect("verify manifest received over flow C");
+        assert_eq!(info.site_key_hex, PAGE_SITE_KEY);
+
+        let block_res_id = 0x0A01_0002u32;
+        let block_msg_id;
+        let processed = {
+            let mut engine = a.lock_engine().expect("engine a");
+            let msg_id = engine.allocate_message_id();
+            block_msg_id = msg_id;
+            engine
+                .send_resource(
+                    Target::Direct(bob),
+                    msg_id,
+                    block_res_id,
+                    ResourceKind::Attachment,
+                    PAGE_BLOCK_MIME,
+                    PAGE_INDEX_BYTES,
+                    3_000,
+                )
+                .expect("send block resource")
+        };
+        let processed = a.map_processed(processed).expect("map block resource");
+        events.clear();
+        deliver(&a, &b, &processed, 3_000, &mut events);
+        if !events.iter().any(|event| {
+            matches!(
+                event,
+                FfiEvent::ResourceReceived { mime, .. } if mime == PAGE_BLOCK_MIME
+            )
+        }) {
+            events.extend(pump(&a, &b, 3_000, |events| {
+                events.iter().any(|event| {
+                    matches!(
+                        event,
+                        FfiEvent::ResourceReceived { mime, .. } if mime == PAGE_BLOCK_MIME
+                    )
+                })
+            }));
+        }
+        let block = events
+            .iter()
+            .find_map(|event| match event {
+                FfiEvent::ResourceReceived {
+                    peer,
+                    msg_id,
+                    res_id,
+                    mime,
+                    filename,
+                    data,
+                    ..
+                } if mime == PAGE_BLOCK_MIME => Some((
+                    peer.clone(),
+                    *msg_id,
+                    *res_id,
+                    filename.clone(),
+                    data.clone(),
+                )),
+                _ => None,
+            })
+            .expect("page block resource received");
+        assert_eq!(block.0, alice);
+        assert_eq!(block.1, i64::from(block_msg_id));
+        assert_eq!(block.2, i64::from(block_res_id));
+        assert_eq!(block.3, None);
+        assert_eq!(block.4.as_slice(), PAGE_INDEX_BYTES);
+        assert_eq!(
+            crate::pages::openmesh_page_block_id_hex(block.4.clone()),
+            PAGE_INDEX_BLOCK
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                FfiEvent::ResourceProgress { peer, msg_id, res_id, mime, .. }
+                    if peer == &alice
+                        && *msg_id == i64::from(block_msg_id)
+                        && *res_id == i64::from(block_res_id)
+                        && mime.as_deref() == Some(PAGE_BLOCK_MIME)
+            )),
+            "page block progress must carry its mime: {events:?}"
+        );
+        let verification = crate::pages::openmesh_page_verify(
+            crate::pages::FfiManifestInput::Envelope {
+                bytes: PAGE_MANIFEST_ENVELOPE.to_vec(),
+            },
+            PAGE_SITE_KEY.into(),
+            "index".into(),
+            block.4.clone(),
+        )
+        .expect("verify page block received over flow C");
+        assert_eq!(verification.page.block_id_hex, PAGE_INDEX_BLOCK);
     }
 
     #[test]

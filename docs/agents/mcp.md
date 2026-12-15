@@ -274,7 +274,7 @@ token in `args` (visible in process lists); use `OPENMESH_TOKEN_FILE` or the cli
 ## 4. Tool catalog
 
 The table is the contract (AI-NATIVE.md §1.1) and matches `tools/list` (v0.8 adds the OpenWeb page
-tools; v0.9 adds the read-only mirror status tool and its confirm-gated refresh). All read tools are always available; write tools are hidden and rejected when
+tools; v0.9 adds the read-only site-catalog and mirror status tools and the confirm-gated mirror refresh). All read tools are always available; write tools are hidden and rejected when
 `OPENMESH_MCP_READ_ONLY=1`. ⚠ marks destructive tools that require `"confirm": true` in their
 arguments.
 
@@ -296,6 +296,7 @@ arguments.
 | `openmesh_activity` | `limit?` | recent write actions with source (`user` / `agent:<name>`) |
 | `openmesh_help` | `topic?`, `audience?` | help index, or one topic's markdown from `content/help` |
 | `openmesh_pages_get` | `site`, `path?` | cached OpenWeb site metadata, page list and diagnostics plus one page as a compact text outline (data only; blocked links stay inert) |
+| `openmesh_pages_catalog` | `fresh?`, `limit?` (1–200) | Public Mesh site-catalog hints with an explicit `verified: false` / unverified-hint marker; never authority — open a site to verify its signed manifest |
 | `openmesh_pages_cache` | — | page-store bytes/sites/blocks/quotas/evictions and the private session cache |
 | `openmesh_pages_mirror` | — | mirror policy summary, operator, mirror site key, allowlist and per-entry refresh metadata (no page text or source bodies) |
 
@@ -367,7 +368,7 @@ For "look, don't touch" assistants (dashboards, triage, remote hands), launch wi
 "env": { "OPENMESH_MCP_READ_ONLY": "1", "OPENMESH_AGENT_NAME": "triage" }
 ```
 
-* `tools/list` contains only the 16 read tools.
+* `tools/list` contains only the 17 read tools.
 * Any write `tools/call` is refused before it reaches the bridge.
 * The web panel's Agents page shows the read-only state and the activity log; a "connected agent"
   badge appears after the first agent write (read-only agents do not appear as writers).

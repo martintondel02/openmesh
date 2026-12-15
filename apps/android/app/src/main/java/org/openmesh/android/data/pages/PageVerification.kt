@@ -1,5 +1,9 @@
 package org.openmesh.android.data.pages
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.openmesh.android.util.Hex
 import uniffi.openmesh_ffi.FfiManifestInput
 import uniffi.openmesh_ffi.FfiPageBlockBytes
 import uniffi.openmesh_ffi.PageVerifyException
@@ -52,6 +56,27 @@ data class VerifiedManifestAsset(
     val size: Int,
 )
 
+/** One page's signed mirror provenance (pages-mirroring.md §5.1). */
+data class VerifiedMirrorPage(
+    val path: String,
+    val sourceUrl: String,
+)
+
+/**
+ * Signed mirror provenance from a verified manifest's additive `mirror` key (ADR-0019).
+ *
+ * The FFI `FfiManifestInfo` did not expose this field when this Android slice was written; the
+ * envelope is already signature-verified by the Rust core before these fields are read from it,
+ * so this is presentation of signed data, not a second verification path.
+ */
+data class VerifiedMirrorInfo(
+    val operator: String,
+    val sanitizer: String,
+    val pages: List<VerifiedMirrorPage>,
+) {
+    fun sourceUrl(path: String): String? = pages.firstOrNull { it.path == path }?.sourceUrl
+}
+
 /** Verified site-manifest metadata (signature, site key, version and page list). */
 data class VerifiedManifestInfo(
     val v: Int,
@@ -64,6 +89,8 @@ data class VerifiedManifestInfo(
     val bodySha256Hex: String,
     val envelopeSha256Hex: String,
     val envelopeSize: Int,
+    /** Signed mirror provenance, or null for an authored site (ADR-0019). */
+    val mirror: VerifiedMirrorInfo? = null,
 )
 
 /** Reader-validated summary of one OMPage document. */
@@ -184,7 +211,9 @@ class FfiPageVerifier : PageVerifier {
             FfiManifestInput.Envelope(manifestEnvelope),
             siteKeyHex,
         )
-        ManifestVerifyOutcome.Verified(mapManifest(info))
+        ManifestVerifyOutcome.Verified(
+            mapManifest(info).copy(mirror = parseMirror(manifestEnvelope)),
+        )
     } catch (error: PageVerifyException) {
         mapManifestFailure(error)
     } catch (error: LinkageError) {
@@ -207,7 +236,8 @@ class FfiPageVerifier : PageVerifier {
         )
         PageVerifyOutcome.Verified(
             PageVerification(
-                manifest = mapManifest(result.manifest),
+                manifest = mapManifest(result.manifest)
+                    .copy(mirror = parseMirror(manifestEnvelope)),
                 page = mapVerifiedPage(result.page),
             ),
         )
@@ -234,7 +264,8 @@ class FfiPageVerifier : PageVerifier {
             blocks.map { FfiPageBlockBytes(path = it.path, bytes = it.bytes) },
         )
         SiteVerifyOutcome.Verified(
-            manifest = mapManifest(result.manifest),
+            manifest = mapManifest(result.manifest)
+                .copy(mirror = parseMirror(manifestEnvelope)),
             pages = result.pages.map(::mapVerifiedPage),
             missingPaths = result.missingPaths,
             complete = result.complete,
@@ -275,6 +306,40 @@ class FfiPageVerifier : PageVerifier {
     private fun linkageDetail(error: LinkageError): String =
         "The Rust page verifier is not linked in this build. Run " +
             "apps/android/scripts/build-ffi.sh and rebuild the app. (${error.message.orEmpty()})"
+
+    /**
+     * Read the additive `mirror` map from an envelope the Rust core already verified.
+     *
+     * Any shape problem yields null instead of an exception: the page itself is still verified,
+     * and a manifest with malformed mirror provenance is rejected by the core before reaching
+     * here. The byte-string fields become hex through [PageCbor], so the body is decoded back.
+     */
+    private fun parseMirror(envelope: ByteArray): VerifiedMirrorInfo? = runCatching {
+        val envelopeObject = PageCbor.decode(envelope) as? JsonObject ?: return@runCatching null
+        val bodyHex = (envelopeObject["body"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content ?: return@runCatching null
+        val bodyBytes = Hex.decodeOrNull(bodyHex) ?: return@runCatching null
+        val body = PageCbor.decode(bodyBytes) as? JsonObject ?: return@runCatching null
+        val mirror = body["mirror"] as? JsonObject ?: return@runCatching null
+        val operator = (mirror["operator"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content ?: return@runCatching null
+        val sanitizer = (mirror["sanitizer"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content ?: return@runCatching null
+        val rawPages = mirror["pages"] as? JsonArray ?: return@runCatching null
+        val pages = rawPages.mapNotNull { element ->
+            val page = element as? JsonObject ?: return@mapNotNull null
+            val path = (page["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return@mapNotNull null
+            val source = (page["source_url"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return@mapNotNull null
+            if (!PageTextSafety.isSafe(path) || !PageTextSafety.isSafe(source)) {
+                return@mapNotNull null
+            }
+            VerifiedMirrorPage(path = path, sourceUrl = source)
+        }
+        if (pages.size != rawPages.size) return@runCatching null
+        VerifiedMirrorInfo(operator = operator, sanitizer = sanitizer, pages = pages)
+    }.getOrNull()
 
     private fun mapManifest(info: uniffi.openmesh_ffi.FfiManifestInfo): VerifiedManifestInfo =
         VerifiedManifestInfo(

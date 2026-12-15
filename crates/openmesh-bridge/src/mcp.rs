@@ -487,6 +487,27 @@ fn tool_catalog() -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "openmesh_pages_catalog",
+            description: "Read the bridge's Public Mesh site-catalog hints (title, version, page/byte counts, freshness). Every entry is an unsigned, unverified hint — never provenance or authority; open a site through openmesh_pages_get to verify its signed manifest.",
+            write: false,
+            confirm: false,
+            input_schema: schema(
+                json!({
+                    "fresh": {
+                        "type": "boolean",
+                        "description": "only return fresh (unexpired) hints"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "maximum number of hints to return (default 50)"
+                    }
+                }),
+                &[],
+            ),
+        },
+        ToolDef {
             name: "openmesh_pages_cache",
             description: "OpenWeb page-store cache accounting: bytes, sites, blocks, quotas, LRU evictions and the private session cache.",
             write: false,
@@ -1437,6 +1458,101 @@ impl McpServer {
                         }
                     }),
                 ))
+            }
+            "openmesh_pages_catalog" => {
+                let fresh = match args.get("fresh") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => {
+                        return Err(ToolError::new(
+                            "bad_request",
+                            "fresh must be a boolean",
+                            "pages",
+                        ));
+                    }
+                };
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let Some(limit) = value.as_u64() else {
+                            return Err(ToolError::new(
+                                "bad_request",
+                                "limit must be an integer between 1 and 200",
+                                "pages",
+                            ));
+                        };
+                        if !(1..=200).contains(&limit) {
+                            return Err(ToolError::new(
+                                "bad_request",
+                                "limit must be an integer between 1 and 200",
+                                "pages",
+                            ));
+                        }
+                        Some(limit)
+                    }
+                };
+                let mut query = Vec::new();
+                if fresh {
+                    query.push("fresh=1".to_string());
+                }
+                if let Some(limit) = limit {
+                    query.push(format!("limit={limit}"));
+                }
+                let path = if query.is_empty() {
+                    "/api/pages/catalog".to_string()
+                } else {
+                    format!("/api/pages/catalog?{}", query.join("&"))
+                };
+                let payload = self.get(&path).await?;
+                let entries = payload
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut marked = Vec::with_capacity(entries.len());
+                for mut entry in entries {
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert("verified".into(), json!(false));
+                        object.insert("unverified_hint".into(), json!(true));
+                    }
+                    marked.push(entry);
+                }
+                let count = marked.len();
+                let mut text = format!(
+                    "Public site catalog: {count} unverified hint(s) — verified: false, not authority. These are unsigned Public Mesh catalog claims; open a site with openmesh_pages_get to verify its signed manifest.\n"
+                );
+                if count == 0 {
+                    text.push_str("No catalog hints are stored on this bridge.\n");
+                }
+                for entry in &marked {
+                    text.push_str(&format!(
+                        "\n- site {} v{} \"{}\": {} page(s), {} bytes, fresh={}, source={}",
+                        entry.get("site_key").and_then(Value::as_str).unwrap_or("?"),
+                        entry.get("version").and_then(Value::as_u64).unwrap_or(0),
+                        entry
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(untitled)"),
+                        entry.get("pages").and_then(Value::as_u64).unwrap_or(0),
+                        entry.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                        entry.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+                        entry
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown"),
+                    ));
+                }
+                let structured = json!({
+                    "verified": false,
+                    "unverified_hint": true,
+                    "authority": "none",
+                    "notice": "Catalog entries are unsigned Public Mesh hints. Titles, versions, counts and freshness are publisher claims and never provenance; open a site to verify its signed manifest.",
+                    "updated_ms": payload.get("updated_ms").cloned().unwrap_or(json!(0)),
+                    "fresh_only": fresh,
+                    "limit": limit,
+                    "entries": marked,
+                });
+                Ok(ToolOutcome::new(text, structured))
             }
             "openmesh_pages_cache" => {
                 let report = self.get("/api/pages/cache").await?;
@@ -2545,6 +2661,7 @@ mod tests {
             "openmesh_activity",
             "openmesh_help",
             "openmesh_pages_get",
+            "openmesh_pages_catalog",
             "openmesh_pages_cache",
             "openmesh_pages_mirror",
             "openmesh_pages_mirror_refresh",

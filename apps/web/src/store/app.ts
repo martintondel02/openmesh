@@ -43,11 +43,17 @@ import { BackboneRestClient } from '../lib/backbone-api';
 import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, mergeBackboneConfig, normalizeBackboneConfig, normalizeBackboneSetup } from '../lib/backbone';
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
-import type { BridgePagesCacheReport, PageCatalogHint, PageDocument, PageFailure, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import type { BridgePagesCacheReport, PageCatalogHint, PageDocument, PageFailure, PageFetchProgress, PageFetchTarget, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
 import type { MirrorStatus } from '../types/mirror';
 import { PagesCache } from '../lib/pages/cache';
 import { PagesImageCache } from '../lib/pages/images';
-import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent, parsePageCatalogEvent } from '../lib/pages/api';
+import {
+  PagesRestClient,
+  normalizePageSiteEvent,
+  parsePageCacheEvent,
+  parsePageCatalogEvent,
+  parsePageFetchProgressEvent,
+} from '../lib/pages/api';
 import { MirrorRestClient, failureFromMirrorError } from '../lib/pages/mirror';
 import {
   CATALOG_BLOCKED_STORAGE_KEY,
@@ -61,8 +67,8 @@ import {
 } from '../lib/pages/catalog';
 import { DemoPagesSource } from '../lib/pages/demo';
 import { PagesRepository, pageAddress } from '../lib/pages/repository';
-import { formatOmAddress } from '../lib/pages/address';
-import { offlineFailure, removedPageFailure } from '../lib/pages/failures';
+import { formatOmAddress, parseOmAddress } from '../lib/pages/address';
+import { fetchFailureFromEventCode, offlineFailure, removedPageFailure } from '../lib/pages/failures';
 import { siteUpdateState } from '../lib/pages/versions';
 import { type UiMode, DEFAULT_UI_MODE, loadUiMode, persistUiMode, resolveUiModeOverride } from '../lib/mode';
 import {
@@ -450,6 +456,12 @@ export interface AppState {
   pagesActiveAddress: string | null;
   pagesPageLoading: boolean;
   pagesPageFailure: PageFailure | null;
+  /** Explicit user-initiated flow-C pull progress (never started automatically). */
+  pagesFetch: PageFetchProgress | null;
+  /** Site/page target a "Fetch over radio" action would request. */
+  pagesFetchTarget: PageFetchTarget | null;
+  /** `om://` address awaiting the Pages "Open this mesh site?" confirmation. */
+  pagesConfirmAddress: string | null;
   /** v0.9 version state per site (update available / rollback / equivocation / tamper). */
   pagesUpdates: Record<string, PageSiteUpdate>;
   pagesCache: PagesCacheReport;
@@ -552,6 +564,11 @@ export interface AppState {
   openPages: (address?: string | null, focusAddress?: boolean) => void;
   openPageAddress: (input: string) => Promise<void>;
   openPageAt: (site: string, path: string) => Promise<void>;
+  /** Ask the Pages screen to confirm then open a mesh address (message links). */
+  requestConfirmOpenPage: (address: string) => void;
+  clearConfirmOpenPage: () => void;
+  /** Explicit flow-C pull for the missing site/page target, using a chosen peer. */
+  startPageFetch: (site: string, path: string | null, peer: string) => Promise<void>;
   loadPageImage: (site: string, block: string) => Promise<PageLoadedImage>;
   loadPagesSites: () => Promise<void>;
   refreshPagesPage: () => Promise<void>;
@@ -759,6 +776,8 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
       pagesActiveProvenance: result.provenance,
       pagesActiveAddress: pageAddress(site.site, result.page.path),
       pagesSites: next,
+      pagesFetch: null,
+      pagesFetchTarget: null,
       ...(result.update ? { pagesUpdates: { ...get().pagesUpdates, [site.site]: result.update } } : {}),
       pagesCache: cache.report(),
     });
@@ -781,6 +800,8 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
       pagesActiveDocument: cached.document,
       pagesActiveProvenance: cached.provenance,
       pagesActiveAddress: pageAddress(cached.site.site, cached.page.path),
+      pagesFetch: null,
+      pagesFetchTarget: result.fetchTarget ?? null,
       ...(failureState ? { pagesUpdates: { ...get().pagesUpdates, [cached.site.site]: failureState } } : {}),
       pagesCache: cache.report(),
     });
@@ -798,6 +819,8 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
     pagesActivePage: null,
     pagesActiveDocument: null,
     pagesActiveProvenance: null,
+    pagesFetch: null,
+    pagesFetchTarget: result.fetchTarget ?? null,
     ...(failureState && activeSite ? { pagesUpdates: { ...get().pagesUpdates, [activeSite.site]: failureState } } : {}),
     pagesCache: cache.report(),
   });
@@ -1152,6 +1175,9 @@ export const useAppStore = create<AppState>()((set, get) => ({
   pagesActiveAddress: null,
   pagesPageLoading: false,
   pagesPageFailure: null,
+  pagesFetch: null,
+  pagesFetchTarget: null,
+  pagesConfirmAddress: null,
   pagesUpdates: {},
   pagesCache: pagesCache().report(),
   pagesBridgeCache: null,
@@ -1363,7 +1389,11 @@ export const useAppStore = create<AppState>()((set, get) => ({
   /* -------------------- navigation -------------------- */
 
   setScreen: (screen) => {
-    set({ screen, ...(screen === 'help' ? {} : { helpAnchor: null }) });
+    set({
+      screen,
+      ...(screen === 'help' ? {} : { helpAnchor: null }),
+      ...(screen === 'pages' ? {} : { pagesConfirmAddress: null }),
+    });
     const state = get();
     syncScreenUrl(screen, state.helpSlug, state.helpAnchor);
   },
@@ -1382,10 +1412,18 @@ export const useAppStore = create<AppState>()((set, get) => ({
   openPages: (address = null, focusAddress = false) => {
     const target = address?.trim() || null;
     if (get().screen !== 'pages') {
-      set({ screen: 'pages', helpAnchor: null, pagesFocusAddress: focusAddress && !target });
+      set({
+        screen: 'pages',
+        helpAnchor: null,
+        pagesFocusAddress: focusAddress && !target,
+        pagesConfirmAddress: null,
+      });
       syncScreenUrl('pages');
     } else {
-      set({ pagesFocusAddress: focusAddress && !target });
+      set({
+        pagesFocusAddress: focusAddress && !target,
+        ...(target ? { pagesConfirmAddress: null } : {}),
+      });
     }
     if (target) void get().openPageAddress(target);
   },
@@ -1402,6 +1440,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       pagesPageFailure: null,
       pagesFocusAddress: false,
       pagesActiveAddress: trimmed,
+      pagesConfirmAddress: null,
     });
     try {
       const result = await pagesRepository(get().settings, get().mode).openPageAddress(trimmed);
@@ -1426,6 +1465,7 @@ export const useAppStore = create<AppState>()((set, get) => ({
       pagesPageFailure: null,
       pagesFocusAddress: false,
       pagesActiveAddress: formatOmAddress(site, path),
+      pagesConfirmAddress: null,
     });
     try {
       const result = await pagesRepository(get().settings, get().mode).openPageAt(site, path);
@@ -1435,6 +1475,135 @@ export const useAppStore = create<AppState>()((set, get) => ({
         pagesPageLoading: false,
         pagesPageFailure: offlineFailure(errorMessage(error)),
         pagesCache: cache.report(),
+      });
+    }
+  },
+
+  requestConfirmOpenPage: (address) => {
+    const trimmed = address.trim();
+    const parsed = parseOmAddress(trimmed);
+    if (!parsed.ok) {
+      // Still route to Pages; `openPageAddress` shows the address error without fetching.
+      set({
+        screen: 'pages',
+        helpAnchor: null,
+        pagesConfirmAddress: null,
+        pagesFetch: null,
+        pagesFocusAddress: false,
+      });
+      syncScreenUrl('pages');
+      void get().openPageAddress(trimmed);
+      return;
+    }
+    set({
+      screen: 'pages',
+      helpAnchor: null,
+      pagesConfirmAddress: parsed.address.raw,
+      pagesFetch: null,
+      pagesFocusAddress: false,
+    });
+    syncScreenUrl('pages');
+  },
+
+  clearConfirmOpenPage: () => set({ pagesConfirmAddress: null }),
+
+  startPageFetch: async (site, path, peer) => {
+    const state = get();
+    const targetSite = site.trim().toLowerCase();
+    const targetPeer = peer.trim().toLowerCase();
+    const startedAt = Date.now();
+    if (state.mode === 'demo') return;
+    if (state.connection !== 'connected') {
+      set({
+        pagesFetch: {
+          site: targetSite,
+          path,
+          peer: targetPeer,
+          stage: 'failed',
+          errorCode: null,
+          failure: {
+            kind: 'offline',
+            title: 'Connect the bridge to fetch over radio',
+            message:
+              'A radio fetch needs a running bridge. Saved pages still open offline; reconnect and try again.',
+            helpTopic: 'troubleshooting',
+            retryable: true,
+          },
+          updatedMs: startedAt,
+        },
+      });
+      return;
+    }
+    set({
+      pagesFetch: {
+        site: targetSite,
+        path,
+        peer: targetPeer,
+        stage: 'requesting',
+        errorCode: null,
+        failure: null,
+        updatedMs: startedAt,
+      },
+    });
+    try {
+      const result = await pagesRepository(state.settings, state.mode).fetchOverRadio(targetSite, path, targetPeer);
+      const current = get().pagesFetch;
+      if (!current || current.site !== targetSite || current.peer !== targetPeer) return;
+      if (current.stage === 'verified' || current.stage === 'failed') return;
+      if (!result.ok) {
+        set({
+          pagesFetch: {
+            site: targetSite,
+            path,
+            peer: targetPeer,
+            stage: 'failed',
+            errorCode: null,
+            failure: result.failure,
+            updatedMs: Date.now(),
+          },
+        });
+        return;
+      }
+      if (result.request.cached) {
+        set({
+          pagesFetch: {
+            site: targetSite,
+            path,
+            peer: targetPeer,
+            stage: 'verified',
+            errorCode: null,
+            failure: null,
+            updatedMs: Date.now(),
+          },
+        });
+        if (path) void get().openPageAt(targetSite, path);
+        else void get().openPageAddress(formatOmAddress(targetSite));
+        return;
+      }
+      set({
+        pagesFetch: {
+          site: targetSite,
+          path: result.request.path ?? path,
+          peer: targetPeer,
+          stage: 'fetching',
+          errorCode: null,
+          failure: null,
+          updatedMs: Date.now(),
+        },
+      });
+    } catch (error) {
+      const current = get().pagesFetch;
+      if (!current || current.site !== targetSite || current.peer !== targetPeer) return;
+      set({
+        pagesFetch: {
+          site: targetSite,
+          path,
+          peer: targetPeer,
+          stage: 'failed',
+          errorCode: null,
+          failure: offlineFailure(errorMessage(error)),
+          updatedMs: Date.now(),
+        },
       });
     }
   },
@@ -3583,6 +3752,29 @@ export const useAppStore = create<AppState>()((set, get) => ({
         } else if (update.failure && previous?.status !== update.status) {
           get().pushToast({ kind: 'warn', title: update.failure.title, message: update.failure.message });
         }
+
+        // A user-initiated flow-C site-manifest pull completes with `page_site`; reload
+        // the address so the verified site (pages/index) is shown. Page pulls wait for
+        // the final block `page_fetch_progress` verified event.
+        const activeFetch = get().pagesFetch;
+        if (
+          activeFetch &&
+          activeFetch.site === detail.site &&
+          activeFetch.path === null &&
+          activeFetch.stage !== 'verified' &&
+          activeFetch.stage !== 'failed'
+        ) {
+          set({
+            pagesFetch: {
+              ...activeFetch,
+              stage: 'verified',
+              errorCode: null,
+              failure: null,
+              updatedMs: Date.now(),
+            },
+          });
+          void get().openPageAddress(formatOmAddress(detail.site));
+        }
         break;
       }
       case 'page_cache': {
@@ -3604,9 +3796,68 @@ export const useAppStore = create<AppState>()((set, get) => ({
         });
         break;
       }
-      case 'page_fetch_progress':
-        // Flow-C progress is currently diagnostics-only; known and safely ignored (§3.16).
+      case 'page_fetch_progress': {
+        const progress = parsePageFetchProgressEvent(event.data);
+        if (!progress) break;
+        const active = state.pagesFetch;
+        if (!active || active.site !== progress.site || active.peer !== progress.peer) break;
+        if (active.stage === 'verified' || active.stage === 'failed') break;
+        const now = Date.now();
+        if (progress.stage === 'requested') {
+          set({
+            pagesFetch: {
+              ...active,
+              stage: 'fetching',
+              path: progress.path ?? active.path,
+              errorCode: null,
+              failure: null,
+              updatedMs: now,
+            },
+          });
+          break;
+        }
+        if (progress.stage === 'verified') {
+          // A manifest-only verification precedes the requested page block. For a page
+          // pull keep waiting until the verified event names the page block/path.
+          const final = active.path === null || progress.path !== null;
+          if (!final) {
+            set({
+              pagesFetch: {
+                ...active,
+                stage: 'fetching',
+                errorCode: null,
+                failure: null,
+                updatedMs: now,
+              },
+            });
+            break;
+          }
+          const targetPath = progress.path ?? active.path;
+          const next: PageFetchProgress = {
+            ...active,
+            stage: 'verified',
+            path: targetPath,
+            errorCode: null,
+            failure: null,
+            updatedMs: now,
+          };
+          set({ pagesFetch: next });
+          if (targetPath) void get().openPageAt(progress.site, targetPath);
+          else void get().openPageAddress(formatOmAddress(progress.site));
+          break;
+        }
+        set({
+          pagesFetch: {
+            ...active,
+            stage: 'failed',
+            path: progress.path ?? active.path,
+            errorCode: progress.error,
+            failure: fetchFailureFromEventCode(progress.error),
+            updatedMs: now,
+          },
+        });
         break;
+      }
       case 'backbone_status': {
         const data = event.data as BackboneStatusEvent;
         // The bridge may piggyback the redacted config on responses (get_backbone,

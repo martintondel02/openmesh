@@ -248,7 +248,7 @@ async fn initialize_tools_list_session_and_read_tool() {
     assert_eq!(list.status, 200);
     assert_eq!(list.session_id(), Some(session.as_str()));
     let tools = list.json()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 32, "full MCP tool catalog stays visible");
+    assert_eq!(tools.len(), 33, "full MCP tool catalog stays visible");
     assert!(tools.iter().any(|tool| tool["name"] == "openmesh_status"));
 
     let status = post(

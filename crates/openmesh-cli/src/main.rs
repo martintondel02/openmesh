@@ -335,6 +335,20 @@ enum PagesCommand {
         /// om://<site-key>/<page-path> (bare om://<site-key> opens the index page).
         address: String,
     },
+    /// Pull one om:// address over the mesh (flow C) through the bridge, then render it.
+    ///
+    /// Sends an explicit `?fetch=1&peer=<node-id>` request and waits (up to 25 seconds)
+    /// for the bridge to cache the verified manifest and page, polling with plain GET
+    /// requests. A bare om://<site-key> fetches the manifest first, then the manifest's
+    /// index page. The peer must be a known node (announce or contact); the bridge API
+    /// token is never printed and no page bytes are written by this command.
+    Fetch {
+        /// om://<site-key>/<page-path> (bare om://<site-key> fetches the index page).
+        address: String,
+        /// Known peer node id (16 hex characters) to ask for the page.
+        #[arg(long, value_name = "NODE_ID")]
+        peer: String,
+    },
     /// List sites in the bridge page store.
     Sites,
     /// Show page-cache statistics, or clear the cache with confirmation.
@@ -2586,6 +2600,7 @@ async fn pages_command(cli: &Cli, command: &PagesCommand) -> Result<u8> {
         },
         PagesCommand::Publish { bundle, yes } => pages_publish(cli, bundle, *yes).await,
         PagesCommand::Browse { address } => pages_browse(cli, address).await,
+        PagesCommand::Fetch { address, peer } => pages_fetch(cli, address, peer).await,
         PagesCommand::Sites => pages_sites(cli).await,
         PagesCommand::Cache { command } => match command {
             None => pages_cache_stats(cli).await,
@@ -5517,6 +5532,160 @@ fn redact_secret(text: &str, secret: &str) -> String {
     }
 }
 
+/// How long `pages fetch` waits for the peer to answer (mirrors the bridge's 20 s
+/// flow-C timeout plus margin for the block chain).
+const PAGES_FETCH_WAIT: Duration = Duration::from_secs(25);
+const PAGES_FETCH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Trigger an explicit flow-C pull and poll until the bridge serves the cached copy.
+///
+/// `trigger_path` carries `?fetch=1&peer=<16hex>`; `poll_path` is the same resource
+/// without `fetch`. Only `202` starts polling; an already-cached `200` returns at once.
+async fn pages_fetch_wait(
+    base: &str,
+    token: &str,
+    trigger_path: &str,
+    poll_path: &str,
+    what: &str,
+) -> Result<HttpResponse> {
+    let headers = [("X-OpenMesh-Client", "cli")];
+    let response = http_request("GET", base, trigger_path, token, None, &headers, &[])
+        .await
+        .with_context(|| format!("cannot ask the bridge to fetch {what} at {base}"))?;
+    match response.status {
+        200..=299 => {
+            if response.status != 202 {
+                return Ok(response);
+            }
+        }
+        401 => bail!(
+            "authentication failed while fetching {what} (401); check --token/--token-file \
+             or OPENMESH_TOKEN. The token is never printed."
+        ),
+        404 | 405 => bail!(
+            "this bridge has no OpenWeb page fetch route for {what} (HTTP {}); update the \
+             bridge to a version with flow-C pulls",
+            response.status
+        ),
+        409 => {
+            let detail = redact_secret(&bridge_error_detail(&response), token);
+            bail!(
+                "the bridge could not start the fetch for {what} because another radio \
+                 request is in progress (HTTP 409): {detail}\nWait for it to finish, then \
+                 retry; nothing was changed."
+            );
+        }
+        429 => bail!(
+            "too many outstanding page fetches; wait for the current request for {what} \
+             to finish, then retry"
+        ),
+        503 => {
+            let detail = redact_secret(&bridge_error_detail(&response), token);
+            bail!(
+                "the bridge engine is not running or the radio is unavailable while fetching \
+                 {what} (HTTP 503): {detail}"
+            );
+        }
+        400 => {
+            let detail = redact_secret(&bridge_error_detail(&response), token);
+            bail!("the bridge rejected the fetch request for {what}: {detail}");
+        }
+        status => {
+            let detail = redact_secret(&bridge_error_detail(&response), token);
+            bail!("bridge could not start the fetch for {what} (HTTP {status}): {detail}");
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + PAGES_FETCH_WAIT;
+    loop {
+        let poll = http_request("GET", base, poll_path, token, None, &headers, &[]).await?;
+        match poll.status {
+            200 => return Ok(poll),
+            202 | 404 => {}
+            401 => bail!(
+                "authentication failed while waiting for {what} (401); check the bridge token"
+            ),
+            status => {
+                let detail = redact_secret(&bridge_error_detail(&poll), token);
+                bail!(
+                    "bridge returned HTTP {status} while waiting for {what}: {detail}\n\
+                     The page was not fetched; try again or use another known peer."
+                );
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "timed out after {} seconds waiting for the peer to send {what}; check that \
+                 the peer is online and has it, then retry. No page bytes were written.",
+                PAGES_FETCH_WAIT.as_secs()
+            );
+        }
+        tokio::time::sleep(PAGES_FETCH_POLL_INTERVAL).await;
+    }
+}
+
+async fn pages_fetch(cli: &Cli, address: &str, peer: &str) -> Result<u8> {
+    let address = PageAddress::parse(address).with_context(|| {
+        format!(
+            "'{address}' is not a canonical mesh address; use om://<64-hex-site-key>/<page-path>"
+        )
+    })?;
+    let peer = openmesh_core::NodeId::from_hex(peer)
+        .with_context(|| format!("'{peer}' is not a node id (16 hex characters)"))?;
+    let peer_hex = peer.to_hex();
+    let token = resolve_token(cli)?;
+    let base = api_base(cli);
+    let site_hex = address.site.to_hex();
+
+    let page_path = match &address.path {
+        Some(path) => path.clone(),
+        None => {
+            // Flow C for a site fetches the signed manifest; read its index for the page pull.
+            let trigger = format!("/api/pages/sites/{site_hex}?fetch=1&peer={peer_hex}");
+            let poll = format!("/api/pages/sites/{site_hex}");
+            let response = pages_fetch_wait(
+                &base,
+                &token,
+                &trigger,
+                &poll,
+                &format!("site {}", address.site.short_hex()),
+            )
+            .await?;
+            let metadata: Value = serde_json::from_slice(&response.body)
+                .context("bridge site response is not valid JSON")?;
+            let site_object = metadata
+                .get("site")
+                .filter(|value| value.is_object())
+                .unwrap_or(&metadata);
+            let index = site_object
+                .get("index")
+                .and_then(Value::as_str)
+                .unwrap_or("index");
+            PagePath::parse(index)
+                .with_context(|| format!("bridge reported an invalid index path '{index}'"))?
+        }
+    };
+
+    let trigger = format!(
+        "/api/pages/sites/{site_hex}/page?path={}&fetch=1&peer={peer_hex}",
+        page_path.as_str()
+    );
+    let poll = format!(
+        "/api/pages/sites/{site_hex}/page?path={}",
+        page_path.as_str()
+    );
+    pages_fetch_wait(
+        &base,
+        &token,
+        &trigger,
+        &poll,
+        &format!("page '{}'", page_path.as_str()),
+    )
+    .await?;
+
+    pages_browse(cli, &address.to_canonical()).await
+}
+
 async fn pages_browse(cli: &Cli, address: &str) -> Result<u8> {
     let address = PageAddress::parse(address).with_context(|| {
         format!(
@@ -5531,10 +5700,10 @@ async fn pages_browse(cli: &Cli, address: &str) -> Result<u8> {
         let detail = redact_secret(&bridge_error_detail(&metadata_response), &token);
         if metadata_response.status == 404 {
             bail!(
-                "site {} is not cached on this bridge. This CLI has no peer-fetch flag; \
-                 open the address from a node or web client that can fetch it explicitly, \
-                 then browse it again. Bridge said: {detail}",
-                address.site.short_hex()
+                "site {} is not cached on this bridge. Use `openmesh-cli pages fetch {} --peer <node-id>` \
+                 to ask a known node for it, then browse it again. Bridge said: {detail}",
+                address.site.short_hex(),
+                address.to_canonical()
             );
         }
         if metadata_response.status == 401 {
@@ -5576,10 +5745,11 @@ async fn pages_browse(cli: &Cli, address: &str) -> Result<u8> {
         let detail = redact_secret(&bridge_error_detail(&response), &token);
         bail!(
             "bridge could not serve page '{page_label}' for site {} (HTTP {}): {detail}\n\
-             The page may not be cached; open it from a node that has it or ask the bridge to \
-             fetch it explicitly.",
+             The page may not be cached; use `openmesh-cli pages fetch {} --peer <node-id>` \
+             to ask a known node for it explicitly.",
             address.site.short_hex(),
-            response.status
+            response.status,
+            address.to_canonical()
         );
     }
     let page = decode_page_response(&response)
@@ -10495,6 +10665,116 @@ mod tests {
             "{second}"
         );
     }
+    #[tokio::test]
+    async fn pages_fetch_triggers_flow_c_for_site_and_page_then_browses() {
+        let key = fixture_site_key();
+        let peer = "a16d63142854cef4";
+        let page = Page::new(vec![Block::Heading {
+            level: 1,
+            text: "Trail notes".into(),
+        }]);
+        let cbor = page.to_cbor().expect("cbor");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let server_key = key.clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            let metadata = serde_json::to_vec(&json!({
+                "site": server_key,
+                "version": 7,
+                "index": "home",
+                "pages": [
+                    { "path": "home", "title": "Trail notes" },
+                    { "path": "about", "title": "About" }
+                ]
+            }))
+            .expect("metadata json");
+            let queued = serde_json::to_vec(&json!({
+                "requested": true,
+                "cached": false,
+                "site": server_key,
+                "peer": peer,
+                "kind": "manifest",
+                "block": null,
+                "path": null
+            }))
+            .expect("queued json");
+            for index in 0..6 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                requests.push(read_http_request(&mut socket).await);
+                let (content_type, body): (&str, &[u8]) = match index {
+                    0 | 2 => ("application/json", queued.as_slice()),
+                    1 | 4 => ("application/json", metadata.as_slice()),
+                    _ => ("application/openmesh-page+cbor", cbor.as_slice()),
+                };
+                let status = if index == 0 || index == 2 {
+                    "202 Accepted"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.expect("head");
+                socket.write_all(body).await.expect("body");
+            }
+            sender.send(requests).expect("send requests");
+        });
+
+        let canonical = format!("om://{key}");
+        let cli = Cli::parse_from([
+            "openmesh-cli",
+            "--api",
+            &format!("http://{address}"),
+            "--token",
+            "MARKER_TOKEN",
+            "pages",
+            "fetch",
+            &canonical,
+            "--peer",
+            peer,
+        ]);
+        assert_eq!(pages_fetch(&cli, &canonical, peer).await.expect("fetch"), 0);
+        let requests = receiver.await.expect("requests");
+        server.await.expect("server");
+        let first = String::from_utf8_lossy(&requests[0]);
+        let third = String::from_utf8_lossy(&requests[2]);
+        assert!(
+            first.starts_with(&format!(
+                "GET /api/pages/sites/{key}?fetch=1&peer={peer} HTTP/1.1"
+            )),
+            "{first}"
+        );
+        assert!(
+            third.starts_with(&format!(
+                "GET /api/pages/sites/{key}/page?path=home&fetch=1&peer={peer} HTTP/1.1"
+            )),
+            "{third}"
+        );
+        assert!(
+            String::from_utf8_lossy(&requests[1])
+                .starts_with(&format!("GET /api/pages/sites/{key} HTTP/1.1")),
+            "the poll must not repeat fetch=1"
+        );
+        let fourth = String::from_utf8_lossy(&requests[3]);
+        assert!(
+            fourth.starts_with(&format!(
+                "GET /api/pages/sites/{key}/page?path=home HTTP/1.1"
+            )),
+            "the page poll must not repeat fetch=1: {fourth}"
+        );
+
+        // A malformed peer id is rejected before any request.
+        let err = pages_fetch(&cli, &canonical, "not-a-node")
+            .await
+            .expect_err("bad peer");
+        assert!(err.to_string().contains("node id"), "{err}");
+    }
+
     // --- v0.9 site catalog and authoring preview --------------------------------------------
 
     fn fixture_catalog() -> PathBuf {

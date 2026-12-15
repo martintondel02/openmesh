@@ -21,6 +21,7 @@ import type {
   PagesCacheReport,
   PagesCatalogEntry,
   PageCatalogResult,
+  PageFetchStartResult,
   PagesCatalogResult,
   PagesSource,
 } from '../../types/pages';
@@ -32,6 +33,7 @@ import { PagesApiError } from './api';
 import {
   failureFromAddressParse,
   failureFromApiError,
+  fetchFailureFromApiError,
   invalidPageFailure,
   offlineFailure,
   removedPageFailure,
@@ -164,6 +166,80 @@ export class PagesRepository {
     return this.source.clearCatalog.call(this.source);
   }
 
+  /**
+   * Start an explicit flow-C pull (`?fetch=1&peer=<16hex>`) for a missing site or page.
+   *
+   * This is only called after the user chooses a peer and presses "Fetch over radio".
+   * The bridge queue answer is metadata; page bytes and `page_fetch_progress` events
+   * arrive separately. A source without flow-C support gets an explicit unsupported
+   * result instead of an invented success.
+   */
+  async fetchOverRadio(site: string, path: string | null, peer: string): Promise<PageFetchStartResult> {
+    const normalizedSite = site.trim().toLowerCase();
+    const normalizedPeer = peer.trim().toLowerCase();
+    if (!isValidSiteKey(normalizedSite)) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'invalid-address',
+          title: 'That site key is not valid',
+          message: 'A mesh site key is the full 64 hexadecimal characters. Copy it from the site owner and try again.',
+          helpTopic: 'faq',
+          retryable: false,
+        },
+      };
+    }
+    if (path !== null && !isValidPagePath(path)) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'invalid-path',
+          title: 'That page path is not valid',
+          message:
+            'Use lowercase letters, digits, dots, underscores or hyphens, separated by single slashes (for example /about).',
+          helpTopic: 'faq',
+          retryable: false,
+        },
+      };
+    }
+    if (!/^[0-9a-f]{16}$/.test(normalizedPeer)) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'invalid-address',
+          title: 'Choose a known peer',
+          message:
+            'A radio fetch needs a known node id (16 hex characters). Wait for a node announce, open Nodes to check who was heard recently, then try again.',
+          helpTopic: 'pages',
+          retryable: true,
+        },
+      };
+    }
+    if (!this.source.fetchOverRadio) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'unsupported',
+          title: 'This bridge cannot fetch over radio',
+          message:
+            'Update the bridge to a version that includes explicit OpenWeb page pulls, then retry. Saved pages still open offline.',
+          helpTopic: 'install',
+          retryable: false,
+        },
+      };
+    }
+    try {
+      const request = await this.source.fetchOverRadio.call(this.source, normalizedSite, path, normalizedPeer);
+      return { ok: true, request };
+    } catch (error) {
+      if (error instanceof PagesApiError) {
+        return { ok: false, failure: fetchFailureFromApiError(error) };
+      }
+      if (error instanceof Error) return { ok: false, failure: offlineFailure(error.message) };
+      return { ok: false, failure: offlineFailure() };
+    }
+  }
+
   async openPageAddress(input: string): Promise<PageOpenResult> {
     const parsed = parseOmAddress(input);
     if (!parsed.ok) return { ok: false, failure: failureFromAddressParse(parsed) };
@@ -178,17 +254,24 @@ export class PagesRepository {
     try {
       detail = await this.source.getSite(site);
     } catch (error) {
-      return this.failureResult(error, {
+      const result = this.failureResult(error, {
         site,
         path: index,
         endpoint: 'site',
         siteTitle: cachedSite?.title ?? null,
       });
+      return result.ok ? result : { ...result, fetchTarget: { site, path: null } };
     }
     return this.openPageAt(site, detail.index, { preloadedSite: detail });
   }
 
   async openPageAt(site: string, path: string, options: OpenPageOptions = {}): Promise<PageOpenResult> {
+    const result = await this.openPageAtInner(site, path, options);
+    if (result.ok) return result;
+    return { ...result, fetchTarget: { site, path } };
+  }
+
+  private async openPageAtInner(site: string, path: string, options: OpenPageOptions = {}): Promise<PageOpenResult> {
     if (!isValidSiteKey(site)) {
       return {
         ok: false,

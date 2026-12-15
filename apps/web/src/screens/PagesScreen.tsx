@@ -29,7 +29,9 @@ import { PageRenderer } from '../components/pages/PageRenderer';
 import { PageProvenanceBar } from '../components/pages/PageProvenance';
 import { MirrorStatusCard } from '../components/pages/MirrorStatusCard';
 import { CatalogDiscovery } from '../components/pages/CatalogDiscovery';
+import { FetchOverRadio } from '../components/pages/FetchOverRadio';
 import { formatOmAddress, parseOmAddress, shortSiteKey } from '../lib/pages/address';
+import { fetchPeerCandidates } from '../lib/pages/fetch';
 import { reconcileMirrorProvenance, mirrorProvenanceFromStatus } from '../lib/pages/mirror';
 import { EXAMPLE_SITE_EXPLANATION, MIRRORED_COPY_EXPLANATION, VERIFICATION_EXPLANATION } from '../lib/pages/failures';
 import { DEMO_FIXTURE_TEST_KEY_NOTE, DEMO_SITE_INDEX, DEMO_SITE_KEY } from '../lib/pages/demo';
@@ -60,6 +62,11 @@ export function PagesScreen() {
   const activeAddress = useAppStore((state) => state.pagesActiveAddress);
   const pageLoading = useAppStore((state) => state.pagesPageLoading);
   const pageFailure = useAppStore((state) => state.pagesPageFailure);
+  const fetchProgress = useAppStore((state) => state.pagesFetch);
+  const fetchTarget = useAppStore((state) => state.pagesFetchTarget);
+  const confirmAddress = useAppStore((state) => state.pagesConfirmAddress);
+  const nodes = useAppStore((state) => state.nodes);
+  const ownNodeId = useAppStore((state) => state.ownNodeId);
   const cache = useAppStore((state) => state.pagesCache);
   const bridgeCache = useAppStore((state) => state.pagesBridgeCache);
   const bridgeCacheFailure = useAppStore((state) => state.pagesBridgeCacheFailure);
@@ -87,6 +94,9 @@ export function PagesScreen() {
   const loadPagesMirror = useAppStore((state) => state.loadPagesMirror);
   const refreshPagesMirror = useAppStore((state) => state.refreshPagesMirror);
   const openPageAt = useAppStore((state) => state.openPageAt);
+  const startPageFetch = useAppStore((state) => state.startPageFetch);
+  const requestConfirmOpenPage = useAppStore((state) => state.requestConfirmOpenPage);
+  const clearConfirmOpenPage = useAppStore((state) => state.clearConfirmOpenPage);
   const loadPageImage = useAppStore((state) => state.loadPageImage);
   const loadPagesSites = useAppStore((state) => state.loadPagesSites);
   const checkPagesUpdate = useAppStore((state) => state.checkPagesUpdate);
@@ -101,7 +111,7 @@ export function PagesScreen() {
   const advanced = uiMode === 'advanced';
   const [asideTab, setAsideTab] = useState<'sites' | 'discover'>('discover');
   const [addressInput, setAddressInput] = useState(activeAddress ?? '');
-  const [confirmAddress, setConfirmAddress] = useState<string | null>(null);
+  const [fetchPeer, setFetchPeer] = useState<string | null>(null);
   const [siteInfoOpen, setSiteInfoOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [cacheInfoOpen, setCacheInfoOpen] = useState(false);
@@ -153,9 +163,43 @@ export function PagesScreen() {
   }, [focusAddress, consumePagesAddressFocus]);
 
   const parsedInput = useMemo(() => (addressInput.trim() ? parseOmAddress(addressInput) : null), [addressInput]);
+  const fetchPeers = useMemo(
+    () => fetchPeerCandidates(nodes, ownNodeId, Date.now()),
+    [nodes, ownNodeId],
+  );
+  useEffect(() => {
+    if (fetchPeers.length === 0) {
+      setFetchPeer(null);
+      return;
+    }
+    if (!fetchPeer || !fetchPeers.some((peer) => peer.nodeId === fetchPeer)) {
+      setFetchPeer(fetchPeers[0].nodeId);
+    }
+  }, [fetchPeer, fetchPeers]);
   const addressFailure =
     pageFailure?.kind === 'invalid-address' || pageFailure?.kind === 'invalid-path' ? pageFailure : null;
   const contentFailure = pageFailure && !addressFailure ? pageFailure : null;
+  const activeFailure = activeDocument ? pageFailure : contentFailure;
+  const showFetchPanel = Boolean(
+    mode !== 'demo' &&
+      fetchTarget &&
+      activeFailure &&
+      (activeFailure.kind === 'site-not-found' || activeFailure.kind === 'not-cached'),
+  );
+  const fetchPanel =
+    showFetchPanel && fetchTarget ? (
+      <FetchOverRadio
+        target={fetchTarget}
+        progress={fetchProgress}
+        peers={fetchPeers}
+        selectedPeer={fetchPeer}
+        bridgeConnected={connection === 'connected'}
+        onSelectPeer={setFetchPeer}
+        onFetch={() => {
+          if (fetchPeer) void startPageFetch(fetchTarget.site, fetchTarget.path, fetchPeer);
+        }}
+      />
+    ) : null;
   const activeUpdate = activeSite ? pagesUpdates[activeSite.site] ?? null : null;
   const activeUpdateAvailable = activeUpdate?.status === 'update-available';
 
@@ -655,12 +699,13 @@ export function PagesScreen() {
                   onSettings={() => setScreen('settings')}
                 />
               ) : null}
+              {fetchPanel}
 
               <PageRenderer
                 document={activeDocument}
                 advanced={advanced}
                 onOpenSameSite={(path) => void openPageAt(activeSite.site, path)}
-                onOpenMeshAddress={(address) => setConfirmAddress(address)}
+                onOpenMeshAddress={(address) => requestConfirmOpenPage(address)}
                 onOpenHelp={openHelp}
                 imageAssets={activeSite.assets}
                 profileId={config?.radio.profile}
@@ -713,6 +758,7 @@ export function PagesScreen() {
                     onHelp={() => openHelp(contentFailure.helpTopic)}
                     onSettings={() => setScreen('settings')}
                   />
+                  {fetchPanel}
                 </div>
               ) : (
                 <EmptyState
@@ -742,13 +788,13 @@ export function PagesScreen() {
       {/* om:// link confirmation (never navigates the browser document) */}
       <Modal
         open={Boolean(confirmAddress)}
-        onClose={() => setConfirmAddress(null)}
+        onClose={() => clearConfirmOpenPage()}
         title="Open this mesh site?"
         description="Links on a page never open automatically. This stays inside OpenMesh and uses radio time only if the page is not saved."
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setConfirmAddress(null)}>
+            <Button variant="ghost" onClick={() => clearConfirmOpenPage()}>
               Cancel
             </Button>
             <Button
@@ -756,7 +802,7 @@ export function PagesScreen() {
               icon={ArrowRight}
               onClick={() => {
                 const address = confirmAddress;
-                setConfirmAddress(null);
+                clearConfirmOpenPage();
                 if (address) void openPageAddress(address);
               }}
             >

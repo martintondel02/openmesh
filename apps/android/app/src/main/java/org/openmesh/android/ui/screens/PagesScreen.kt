@@ -1,5 +1,6 @@
 package org.openmesh.android.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,8 +22,10 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,6 +38,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,22 +46,30 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.openmesh.android.data.pages.AddressParseResult
+import org.openmesh.android.data.pages.CatalogHint
+import org.openmesh.android.data.pages.DEFAULT_INDEX_PATH
 import org.openmesh.android.data.pages.FixturePageResult
 import org.openmesh.android.data.pages.LoadedFixturePage
 import org.openmesh.android.data.pages.PageDecodeResult
 import org.openmesh.android.data.pages.PageFailureReason
+import org.openmesh.android.data.pages.PageFetchErrorKind
+import org.openmesh.android.data.pages.PageFetchState
 import org.openmesh.android.data.pages.PageFixtureSite
 import org.openmesh.android.data.pages.PageFixtureSource
 import org.openmesh.android.data.pages.PageLinkTarget
-import org.openmesh.android.data.pages.PageProvenance
+import org.openmesh.android.data.pages.PageView
 import org.openmesh.android.data.pages.VerifiedPageInfo
 import org.openmesh.android.data.pages.formatOmAddress
 import org.openmesh.android.data.pages.parseOmAddress
 import org.openmesh.android.data.pages.shortSiteKey
+import org.openmesh.android.data.pages.toPageView
 import org.openmesh.android.data.repository.MeshRepository
 import org.openmesh.android.ui.components.StatusPill
 import org.openmesh.android.ui.pages.PageRenderer
+import org.openmesh.android.ui.pages.PageUiState
 import org.openmesh.android.ui.theme.MeshOnSurfaceVariant
 import org.openmesh.android.ui.theme.MeshOutline
 import org.openmesh.android.ui.theme.MeshPrimary
@@ -66,12 +78,12 @@ import org.openmesh.android.ui.theme.MeshSurfaceHigh
 import org.openmesh.android.ui.theme.MeshTertiary
 
 /**
- * Minimal Pages surface for v0.9: an `om://` address bar, a natively rendered page, and a
- * provenance label. It is fed by the bundled `content/pages/fixtures/text-site` fixture through
- * [PageFixtureSource]; there is no bridge REST client in this pass (documented gap).
+ * OpenWeb pages surface (v0.9): `om://` address bar, on-device cache, flow-C mesh fetching,
+ * provenance/mirror labels and unverified Public Mesh catalog hints.
  *
- * No page action leaves the app: links are resolved in this screen's state, external schemes are
- * inert, and page text is never handed to a WebView or any other markup sink.
+ * The bundled example site keeps working offline. No page action leaves the app: external
+ * schemes stay inert, no WebView or markup sink is used, and catalog hints open only on an
+ * explicit tap (never auto-fetch).
  */
 @Composable
 fun PagesScreen(
@@ -83,136 +95,173 @@ fun PagesScreen(
     val fixtures = remember { PageFixtureSource.fromAssets(context.assets) }
     val exampleSite = remember { fixtures.loadTextSite() }
     val settings by repository.settings.collectAsState()
+    val catalogHints by repository.catalogHints.collectAsState()
+    val cacheStats by repository.pageCacheStats.collectAsState()
     val advanced = settings.uiMode == "advanced"
+    val scope = rememberCoroutineScope()
 
     var addressInput by remember {
         mutableStateOf(exampleSite?.let { formatOmAddress(it.siteKey, it.index) } ?: "")
     }
     var addressError by remember { mutableStateOf<String?>(null) }
-    var page by remember { mutableStateOf<LoadedFixturePage?>(null) }
-    var pageError by remember { mutableStateOf<String?>(null) }
-    var securityTitle by remember { mutableStateOf<String?>(null) }
-    var securityError by remember { mutableStateOf<String?>(null) }
-    var demoUnavailableAddress by remember { mutableStateOf<String?>(null) }
+    var currentPage by remember { mutableStateOf<PageView?>(null) }
+    var isExamplePage by remember { mutableStateOf(false) }
+    var fetchState by remember { mutableStateOf<PageFetchState?>(null) }
+    var fetchJob by remember { mutableStateOf<Job?>(null) }
+    var lastRequestSite by remember { mutableStateOf<String?>(null) }
+    var lastRequestPath by remember { mutableStateOf<String?>(null) }
     var pendingMeshLink by remember { mutableStateOf<PageLinkTarget.Mesh?>(null) }
+    var confirmClearCache by remember { mutableStateOf(false) }
+    var confirmClearCatalog by remember { mutableStateOf(false) }
 
-    fun showFailure(failure: PageDecodeResult.Failure) {
-        page = null
-        securityTitle = null
-        securityError = null
-        pageError = when (failure.reason) {
-            PageFailureReason.UNSUPPORTED_VERSION ->
-                "This page needs a newer version of OpenMesh (format v${failure.version ?: "?"}). " +
-                    "This app reads OMPage v1."
-            PageFailureReason.UNSAFE_TEXT ->
-                "This page contains control or bidirectional text characters, so it was not " +
-                    "rendered."
-            PageFailureReason.TOO_LARGE ->
-                "This page is too large for this app to render safely."
-            else -> failure.detail
-        }
+    LaunchedEffect(Unit) {
+        repository.refreshPageCacheStats()
     }
 
-    fun openPath(path: String) {
-        val site = exampleSite
-        if (site == null) {
-            page = null
-            pageError = "The bundled example site is missing from this build."
-            return
-        }
-        when (val result = fixtures.loadPage(site, path)) {
+    fun setFailure(kind: PageFetchErrorKind, title: String, detail: String, version: Long? = null) {
+        currentPage = null
+        isExamplePage = false
+        fetchState = PageFetchState.Failed(
+            kind = kind,
+            title = title,
+            detail = detail,
+            version = version,
+        )
+    }
+
+    fun openFixturePath(path: String, fixture: PageFixtureSite) {
+        fetchJob?.cancel()
+        fetchJob = null
+        fetchState = null
+        when (val result = fixtures.loadPage(fixture, path)) {
             is FixturePageResult.Loaded -> {
-                page = result.page
-                pageError = null
-                securityTitle = null
-                securityError = null
-                demoUnavailableAddress = null
-                addressInput = formatOmAddress(site.siteKey, path)
+                currentPage = result.page.toPageView()
+                isExamplePage = true
+                addressInput = formatOmAddress(fixture.siteKey, path)
                 addressError = null
+                lastRequestSite = fixture.siteKey
+                lastRequestPath = path
             }
             FixturePageResult.NotFound -> {
-                page = null
-                securityTitle = null
-                securityError = null
-                pageError = "The example site has no page named “$path”."
-                demoUnavailableAddress = null
-                addressInput = formatOmAddress(site.siteKey, path)
-                addressError = null
+                addressInput = formatOmAddress(fixture.siteKey, path)
+                setFailure(
+                    PageFetchErrorKind.PAGE_NOT_IN_SITE,
+                    "The example site has no page named “$path”",
+                    "The bundled example site contains these pages: " +
+                        fixture.pages.keys.joinToString(", ") + ".",
+                )
             }
-            is FixturePageResult.Tamper -> {
-                page = null
-                pageError = null
-                securityTitle = "This page's content was tampered with"
-                securityError = result.detail
-            }
-            is FixturePageResult.SiteMismatch -> {
-                page = null
-                pageError = null
-                securityTitle = "This page belongs to a different site"
-                securityError = result.detail
-            }
-            is FixturePageResult.Unsupported -> {
-                page = null
-                pageError = null
-                securityTitle = "This page needs a newer version of OpenMesh"
-                securityError = result.detail
-            }
-            is FixturePageResult.UnsafeText -> {
-                page = null
-                pageError = null
-                securityTitle = "This page contains unsafe text"
-                securityError = result.detail
-            }
-            is FixturePageResult.VerificationFailed -> {
-                page = null
-                pageError = null
-                securityTitle = "This page failed its security check"
-                securityError = result.detail
-            }
-            is FixturePageResult.DecodeFailure -> showFailure(result.failure)
-        }
-    }
-
-    fun openAddress(raw: String) {
-        when (val parsed = parseOmAddress(raw)) {
-            is AddressParseResult.Failure -> addressError = parsed.message
-            is AddressParseResult.Ok -> {
-                val site = exampleSite
-                if (site == null) {
-                    addressError = "The bundled example site is missing from this build."
-                    return
-                }
-                if (parsed.address.site != site.siteKey) {
-                    // Still an in-app state: nothing is fetched or opened outside OpenMesh.
-                    page = null
-                    pageError = null
-                    securityTitle = null
-                    securityError = null
-                    demoUnavailableAddress = parsed.address.raw
-                    addressInput = parsed.address.raw
-                    addressError = null
-                    return
-                }
-                openPath(parsed.address.path ?: site.index)
-            }
+            is FixturePageResult.Tamper -> setFailure(
+                PageFetchErrorKind.TAMPERED,
+                "This page's content was tampered with",
+                result.detail,
+            )
+            is FixturePageResult.SiteMismatch -> setFailure(
+                PageFetchErrorKind.WRONG_SITE,
+                "This page belongs to a different site",
+                result.detail,
+            )
+            is FixturePageResult.Unsupported -> setFailure(
+                PageFetchErrorKind.UNSUPPORTED,
+                "This page needs a newer version of OpenMesh",
+                result.detail,
+                result.version?.toLong(),
+            )
+            is FixturePageResult.UnsafeText -> setFailure(
+                PageFetchErrorKind.UNSAFE_TEXT,
+                "This page contains unsafe text",
+                result.detail,
+            )
+            is FixturePageResult.VerificationFailed -> setFailure(
+                PageFetchErrorKind.SECURITY_FAILED,
+                "This page failed its security check",
+                result.detail,
+            )
+            is FixturePageResult.DecodeFailure -> setFailure(
+                PageFetchErrorKind.BAD_RESPONSE,
+                "This page could not be opened",
+                decodeFailureDetail(result.failure),
+            )
         }
     }
 
     fun openExampleSite() {
         val site = exampleSite
         if (site == null) {
-            pageError = "The bundled example site is missing from this build."
+            setFailure(
+                PageFetchErrorKind.BAD_RESPONSE,
+                "The example site is missing from this build",
+                "The bundled fixture assets were not packaged. Reinstall the app or run the debug " +
+                    "build that copies content/pages fixtures.",
+            )
             return
         }
-        pageError = null
-        securityTitle = null
-        securityError = null
-        demoUnavailableAddress = null
-        openPath(site.index)
+        openFixturePath(site.index, site)
+    }
+
+    fun openAddress(raw: String, peerId: String? = null) {
+        when (val parsed = parseOmAddress(raw)) {
+            is AddressParseResult.Failure -> addressError = parsed.message
+            is AddressParseResult.Ok -> {
+                val site = parsed.address.site
+                val path = parsed.address.path ?: DEFAULT_INDEX_PATH
+                val fixture = exampleSite
+                if (fixture != null && site == fixture.siteKey) {
+                    openFixturePath(path, fixture)
+                    return
+                }
+                addressError = null
+                lastRequestSite = site
+                lastRequestPath = path
+                addressInput = formatOmAddress(site, path)
+                currentPage = null
+                isExamplePage = false
+                fetchJob?.cancel()
+                fetchJob = null
+                fetchState = PageFetchState.Fetching(
+                    siteKey = site,
+                    path = path,
+                    stage = org.openmesh.android.data.pages.PageFetchStage.CHECKING_CACHE,
+                )
+                fetchJob = scope.launch {
+                    repository.fetchSite(site, path, peerId).collect { state ->
+                        fetchState = state
+                        when (state) {
+                            is PageFetchState.Cached -> {
+                                currentPage = state.page
+                                isExamplePage = false
+                            }
+                            is PageFetchState.Verified -> {
+                                currentPage = state.page
+                                isExamplePage = false
+                            }
+                            is PageFetchState.Failed -> {
+                                // A failed update may still offer the last verified saved copy.
+                                currentPage = state.cached
+                                isExamplePage = false
+                            }
+                            is PageFetchState.Fetching -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun openPath(path: String) {
+        val page = currentPage
+        if (page != null) {
+            val fixture = exampleSite
+            if (fixture != null && page.siteKey == fixture.siteKey) {
+                openFixturePath(path, fixture)
+            } else {
+                openAddress(formatOmAddress(page.siteKey, path))
+            }
+        }
     }
 
     LaunchedEffect(exampleSite) {
-        exampleSite?.let { openPath(it.index) }
+        exampleSite?.let { openFixturePath(it.index, it) }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -226,7 +275,7 @@ fun PagesScreen(
             Column(Modifier.weight(1f)) {
                 Text("Pages", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Mesh sites, rendered on this device",
+                    "Mesh sites, checked and saved on this device",
                     style = MaterialTheme.typography.bodySmall,
                     color = MeshOnSurfaceVariant,
                 )
@@ -284,83 +333,99 @@ fun PagesScreen(
                 }
             }
 
-            val site = exampleSite
-            if (site != null && demoUnavailableAddress == null) {
-                ProvenanceCard(site = site, page = page, advanced = advanced)
-            }
-
-            when {
-                demoUnavailableAddress != null -> {
-                    InfoStateCard(
-                        title = "Only the example site is bundled",
-                        detail = "This build has no bridge connection, so the address " +
-                            "${demoUnavailableAddress!!.take(22)}… was not fetched. The demo " +
-                            "contains one five-page example site.",
-                        actionLabel = "Open example site",
-                        onAction = { openExampleSite() },
-                        helpLabel = "About mesh sites",
-                        onHelp = { onOpenHelp("pages") },
-                    )
+            when (val state = fetchState) {
+                is PageFetchState.Fetching -> FetchingCard(state) {
+                    fetchJob?.cancel()
+                    fetchJob = null
+                    fetchState = null
+                    addressInput = lastRequestSite?.let { site ->
+                        formatOmAddress(site, lastRequestPath)
+                    } ?: addressInput
                 }
-                securityError != null -> {
+                is PageFetchState.Failed -> {
+                    val copy = PageUiState.failureCopy(state)
                     InfoStateCard(
-                        title = securityTitle ?: "This page failed its security check",
-                        detail = securityError!! +
-                            " Nothing from this page was rendered.",
-                        actionLabel = "Open the example site",
-                        onAction = { openExampleSite() },
-                        helpLabel = "How checking works",
-                        onHelp = { onOpenHelp("pages") },
-                    )
-                }
-                pageError != null -> {
-                    InfoStateCard(
-                        title = "This page could not be opened",
-                        detail = pageError!!,
-                        actionLabel = "Open the example index",
-                        onAction = { openExampleSite() },
-                        helpLabel = "Pages help",
-                        onHelp = { onOpenHelp("pages") },
-                    )
-                }
-                page != null -> {
-                    Text(
-                        page!!.title,
-                        style = MaterialTheme.typography.titleLarge,
-                    )
-                    PageRenderer(
-                        document = page!!.document,
-                        onOpenLink = { target ->
-                            when (target) {
-                                is PageLinkTarget.SameSite -> openPath(target.path)
-                                is PageLinkTarget.Mesh -> {
-                                    val current = exampleSite
-                                    if (current != null && target.site == current.siteKey) {
-                                        openPath(target.path ?: current.index)
-                                    } else {
-                                        pendingMeshLink = target
-                                    }
+                        title = copy.title,
+                        detail = copy.detail + if (state.cached != null) {
+                            " A saved checked copy is shown below; it is still verified against " +
+                                "the site key."
+                        } else {
+                            " Nothing from this response was rendered."
+                        },
+                        actionLabel = copy.actionLabel,
+                        onAction = {
+                            if (state.kind == PageFetchErrorKind.UNSUPPORTED) {
+                                openExampleSite()
+                            } else {
+                                val site = lastRequestSite
+                                val path = lastRequestPath
+                                if (site != null && path != null) {
+                                    openAddress(formatOmAddress(site, path))
+                                } else {
+                                    openAddress(addressInput)
                                 }
-                                is PageLinkTarget.Blocked -> Unit
                             }
                         },
-                        onOpenHelp = onOpenHelp,
+                        helpLabel = copy.helpLabel,
+                        onHelp = { onOpenHelp("pages") },
                     )
-                    PageFooter(page = page!!, advanced = advanced)
+                    if (state.peers.isNotEmpty() && state.kind in PEER_RETRY_KINDS) {
+                        PeerRetryRow(
+                            peers = state.peers,
+                            onPick = { peer ->
+                                val site = lastRequestSite
+                                val path = lastRequestPath
+                                if (site != null && path != null) {
+                                    openAddress(formatOmAddress(site, path), peer.nodeId)
+                                }
+                            },
+                        )
+                    }
                 }
-                else -> {
+                else -> Unit
+            }
+
+            val page = currentPage
+            if (page != null) {
+                ProvenanceCard(
+                    page = page,
+                    isExample = isExamplePage,
+                    advanced = advanced,
+                    updated = (fetchState as? PageFetchState.Verified)?.updated == true,
+                )
+                Text(page.title, style = MaterialTheme.typography.titleLarge)
+                PageRenderer(
+                    document = page.document,
+                    onOpenLink = { target ->
+                        when (target) {
+                            is PageLinkTarget.SameSite -> openPath(target.path)
+                            is PageLinkTarget.Mesh -> {
+                                if (target.site == page.siteKey) {
+                                    openPath(target.path ?: DEFAULT_INDEX_PATH)
+                                } else {
+                                    pendingMeshLink = target
+                                }
+                            }
+                            is PageLinkTarget.Blocked -> Unit
+                        }
+                    },
+                    onOpenHelp = onOpenHelp,
+                )
+                PageFooter(page = page, advanced = advanced)
+            } else if (fetchState == null || fetchState is PageFetchState.Fetching) {
+                if (fetchState == null) {
                     InfoStateCard(
                         title = if (exampleSite == null) {
                             "The example site is missing from this build"
                         } else {
-                            "Loading the example site…"
+                            "Open a mesh site or the example site"
                         },
                         detail = if (exampleSite == null) {
                             "The bundled fixture assets were not packaged. Reinstall the app or " +
                                 "run the debug build that copies content/pages fixtures."
                         } else {
-                            "The bundled fixture is read from this device; no radio or network " +
-                                "request is made."
+                            "Type an om:// address to fetch a site over the mesh, or open the " +
+                                "bundled example site. Saved pages open without using the radio."
                         },
                         actionLabel = "Open example site",
                         onAction = { openExampleSite() },
@@ -369,6 +434,20 @@ fun PagesScreen(
                     )
                 }
             }
+
+            CacheCard(
+                stats = cacheStats,
+                onClear = { confirmClearCache = true },
+            )
+
+            CatalogHintsCard(
+                hints = catalogHints,
+                onOpen = { hint ->
+                    openAddress(formatOmAddress(hint.siteKey, DEFAULT_INDEX_PATH))
+                },
+                onClear = { confirmClearCatalog = true },
+            )
+
             Spacer(Modifier.padding(bottom = 12.dp))
         }
     }
@@ -379,9 +458,9 @@ fun PagesScreen(
             title = { Text("Open this mesh site?") },
             text = {
                 Text(
-                    "This link opens ${shortSiteKey(mesh.site)} inside OpenMesh. No browser " +
-                        "or website is involved. This demo has no bridge connection, so only the " +
-                        "bundled example site can actually load.",
+                    "This link opens ${shortSiteKey(mesh.site)} inside OpenMesh. No browser or " +
+                        "website is involved. The site is fetched over the mesh if needed and " +
+                        "checked on this device before it is shown.",
                 )
             },
             confirmButton = {
@@ -397,10 +476,139 @@ fun PagesScreen(
             },
         )
     }
+
+    if (confirmClearCache) {
+        AlertDialog(
+            onDismissRequest = { confirmClearCache = false },
+            title = { Text("Clear saved pages?") },
+            text = {
+                Text(
+                    "This removes every saved page and site manifest from this device, including " +
+                        "sites saved for offline reading. Session-only private copies are cleared too.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearCache = false
+                        scope.launch {
+                            repository.clearPageCache()
+                            fetchState = null
+                            currentPage = null
+                            isExamplePage = false
+                        }
+                    },
+                ) { Text("Clear saved pages") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearCache = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmClearCatalog) {
+        AlertDialog(
+            onDismissRequest = { confirmClearCatalog = false },
+            title = { Text("Clear catalog hints?") },
+            text = {
+                Text(
+                    "This removes the public-site hints received on the Public Mesh channel. It " +
+                        "does not delete saved pages or any site itself.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearCatalog = false
+                        scope.launch { repository.clearCatalogHints() }
+                    },
+                ) { Text("Clear hints") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearCatalog = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+private val PEER_RETRY_KINDS = setOf(
+    PageFetchErrorKind.NO_PEER,
+    PageFetchErrorKind.NO_ANSWER,
+    PageFetchErrorKind.UNKNOWN_PEER,
+    PageFetchErrorKind.RATE_LIMITED,
+    PageFetchErrorKind.ENGINE_UNAVAILABLE,
+)
+
+private fun decodeFailureDetail(failure: PageDecodeResult.Failure): String = when (failure.reason) {
+    PageFailureReason.UNSUPPORTED_VERSION ->
+        "This page needs a newer version of OpenMesh (format v${failure.version ?: "?"}). " +
+            "This app reads OMPage v1."
+    PageFailureReason.UNSAFE_TEXT ->
+        "This page contains control or bidirectional text characters, so it was not rendered."
+    PageFailureReason.TOO_LARGE ->
+        "This page is too large for this app to render safely."
+    else -> failure.detail
 }
 
 @Composable
-private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, advanced: Boolean) {
+private fun FetchingCard(state: PageFetchState.Fetching, onCancel: () -> Unit) {
+    val copy = PageUiState.fetchingCopy(state)
+    Surface(
+        color = MeshSurfaceHigh,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Link, contentDescription = null, tint = MeshSecondary)
+                Spacer(Modifier.width(8.dp))
+                Text(copy.title, style = MaterialTheme.typography.titleMedium)
+            }
+            LinearProgressIndicator(Modifier.fillMaxWidth(), color = MeshSecondary)
+            Text(copy.detail, style = MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onCancel) { Text(copy.actionLabel) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeerRetryRow(
+    peers: List<org.openmesh.android.data.pages.PagePeer>,
+    onPick: (org.openmesh.android.data.pages.PagePeer) -> Unit,
+) {
+    Surface(
+        color = MeshSurfaceHigh,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Ask a different peer", style = MaterialTheme.typography.titleSmall)
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                peers.take(6).forEach { peer ->
+                    OutlinedButton(onClick = { onPick(peer) }) {
+                        Text(
+                            (peer.name.ifBlank { peer.nodeId.take(8) }) +
+                                if (peer.online) " · online" else "",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProvenanceCard(
+    page: PageView,
+    isExample: Boolean,
+    advanced: Boolean,
+    updated: Boolean,
+) {
     Surface(
         color = MeshSurfaceHigh,
         shape = RoundedCornerShape(12.dp),
@@ -408,30 +616,51 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val provenance = page?.provenance
                 StatusPill(
-                    when (provenance) {
-                        PageProvenance.CHECKED -> "checked"
-                        null -> "example site"
-                        else -> provenance.name.lowercase().replace('_', ' ')
-                    },
-                    when (provenance) {
-                        PageProvenance.CHECKED -> MeshPrimary
-                        null -> MeshTertiary
-                        else -> MaterialTheme.colorScheme.error
-                    },
+                    if (isExample) "example site" else PageUiState.statusBadge(page),
+                    if (isExample || page.fromCache) MeshPrimary else MeshTertiary,
                 )
+                if (updated && !isExample) {
+                    Spacer(Modifier.width(8.dp))
+                    StatusPill("updated", MeshPrimary)
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "From site ${shortSiteKey(page?.manifest?.siteKeyHex ?: site.siteKey)}",
+                    PageUiState.provenanceLine(page),
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
             Text(
-                "Example site · bundled fixture · no airtime · ${site.pagePaths.size} pages",
+                if (isExample) {
+                    "Bundled example site · no airtime · ${page.manifest.pages.size} pages"
+                } else {
+                    PageUiState.sourceLine(page)
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MeshOnSurfaceVariant,
             )
+            PageUiState.mirrorLabel(page)?.let { label ->
+                Text(label, style = MaterialTheme.typography.bodySmall, color = MeshTertiary)
+                PageUiState.mirrorDetail(page)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MeshOnSurfaceVariant)
+                }
+            }
+            if (!isExample && page.privateSessionOnly) {
+                Text(
+                    "Private/session-only copy: this page is kept only for this app session and " +
+                        "is not saved to the device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MeshTertiary,
+                )
+            }
+            if (!isExample && !page.savedToCache) {
+                Text(
+                    "This verified page was not saved on the device (cache limit or disk error). " +
+                        "Opening it again may need the mesh.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MeshTertiary,
+                )
+            }
             Text(
                 "Checked means the Rust core verified the site manifest signature, this site's " +
                     "key, the manifest version and this page's SHA-256 and size. It does not " +
@@ -440,61 +669,57 @@ private fun ProvenanceCard(site: PageFixtureSite, page: LoadedFixturePage?, adva
                 color = MeshOnSurfaceVariant,
             )
             if (advanced) {
-                androidx.compose.material3.HorizontalDivider(
+                HorizontalDivider(
                     Modifier.padding(vertical = 4.dp),
                     color = MeshOutline,
                 )
-                val manifest = page?.manifest
+                val manifest = page.manifest
                 Text(
-                    "Site key: ${manifest?.siteKeyHex ?: site.siteKey}",
+                    "Site key: ${manifest.siteKeyHex}",
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.labelSmall,
                 )
                 Text(
-                    "Manifest v${manifest?.version ?: site.version} · index " +
-                        "“${manifest?.index ?: site.index}” · envelope " +
-                        "${manifest?.envelopeSize ?: site.manifestEnvelopeSize} B · " +
-                        "${manifest?.pages?.size ?: site.pagePaths.size} pages",
+                    "Manifest v${manifest.version} · index “${manifest.index}” · envelope " +
+                        "${manifest.envelopeSize} B · ${manifest.pages.size} pages",
                     style = MaterialTheme.typography.labelSmall,
                     color = MeshOnSurfaceVariant,
                 )
-                manifest?.let {
+                Text(
+                    "Body SHA-256 ${manifest.bodySha256Hex.take(16)}… · envelope SHA-256 " +
+                        "${manifest.envelopeSha256Hex.take(16)}…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MeshOnSurfaceVariant,
+                )
+                page.mirror?.let { mirror ->
                     Text(
-                        "Body SHA-256 ${it.bodySha256Hex.take(16)}… · envelope SHA-256 " +
-                            "${it.envelopeSha256Hex.take(16)}…",
+                        "Mirror: ${mirror.operator} · ${mirror.sanitizer} · " +
+                            (page.sourceUrl ?: "no source URL for this page"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MeshOnSurfaceVariant,
                     )
                 }
-                page?.let {
-                    Text(
-                        "Page ${it.path} · ${it.size} B · block ${it.blockId}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MeshOnSurfaceVariant,
-                    )
-                    Text(
-                        "Verifier: Rust core (Ed25519 + SHA-256) · ${it.info.blockCount} blocks · " +
-                            "${it.info.unknownOrInvalidSummary()}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MeshOnSurfaceVariant,
-                    )
-                }
+                Text(
+                    "Page ${page.path} · ${page.page.size} B · block ${page.page.blockIdHex}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MeshOnSurfaceVariant,
+                )
+                Text(
+                    "Verifier: Rust core (Ed25519 + SHA-256) · ${page.page.info.blockCount} blocks · " +
+                        "${page.page.info.unknownOrInvalidSummary()}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MeshOnSurfaceVariant,
+                )
             }
         }
     }
 }
 
-private fun VerifiedPageInfo.unknownOrInvalidSummary(): String {
-    val unknown = unsupportedBlocks
-    val blocked = blockedLinks.size
-    return buildString {
-        append("$unknown unsupported · $blocked blocked links")
-    }
-}
-
+private fun VerifiedPageInfo.unknownOrInvalidSummary(): String =
+    "$unsupportedBlocks unsupported · ${blockedLinks.size} blocked links"
 
 @Composable
-private fun PageFooter(page: LoadedFixturePage, advanced: Boolean) {
+private fun PageFooter(page: PageView, advanced: Boolean) {
     val unknown = page.document.unknownBlocks
     val invalid = page.document.invalidBlocks
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -503,6 +728,14 @@ private fun PageFooter(page: LoadedFixturePage, advanced: Boolean) {
             style = MaterialTheme.typography.labelSmall,
             color = MeshOnSurfaceVariant,
         )
+        if (page.updatedMs > 0) {
+            Text(
+                "Site says updated ${PageUiState.ageLabel((System.currentTimeMillis() - page.updatedMs).coerceAtLeast(0))} " +
+                    "(author's claim, not checked)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MeshOnSurfaceVariant,
+            )
+        }
         if (unknown > 0 || invalid > 0) {
             Text(
                 buildString {
@@ -516,11 +749,111 @@ private fun PageFooter(page: LoadedFixturePage, advanced: Boolean) {
         }
         if (advanced) {
             Text(
-                "Page block SHA-256 ${page.blockId}",
+                "Page block SHA-256 ${page.page.blockIdHex}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = MeshOnSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun CacheCard(
+    stats: org.openmesh.android.data.pages.PageCache.PageCacheStats,
+    onClear: () -> Unit,
+) {
+    Surface(
+        color = MeshSurfaceHigh,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Saved pages", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
+                if (stats.totalSiteCount > 0) {
+                    TextButton(onClick = onClear) { Text("Clear") }
+                }
+            }
+            Text(
+                PageUiState.cacheSummary(stats),
+                style = MaterialTheme.typography.bodySmall,
+                color = MeshOnSurfaceVariant,
+            )
+            Text(
+                "Saved pages open offline without using the radio. Private pages stay in memory " +
+                    "for this session only. The limit protects this device from one huge site.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MeshOnSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CatalogHintsCard(
+    hints: List<CatalogHint>,
+    onOpen: (CatalogHint) -> Unit,
+    onClear: () -> Unit,
+) {
+    Surface(
+        color = MeshSurfaceHigh,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Public Mesh catalog hints", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.weight(1f))
+                if (hints.isNotEmpty()) {
+                    TextButton(onClick = onClear) { Text("Clear") }
+                }
+            }
+            if (hints.isEmpty()) {
+                Text(
+                    "No public site hints have arrived yet. Hints are broadcast on the Public " +
+                        "Mesh channel and are never verified by themselves.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MeshOnSurfaceVariant,
+                )
+            } else {
+                Text(
+                    PageUiState.hintSource(hints.first()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MeshOnSurfaceVariant,
+                )
+                hints.forEach { hint ->
+                    CatalogHintRow(hint = hint, onOpen = { onOpen(hint) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CatalogHintRow(hint: CatalogHint, onOpen: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(top = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                PageUiState.hintTitle(hint),
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            StatusPill(PageUiState.UNVERIFIED_HINT_BADGE, MeshTertiary)
+        }
+        Text(
+            "From site ${shortSiteKey(hint.siteKey)} · ${PageUiState.hintSummary(hint)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MeshOnSurfaceVariant,
+        )
+        PageUiState.hintDescription(hint)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MeshOnSurfaceVariant)
+        }
+        OutlinedButton(onClick = onOpen) { Text("Open") }
+        HorizontalDivider(color = MeshOutline)
     }
 }
 

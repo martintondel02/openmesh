@@ -81,6 +81,8 @@ sealed interface CoreEvent {
         val messageId: Long,
         val received: Int,
         val total: Int,
+        /** Resource MIME when the engine knows it (page MIME or attachment media type). */
+        val mime: String? = null,
     ) : CoreEvent
 
     /** A complete attachment arrived; [data] is already decrypted and verified. */
@@ -144,6 +146,25 @@ interface EngineBridge {
     fun tick(nowMs: Long = System.currentTimeMillis()): Result<Unit>
 
     fun sendText(target: Target, text: String, nowMs: Long = System.currentTimeMillis()): Result<Long>
+
+    /**
+     * Send one OMPage flow-C page request as a direct `MessageKind::Control` message
+     * (pages.md §6.3). [blockIdHex] null asks for the site manifest root; a 64-hex block id asks
+     * for that one page/asset block. Demo/older engines fail honestly instead of sending the
+     * request as plain chat text.
+     */
+    fun sendPageRequest(
+        target: Target,
+        siteKeyHex: String,
+        blockIdHex: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Result<Long> = Result.failure(
+        UnsupportedOperationException(
+            "This engine build has no flow-C page request (not supported); pages cannot be " +
+                "fetched over the mesh.",
+        ),
+    )
+
     fun sendAttachment(
         target: Target,
         mime: String,
@@ -305,6 +326,17 @@ class UniFfiEngineBridge : EngineBridge {
         dispatchAndId(it.sendText(target.toFfi(), text, nowMs))
     }
 
+    override fun sendPageRequest(
+        target: Target,
+        siteKeyHex: String,
+        blockIdHex: String?,
+        nowMs: Long,
+    ): Result<Long> = runEngine {
+        dispatchAndId(
+            it.sendPageRequest(target.toFfi(), siteKeyHex, blockIdHex, nowMs),
+        )
+    }
+
     override fun sendAttachment(
         target: Target,
         mime: String,
@@ -458,40 +490,49 @@ class UniFfiEngineBridge : EngineBridge {
 
     private fun mapEvent(event: FfiEvent): CoreEvent? = when (event) {
         is FfiEvent.Message -> {
-            val peer = event.channel ?: event.from
-            CoreEvent.MessageReceived(
-                Message(
-                    id = event.msgId,
-                    peerId = peer,
-                    fromId = event.from,
-                    toId = if (event.channel != null) peer else currentNodeId.orEmpty(),
-                    kind = MessageKind.TEXT,
-                    text = event.text,
-                    sentAtMs = event.receivedAtMs,
-                    receivedAtMs = event.receivedAtMs,
-                    outgoing = false,
-                    delivery = DeliveryState.DELIVERED,
-                    read = false,
-                ),
-            )
+            // Flow-C page requests are control chatter; they are never chat rows (pages.md §6.3).
+            if (event.kind == "control") {
+                null
+            } else {
+                val peer = event.channel ?: event.from
+                CoreEvent.MessageReceived(
+                    Message(
+                        id = event.msgId,
+                        peerId = peer,
+                        fromId = event.from,
+                        toId = if (event.channel != null) peer else currentNodeId.orEmpty(),
+                        kind = MessageKind.TEXT,
+                        text = event.text,
+                        sentAtMs = event.receivedAtMs,
+                        receivedAtMs = event.receivedAtMs,
+                        outgoing = false,
+                        delivery = DeliveryState.DELIVERED,
+                        read = false,
+                    ),
+                )
+            }
         }
 
         is FfiEvent.GroupMessage -> {
-            CoreEvent.MessageReceived(
-                Message(
-                    id = event.msgId,
-                    peerId = event.channel,
-                    fromId = event.from,
-                    toId = event.channel,
-                    kind = MessageKind.TEXT,
-                    text = event.text,
-                    sentAtMs = System.currentTimeMillis(),
-                    receivedAtMs = System.currentTimeMillis(),
-                    outgoing = false,
-                    delivery = DeliveryState.DELIVERED,
-                    read = false,
-                ),
-            )
+            if (event.kind == "control") {
+                null
+            } else {
+                CoreEvent.MessageReceived(
+                    Message(
+                        id = event.msgId,
+                        peerId = event.channel,
+                        fromId = event.from,
+                        toId = event.channel,
+                        kind = MessageKind.TEXT,
+                        text = event.text,
+                        sentAtMs = System.currentTimeMillis(),
+                        receivedAtMs = System.currentTimeMillis(),
+                        outgoing = false,
+                        delivery = DeliveryState.DELIVERED,
+                        read = false,
+                    ),
+                )
+            }
         }
 
         is FfiEvent.Ack -> CoreEvent.DeliveryChanged(
@@ -511,6 +552,7 @@ class UniFfiEngineBridge : EngineBridge {
             messageId = event.msgId,
             received = event.received.toInt(),
             total = event.total.toInt(),
+            mime = event.mime,
         )
 
         is FfiEvent.ResourceReceived -> CoreEvent.ResourceReceived(

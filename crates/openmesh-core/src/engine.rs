@@ -1965,6 +1965,22 @@ impl Engine {
         self.peers.get(&id).map(|p| p.info.clone())
     }
 
+    /// Manifest of an in-progress incoming resource transfer from `peer` with `res_id`.
+    ///
+    /// Read-only introspection for embedders that surface transfer metadata (MIME type, owning
+    /// message id) before completion, for example to route page resources while they are still
+    /// arriving. Returns `None` when no such transfer is currently active. This is local engine
+    /// state only; it does not affect the wire protocol or transfer behaviour.
+    pub fn incoming_resource_manifest(
+        &self,
+        peer: NodeId,
+        res_id: u32,
+    ) -> Option<ResourceManifest> {
+        self.incoming
+            .get(&(peer, res_id))
+            .map(|resource| resource.manifest.clone())
+    }
+
     /// Engine counters plus current queue/peer sizes.
     pub fn stats(&self) -> Stats {
         Stats {
