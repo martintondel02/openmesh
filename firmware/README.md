@@ -1,6 +1,6 @@
 # OpenMesh firmware
 
-**Firmware version:** 1.0.1 · legal-maximum region table, board PA caps and the warning-gated
+**Firmware version:** 1.0.2 · legal-maximum region table, board PA caps and the warning-gated
 regulatory override (see §3.1).
 
 One C++17 codebase for all four reference boards: Seeed SenseCAP T1000-E (nRF52840 + LR1110),
@@ -210,7 +210,7 @@ and do not expose the raw serial/BLE link to untrusted users.
 
 ## 3.2 Hardware status indicators
 
-> **Status:** shipped in **v1.0.1**. The firmware version string is `1.0.1`.
+> **Status:** shipped in **v1.0.2**. The firmware version string is `1.0.2`.
 
 The firmware drives the board's notification LED and (where fitted) a buzzer from a small
 non-blocking, allocation-free state machine in `lib/openmesh/om_indicators.{h,cpp}`. It is the
@@ -291,7 +291,7 @@ the help topic [Lights, sounds and button feedback](../content/help/hardware-ind
 
 ## 3.3 Opt-in repeater / room-server page cache (v1.0.0)
 
-> **Status:** shipped in **v1.0.1**. The firmware version string is `1.0.1`; no wire/vector change.
+> **Status:** shipped in **v1.0.2**. The firmware version string is `1.0.2`; no wire/vector change.
 > Contract: [docs/design/pages-repeater-cache.md](../docs/design/pages-repeater-cache.md).
 
 A repeater or room server can cache public OMPage blocks and signed manifests, and answer flow-C

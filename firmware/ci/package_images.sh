@@ -25,8 +25,10 @@ mkdir -p "$out_dir"
 
 find_tool() {
   # find_tool <name> <fallback-search-root>
+  # -print -quit avoids a find|head pipeline, whose SIGPIPE would abort under `set -o pipefail`
+  # on runners with a large PlatformIO package cache.
   local name="$1" root="${2:-$HOME/.platformio}"
-  find "$root" -name "$name" -type f 2>/dev/null | head -n 1
+  find "$root" -name "$name" -type f -print -quit 2>/dev/null || true
 }
 
 uf2conv="$(find_tool uf2conv.py "$HOME/.platformio/packages/framework-arduinoadafruitnrf52")"
@@ -38,8 +40,12 @@ case "$env_name" in
     test -f "$build_dir/firmware.hex" || { echo "missing $build_dir/firmware.hex" >&2; exit 1; }
     test -n "$uf2conv" || { echo "uf2conv.py not found (Adafruit nRF52 framework package)" >&2; exit 1; }
     python3 "$uf2conv" "$build_dir/firmware.hex" -c -o "$out_dir/openmesh-$env_name.uf2" -f 0xADA52840
-    [ -f "$build_dir/firmware.zip" ] && cp "$build_dir/firmware.zip" "$out_dir/openmesh-$env_name-dfu.zip"
-    [ -f "$build_dir/firmware.hex" ] && cp "$build_dir/firmware.hex" "$out_dir/openmesh-$env_name.hex"
+    if [ -f "$build_dir/firmware.zip" ]; then
+      cp "$build_dir/firmware.zip" "$out_dir/openmesh-$env_name-dfu.zip"
+    fi
+    if [ -f "$build_dir/firmware.hex" ]; then
+      cp "$build_dir/firmware.hex" "$out_dir/openmesh-$env_name.hex"
+    fi
     ;;
   heltec_tracker)
     for f in bootloader.bin partitions.bin firmware.bin; do

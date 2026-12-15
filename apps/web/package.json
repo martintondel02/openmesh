@@ -1,7 +1,7 @@
 {
   "name": "@openmesh/web",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "OpenMesh web/PWA client \u2014 chat, map and nodes for a LoRa mesh",
   "license": "AGPL-3.0-or-later",

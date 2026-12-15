@@ -14,7 +14,7 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v1.0.1** · next: **owner QA/review + Apps & interop** (v1.1) →
+> **Roadmap:** shipped through **v1.0.2** · next: **owner QA/review + Apps & interop** (v1.1) →
 > [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -37,7 +37,7 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v1.0.1):**
+**What you get today (v1.0.2):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
@@ -77,7 +77,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 
 ---
 
-## Feature status (v1.0.1)
+## Feature status (v1.0.2)
 
 | Area | Status |
 | --- | --- |
@@ -278,7 +278,7 @@ pipeline and secure presets as the web client.
 
 ```bash
 # use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v1.0.1-android-debug.apk
+adb install openmesh-v1.0.2-android-debug.apk
 # open the app → onboarding → pair your radio (BLE or USB) → send a message
 ```
 

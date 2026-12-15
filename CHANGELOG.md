@@ -5,6 +5,23 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [1.0.2] - 2026-12-15
+
+Patch release fixing the v1.0.1 firmware packaging failure so the published flash images actually
+match what the browser flasher and Linux CLI expect (`openmesh-<board>.uf2`, the merged
+`openmesh-heltec_tracker-full.bin`, nrfutil DFU zips, and `.sha256` sidecars). **Use this release
+for flashing.** It also carries the [firmware flashing guide](docs/guides/flashing.md). No
+protocol, wire, API or data change; the v1.0 owner-only gates remain outstanding.
+
+
+### Fixed
+- Release/firmware (v1.0.2): the v1.0.1 packaging step could exit before producing any image on
+  CI (`find | head` tripped `set -o pipefail` on the runner's large PlatformIO cache, and the
+  `[ -f … ] && cp` sidecar lines could abort under `set -e`). `firmware/ci/package_images.sh` now
+  uses `find -print -quit` and explicit `if` blocks, verified locally for both the nRF52 UF2 and
+  the merged ESP32-S3 image. v1.0.1's source is otherwise unchanged but its published release has
+  no firmware images; **use v1.0.2 for flashing**. No protocol, wire or API change.
+
 ## [1.0.1] - 2026-12-15
 
 Patch release: the per-board firmware flash images that the browser flasher and Linux CLI expect

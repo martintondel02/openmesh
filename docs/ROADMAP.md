@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v1.0.1** · last updated **2026-12-15**
+**Status:** living document · current release **v1.0.2** · last updated **2026-12-15**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -48,10 +48,13 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.8.0](https://github.com/martintondel02/openmesh/releases/tag/v0.8.0) | 2026-12-14 | **OpenWeb Pages MVP + device indicators** | Signed OMPage v1 sites over existing resources, bridge page store + REST/WS API + flow-C pull, CLI `pages` tools, web `om://` reader/browser/cache, MCP pages tools, configurable light/sound/button indicators, four-board firmware CI |
 | [v0.9.0](https://github.com/martintondel02/openmesh/releases/tag/v0.9.0) | 2026-12-15 | **Pages at speed** | Block-level deltas + version manifests, image tiers in bundles, public-mesh site catalog with bridge/CLI/web discovery, opt-in repeater page cache, Android renderer parity with Rust-core-verified provenance, `pages serve`, Playwright e2e |
 | [v1.0.0](https://github.com/martintondel02/openmesh/releases/tag/v1.0.0) | 2026-12-15 | **v1.0 engineering gates (owner QA/review pending)** | Composite `(sender,msg_id)` keys end to end, opt-in OBB/2 mutual-auth backbone flag, Android + firmware data-safety hardening, identity backup/restore, Playwright e2e in CI, Vite 8, release automation |
+| [v1.0.1](https://github.com/martintondel02/openmesh/releases/tag/v1.0.1) | 2026-12-15 | **Flash-artifact patch (incomplete release)** | Intended to publish per-board flash images; the CI packaging step failed before producing them, so v1.0.1 has no firmware assets — use v1.0.2 |
+| [v1.0.2](https://github.com/martintondel02/openmesh/releases/tag/v1.0.2) | 2026-12-15 | **Working flash artifacts + flashing guide** | Fixes the packaging step; publishes `openmesh-<board>.uf2`, the merged Heltec image, DFU zips and `.sha256` sidecars; web flasher/CLI follow the latest release; adds the end-to-end flashing guide |
 
-**Today:** v1.0.1 is the current tagged release, shipped from `main` — a patch on the **v1.0
+**Today:** v1.0.2 is the current tagged release, shipped from `main` — a patch on the **v1.0
 engineering-complete** release that publishes the per-board flash artefacts and adds the flashing
-guide. That engineering release is not yet a "recommended for real use" field release: all
+guide (the previous patch shipped without the images because its CI packaging step failed; this release fixes it).
+That engineering release is not yet a "recommended for real use" field release: all
 agent-implementable v1.0 gates are in, while the owner-only gates are explicitly outstanding. On
 top of v0.9 "Pages at speed" (deltas, image tiers, catalog/discovery, repeater cache, Android
 renderer parity, `pages serve`, Playwright), v1.0 adds composite `(sender, msg_id)` keys end to end

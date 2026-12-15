@@ -1469,7 +1469,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openmesh-bridge"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "openmesh-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "openmesh-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "openmesh-ffi"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64 0.22.1",
  "openmesh-core",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "openmesh-image"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ravif",
  "rgb",
@@ -1562,14 +1562,14 @@ dependencies = [
 
 [[package]]
 name = "openmesh-image-wasm"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "openmesh-image",
 ]
 
 [[package]]
 name = "openmesh-sim"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1582,14 +1582,14 @@ dependencies = [
 
 [[package]]
 name = "openmesh-voice"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "codec2",
 ]
 
 [[package]]
 name = "openmesh-voice-wasm"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "openmesh-voice",
 ]
