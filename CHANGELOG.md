@@ -5,6 +5,39 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+### Changed
+- Bridge: message storage now uses composite `(sender, msg_id)` keys (schema v2, ADR-0015 step 1)
+  with a resumable v1 → v2 migration (pre-migration `.pre-v2.bak`, bounded write transactions,
+  inconsistency refusal, version written last) and sender-qualified message commands:
+  `src` on `message`/`group_message` payloads, optional `src`/`?src` for mark-read/retry/cancel/
+  delete, and `409 ambiguous_msg_id` with candidate senders instead of an arbitrary match. No
+  OMP/1 wire or golden-vector change; engine-side `(src, msg_id)` lookups remain step 2.
+
+### Added
+- Bridge: opt-in OBB/2 backbone sessions (ADR 0016) behind `protocol: "v1" | "v2" | "auto"`
+  (default `v1`): mutual Ed25519 identity proof over a signed transcript, ephemeral
+  X25519/HKDF-SHA256 per-direction keys, XChaCha20-Poly1305 records with strict monotonic
+  counters (replay/reorder/truncation/tamper rejected), mandatory server pinning, token kept as
+  bootstrap authorization, downgrade refusal and bounded handshakes. In-process duplex tests
+  cover auth, spoofing, pin/token/allowlist failures, replay, counters and config. OBB/1 is
+  byte-identical and the default; OBB/2 is **not externally reviewed, not enabled by default and
+  not wired into the live listener in this build** (a `v2` listener/link refuses explicitly rather
+  than downgrading). No OMP/1 frame, vector or `PROTO_VERSION` change. Contract:
+  [`docs/architecture/BACKBONE.md` §3b](docs/architecture/BACKBONE.md); status:
+  [`docs/adr/0016-obb-2-trust-model.md`](docs/adr/0016-obb-2-trust-model.md).
+
+- Firmware: ADR-0017 data-safety work — two-slot wear-leveled sequence persistence (CRC +
+  read-back before a sequence is returned, max-valid-slot boot, fail-closed refusal to transmit when
+  both slots are invalid, factory-reset epoch rotation), fail-closed RNG (fault, all-zero/all-one
+  and stuck/ramp outputs abort identity/key/nonce/frame generation with a visible error; no
+  production fallback), and atomic store records (per-record magic/epoch/len/CRC payloads plus a
+  commit trailer in alternating slots; incomplete/corrupt tails ignored, legacy blobs migrated).
+  Host suite 75 cases / 4,463 assertions, all four board builds green. Power-loss injection, flash
+  wear, real-board boot and RNG fault injection remain hardware-QA gates; Android ADR-0017 items
+  stay open.
+
 ## [0.9.0] - 2026-12-15
 
 Pages at speed: block-level page deltas and version manifests, image tiers inside bundles, the

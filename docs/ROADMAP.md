@@ -169,12 +169,15 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 
 - Real-radio field validation: range/profile/duty, text + ack, media round-trip, store-forward via
   repeater, backbone + Openflare, power budget — the honest gate before "recommended for real use".
-- OBB/2: native TLS + per-peer identity, reviewed handshake, migration note
-  ([ADR-0016](adr/0016-obb-2-trust-model.md)), shipped **behind a flag** first.
-- Composite storage keys `(src, msg_id)` and the schema migration
-  ([ADR-0015](adr/0015-composite-storage-keys.md)).
-- Host-testable remainder of the Android/firmware data-safety work
-  ([ADR-0017](adr/0017-android-firmware-data-safety.md)).
+- OBB/2: per-peer Ed25519/X25519 mutual auth over OMP primitives
+  ([ADR-0016](adr/0016-obb-2-trust-model.md)) — handshake/session module and `protocol` config flag
+  landed behind a default-off flag; live listener wiring and external crypto review remain.
+- Composite storage keys `(src, msg_id)` and schema migration
+  ([ADR-0015](adr/0015-composite-storage-keys.md)) — bridge step 1 landed (schema v2, resumable
+  migration, sender-qualified API/WS); engine step 2 remains.
+- Firmware half of the data-safety work ([ADR-0017](adr/0017-android-firmware-data-safety.md)) —
+  wear-leveled sequence slots, fail-closed RNG and atomic store records landed with host tests;
+  hardware QA and the Android items remain.
 - Signed Android release APK (keystore secrets), F-Droid/Play readiness, identity backup/export UX,
   release automation, and external security review.
 - Exit criteria: field report with measured numbers and dated limitations; reproducible signed
