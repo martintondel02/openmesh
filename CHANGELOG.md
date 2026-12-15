@@ -5,6 +5,20 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+### Security
+- Static-analysis hardening from the open CodeQL code-scanning alerts: the AVIF encoder worker no
+  longer accepts an absolute WASM URL over `postMessage` (it derives the fixed asset itself and
+  ignores messages from an unexpected origin), the image composer only renders blob: object URLs,
+  help-heading slugs are produced by an allowlist character class, the WASM smoke test writes into
+  a unique `mkdtemp` directory, URL checks in the Pages e2e suite parse the URL instead of matching
+  a partial regex, and two useless assignments were removed. Rust values that static analysis could
+  not see through inline `format!` captures now use explicit named arguments. Remaining CodeQL
+  findings were reviewed and dismissed with per-alert evidence: zero-initialised buffers filled
+  from the OS CSPRNG, runtime counter/test nonces, and test-only parsing of our own in-process test
+  fixtures. Result: **0 open code-scanning alerts**, 0 open Dependabot alerts.
+
 ## [1.0.2] - 2026-12-15
 
 Patch release fixing the v1.0.1 firmware packaging failure so the published flash images actually
