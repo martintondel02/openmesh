@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAppStore } from '../app';
-import { DEMO_SITE_INDEX, DEMO_SITE_KEY, demoFixtureSiteDetail } from '../../lib/pages/demo';
+import { DEMO_SITE_INDEX, DEMO_SITE_KEY, demoCatalogHints, demoFixtureSiteDetail } from '../../lib/pages/demo';
+import { catalogHintView, visibleCatalogHints } from '../../lib/pages/catalog';
 
 function resetPagesState(): void {
   useAppStore.setState({
@@ -22,9 +23,31 @@ function resetPagesState(): void {
     pagesBridgeCache: null,
     pagesBridgeCacheFailure: null,
     pagesFocusAddress: false,
+    pagesCatalog: null,
+    pagesCatalogUpdatedMs: null,
+    pagesCatalogLoading: false,
+    pagesCatalogFailure: null,
+    pagesCatalogClearing: false,
+    pagesCatalogHidden: [],
+    pagesCatalogBlocked: [],
     toasts: [],
   });
   useAppStore.getState().clearPagesCache();
+}
+
+function liveFetch(handler?: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+  const calls: string[] = [];
+  const impl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push(url);
+    if (handler) return handler(url, init);
+    return new Response(JSON.stringify({ updated_ms: 1_767_500_000_000, entries: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', impl);
+  return { calls, impl };
 }
 
 describe('demo-mode pages flow through the store', () => {
@@ -152,5 +175,203 @@ describe('demo-mode pages flow through the store', () => {
       evictions: 2,
       privatePages: 2,
     });
+  });
+});
+
+describe('v0.9 Public Mesh catalog through the store', () => {
+  beforeEach(() => {
+    resetPagesState();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('loads the deterministic demo catalog offline with one openable example and two EXAMPLE rows', async () => {
+    await useAppStore.getState().loadPagesCatalog();
+    const state = useAppStore.getState();
+    expect(state.pagesCatalogFailure).toBeNull();
+    expect(state.pagesCatalog).toHaveLength(3);
+    expect(state.pagesCatalog?.[0]).toMatchObject({
+      site: DEMO_SITE_KEY,
+      title: 'Trail notes',
+      version: 7,
+      pages: 5,
+      bytes: 1_794,
+      demo: true,
+      exampleOnly: false,
+      source: 'example',
+    });
+    expect(state.pagesCatalog?.slice(1).every((hint) => hint.exampleOnly === true)).toBe(true);
+    expect(state.pagesCatalog?.slice(1).every((hint) => hint.demo === false)).toBe(true);
+    expect(state.pagesCatalog?.[0]?.description).toContain('Bundled example');
+  });
+
+  it('hides and blocks entries locally, filters them out, and can restore them', async () => {
+    await useAppStore.getState().loadPagesCatalog();
+    const state = useAppStore.getState();
+    const other = state.pagesCatalog?.[1]?.site ?? '';
+    expect(state.pagesCatalog).toHaveLength(3);
+
+    useAppStore.getState().hideCatalogHint(DEMO_SITE_KEY);
+    useAppStore.getState().blockCatalogHint(other);
+    let after = useAppStore.getState();
+    expect(after.pagesCatalogHidden).toEqual([DEMO_SITE_KEY]);
+    expect(after.pagesCatalogBlocked).toEqual([other]);
+    expect(visibleCatalogHints(after.pagesCatalog ?? [], { hidden: after.pagesCatalogHidden, blocked: after.pagesCatalogBlocked })).toHaveLength(1);
+
+    useAppStore.getState().unhideAllCatalogHints();
+    useAppStore.getState().unblockCatalogHint(other);
+    after = useAppStore.getState();
+    expect(after.pagesCatalogHidden).toEqual([]);
+    expect(after.pagesCatalogBlocked).toEqual([]);
+    expect(visibleCatalogHints(after.pagesCatalog ?? [], { hidden: [], blocked: [] })).toHaveLength(3);
+  });
+
+  it('applies page_catalog events defensively without downgrading a tracked hint', () => {
+    const entry = {
+      site_key: 'd'.repeat(64),
+      version: 4,
+      title: 'Harbour notices',
+      pages: 2,
+      bytes: 611,
+      updated_ms: 1_767_500_000_000,
+      source: 'announce',
+      first_seen_ms: 1_767_500_000_000,
+      last_seen_ms: 1_767_500_100_000,
+      fresh: true,
+    };
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_catalog',
+      data: { id: 'e'.repeat(64), received_ms: 1_767_500_200_000, entries: [entry] },
+    });
+    let state = useAppStore.getState();
+    expect(state.pagesCatalog).toHaveLength(1);
+    expect(state.pagesCatalog?.[0]).toMatchObject({ site: entry.site_key, version: 4, title: 'Harbour notices' });
+    expect(state.pagesCatalogUpdatedMs).toBe(1_767_500_200_000);
+    expect(state.pagesCatalogFailure).toBeNull();
+
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_catalog',
+      data: {
+        id: 'f'.repeat(64),
+        received_ms: 1_767_500_300_000,
+        entries: [{ ...entry, version: 3, title: 'Older replay' }],
+      },
+    });
+    state = useAppStore.getState();
+    expect(state.pagesCatalog?.[0]?.version).toBe(4);
+    expect(state.pagesCatalog?.[0]?.title).toBe('Harbour notices');
+
+    useAppStore.getState().handleEvent({
+      v: 1,
+      type: 'page_catalog',
+      data: {
+        id: 'a'.repeat(64),
+        received_ms: 1_767_500_400_000,
+        entries: [{ ...entry, version: 5, title: 'Harbour notices v5' }],
+      },
+    });
+    state = useAppStore.getState();
+    expect(state.pagesCatalog?.[0]).toMatchObject({ version: 5, title: 'Harbour notices v5' });
+    expect(state.pagesCatalogUpdatedMs).toBe(1_767_500_400_000);
+
+    useAppStore.getState().handleEvent({ v: 1, type: 'page_catalog', data: { entries: 'nope' } });
+    expect(useAppStore.getState().pagesCatalog?.[0]?.version).toBe(5);
+  });
+
+  it('lets verified/opened site values supersede the hint after an explicit open', async () => {
+    await useAppStore.getState().loadPagesCatalog();
+    const hint = useAppStore.getState().pagesCatalog?.find((entry) => entry.site === DEMO_SITE_KEY);
+    expect(hint).toBeDefined();
+    expect(catalogHintView(hint!, useAppStore.getState().pagesSites, Date.now()).superseded).toBe(false);
+
+    await useAppStore.getState().openPageAt(DEMO_SITE_KEY, DEMO_SITE_INDEX);
+    const state = useAppStore.getState();
+    const view = catalogHintView(hint!, state.pagesSites, Date.now());
+    expect(view.superseded).toBe(true);
+    expect(view.demo).toBe(true);
+    expect(view.version).toBe(7);
+    expect(view.pages).toBe(5);
+    expect(view.bytes).toBe(1_794);
+  });
+
+  it('reports a no-bridge state without calling fetch', async () => {
+    const { calls } = liveFetch();
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'offline',
+      pagesCatalog: null,
+      pagesCatalogFailure: null,
+    });
+    await useAppStore.getState().loadPagesCatalog();
+    const state = useAppStore.getState();
+    expect(calls).toEqual([]);
+    expect(state.pagesCatalog).toBeNull();
+    expect(state.pagesCatalogFailure?.kind).toBe('offline');
+    expect(state.pagesCatalogFailure?.retryable).toBe(true);
+  });
+
+  it('refreshes the demo catalog with the fresh filter and keeps the state usable', async () => {
+    await useAppStore.getState().loadPagesCatalog({ fresh: true });
+    const state = useAppStore.getState();
+    expect(state.pagesCatalogFailure).toBeNull();
+    expect(state.pagesCatalog).toHaveLength(2);
+    expect(state.pagesCatalog?.every((hint) => hint.fresh !== false)).toBe(true);
+  });
+
+  it('loads only the catalog route on refresh, never a site/page/block route', async () => {
+    const { calls, impl } = liveFetch();
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'connected',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesCatalog: null,
+      pagesCatalogFailure: null,
+    });
+    await useAppStore.getState().loadPagesCatalog({ fresh: true });
+    expect(impl).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['http://127.0.0.1:8787/api/pages/catalog?fresh=1&limit=50']);
+    expect(calls.some((url) => url.includes('/api/pages/sites'))).toBe(false);
+    expect(useAppStore.getState().pagesCatalog).toEqual([]);
+  });
+
+  it('clears the bridge catalog after confirmation and reports the count', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    liveFetch((url, init) => {
+      calls.push({ url, method: init?.method ?? 'GET' });
+      if (init?.method === 'DELETE') {
+        return new Response(JSON.stringify({ cleared: 2 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ updated_ms: 1, entries: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    useAppStore.setState({
+      mode: 'live',
+      connection: 'connected',
+      settings: { bridgeUrl: 'http://127.0.0.1:8787', token: '', demoForced: false },
+      pagesCatalog: demoCatalogHints(),
+      pagesCatalogFailure: null,
+      pagesCatalogClearing: false,
+      pagesCatalogHidden: [DEMO_SITE_KEY],
+      pagesCatalogBlocked: [],
+      toasts: [],
+    });
+
+    await useAppStore.getState().clearBridgeCatalog();
+    const state = useAppStore.getState();
+    expect(calls).toEqual([{ url: 'http://127.0.0.1:8787/api/pages/catalog', method: 'DELETE' }]);
+    expect(state.pagesCatalog).toEqual([]);
+    expect(state.pagesCatalogUpdatedMs).toBeNull();
+    expect(state.pagesCatalogClearing).toBe(false);
+    expect(state.pagesCatalogHidden).toEqual([DEMO_SITE_KEY]);
+    expect(state.toasts.some((toast) => toast.title === 'Catalog cleared')).toBe(true);
   });
 });

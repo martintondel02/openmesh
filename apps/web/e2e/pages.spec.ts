@@ -9,7 +9,7 @@ test.describe('pages', () => {
     await expect(article.getByRole('heading', { name: 'Trail notes' })).toBeVisible();
 
     // The demo fixture is presented as an example, never as "Checked".
-    await expect(page.getByText('Example site', { exact: true })).toBeVisible();
+    await expect(page.getByText('Example site', { exact: true }).first()).toBeVisible();
     await expect(page.getByText(/Bundled example · no bridge or radio/)).toBeVisible();
     await expect(page.getByText('Checked', { exact: true })).toHaveCount(0);
 
@@ -31,7 +31,7 @@ test.describe('pages', () => {
     await page.reload();
     await expect(article.getByRole('heading', { name: 'Trail notes' })).toBeVisible();
     await expect(page.getByText(/Saved .*opens offline/)).toBeVisible();
-    await expect(page.getByText('Example site', { exact: true })).toBeVisible();
+    await expect(page.getByText('Example site', { exact: true }).first()).toBeVisible();
   });
 
   test('rejects web URLs in the mesh address bar and shows an actionable error', async ({ page }) => {

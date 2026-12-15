@@ -4,16 +4,28 @@
  * The bytes come from `content/pages/fixtures/text-site/blocks/*.cbor` (embedded as a
  * verbatim base64 copy, guarded by a byte-parity test) and the metadata comes from the
  * fixture's generated `site.json`/`expected.json`. That makes the demo exercise the real
- * CBOR reader and the real page list, rather than a made-up example.
+ * CBOR reader and the real page list, rather than a made-up example. The Discover demo
+ * also derives its three hints from `content/pages/fixtures/catalog/expected.json`; the
+ * two illustrative rows are marked EXAMPLE and have no site behind them.
  *
  * The browser does not re-check the Ed25519 manifest signature (the bridge owns that),
  * so the demo is labelled as an example site, never as "Checked".
  */
 
+import catalogFixture from '../../../../../content/pages/fixtures/catalog/expected.json';
 import expectedFixture from '../../../../../content/pages/fixtures/text-site/expected.json';
 import siteFixture from '../../../../../content/pages/fixtures/text-site/site.json';
-import type { PageSiteDetail, PageSiteSummary, PageSourcePage, PageSummary, PagesSource } from '../../types/pages';
+import type {
+  PageCatalogHint,
+  PageCatalogSnapshot,
+  PageSiteDetail,
+  PageSiteSummary,
+  PageSourcePage,
+  PageSummary,
+  PagesSource,
+} from '../../types/pages';
 import { PagesApiError } from './api';
+import { sortCatalogHints } from './catalog';
 import { base64ToBytes } from './cbor';
 import { FIXTURE_PAGE_BLOCKS } from './fixture-blocks';
 import { parsePageDocumentCbor } from './om-page';
@@ -73,12 +85,77 @@ async function sha256Hex(bytes: Uint8Array): Promise<string | null> {
 }
 
 /**
+ * Deterministic demo catalog for the Discover panel (pages-catalog.md §10.3).
+ *
+ * The first row is the bundled checked-in example site. The other two use the
+ * documented TEST-only keys/limits from the catalog fixture but are explicitly marked
+ * as illustrative rows with no site behind them (`exampleOnly`), so the UI never offers
+ * an Open action that would pretend to fetch a site. All three are labelled EXAMPLE in
+ * the app; timestamps are relative to the supplied clock so the demo also shows one
+ * fresh, one recent and one expired hint without a bridge.
+ */
+export function demoCatalogHints(nowMs: number = Date.now()): PageCatalogHint[] {
+  const hour = 3_600_000;
+  const day = 24 * hour;
+  const entries = catalogFixture.catalog.entries as ReadonlyArray<{
+    site: string;
+    version: number;
+    title: string;
+    pages: number;
+    bytes: number;
+    channel?: string;
+  }>;
+  return sortCatalogHints(
+    entries.map((entry) => {
+      const primary = entry.site === DEMO_SITE_KEY;
+      const exampleRank = entries.filter((candidate) => candidate.site !== DEMO_SITE_KEY).findIndex(
+        (candidate) => candidate.site === entry.site,
+      );
+      const updatedMs = nowMs - (primary ? 2 * hour : exampleRank === 0 ? 20 * hour : 8 * day);
+      const expiresMs = primary || exampleRank === 0 ? nowMs + 2 * day : nowMs - hour;
+      return {
+        site: entry.site,
+        version: primary ? DEMO_SITE_VERSION : entry.version,
+        title: primary ? demoFixtureTitle() : entry.title.replace(' (TEST)', ' — EXAMPLE'),
+        pages: primary ? DEMO_FIXTURE_PAGES.length : entry.pages,
+        bytes: primary
+          ? expectedFixture.pages.reduce((total, page) => total + page.size, 0)
+          : entry.bytes,
+        updatedMs,
+        expiresMs,
+        channel: entry.channel ?? null,
+        description: primary
+          ? 'Bundled example: the checked-in page fixture. Opening it uses no bridge and no radio.'
+          : 'EXAMPLE row: shows what a Public Mesh catalog hint looks like. No site exists behind this test key.',
+        source: 'example',
+        firstSeenMs: nowMs - (primary ? 3 * hour : 26 * hour),
+        lastSeenMs: updatedMs,
+        fresh: primary || exampleRank === 0,
+        demo: primary,
+        exampleOnly: !primary,
+      };
+    }),
+  );
+}
+
+/**
  * Demo pages source. It never touches the network: the bytes are bundled with the app.
  * A block that does not hash to the fixture manifest is refused as a tamper case.
  */
 export class DemoPagesSource implements PagesSource {
   async listSites(): Promise<PageSiteSummary[]> {
     return [demoFixtureSiteSummary()];
+  }
+
+  async getCatalog(options: { fresh?: boolean; limit?: number } = {}): Promise<PageCatalogSnapshot> {
+    const nowMs = Date.now();
+    const all = demoCatalogHints(nowMs);
+    const filtered =
+      options.fresh === true
+        ? all.filter((hint) => hint.fresh !== false && !(hint.expiresMs !== null && hint.expiresMs <= nowMs))
+        : all;
+    const limit = Math.min(50, Math.max(1, Math.floor(options.limit ?? 50)));
+    return { updatedMs: nowMs, entries: filtered.slice(0, limit) };
   }
 
   async getSite(siteKey: string): Promise<PageSiteDetail> {

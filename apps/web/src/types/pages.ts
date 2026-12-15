@@ -276,6 +276,65 @@ export interface PagesCatalogResult {
   failure: PageFailure | null;
 }
 
+/**
+ * One **hint** from the unsigned Public Mesh site catalog (pages-catalog.md §10.1/§10.3).
+ *
+ * Nothing here is provenance: `title`, `pages`, `bytes`, `updated_ms`, `expires_ms`,
+ * `channel`, `description`, `fresh` and the seen times are publisher claims that the
+ * bridge stores without a signature. Opening a site fetches its signed manifest through
+ * the existing reader; verified manifest values then replace the hint in the UI.
+ */
+export interface PageCatalogHint {
+  /** Full 64-hex Ed25519 site key from the hint. */
+  site: string;
+  version: number;
+  title: string;
+  pages: number;
+  bytes: number;
+  /** Author-asserted update time; display/sort only. */
+  updatedMs: number | null;
+  /** Optional claim; an expired hint is never evidence about the signed site. */
+  expiresMs: number | null;
+  /** Optional 8-byte public home-channel hint, as 16 lowercase hex characters. */
+  channel: string | null;
+  description: string | null;
+  /** Bridge source tag (`announce` / `manual`); `unknown` when absent. */
+  source: string;
+  firstSeenMs: number | null;
+  lastSeenMs: number | null;
+  /**
+   * The bridge's freshness decision, or `null` when it did not report one. The client
+   * never invents freshness from a clock it does not own.
+   */
+  fresh: boolean | null;
+  /** Client-only: bundled demo row for the checked-in example site. */
+  demo?: boolean;
+  /** Client-only: illustrative demo row with no site behind its key (never openable). */
+  exampleOnly?: boolean;
+}
+
+/** `GET /api/pages/catalog` after normalisation. */
+export interface PageCatalogSnapshot {
+  updatedMs: number | null;
+  entries: PageCatalogHint[];
+}
+
+/** A `page_catalog` WS event: one validated hint document, never a page fetch trigger. */
+export interface PageCatalogEvent extends PageCatalogSnapshot {
+  /** `SHA-256` of the canonical catalog bytes, when the bridge exposes it. */
+  id: string | null;
+  receivedMs: number | null;
+}
+
+/** Result of loading the bridge hint list for the Discover panel. */
+export interface PageCatalogResult {
+  entries: PageCatalogHint[];
+  updatedMs: number | null;
+  failure: PageFailure | null;
+  /** False when the current source cannot list catalog hints (for example offline). */
+  available: boolean;
+}
+
 /** One cached site's version line in the local cache report (pages.md §8.2). */
 export interface PagesCacheSiteVersion {
   site: string;
@@ -324,4 +383,11 @@ export interface PagesSource {
    * instead of inventing bytes.
    */
   getBlock?(siteKey: string, block: string): Promise<PageBlockBytes>;
+  /**
+   * Optional unsigned catalog hint list (`GET /api/pages/catalog`). A source without it
+   * (or without a bridge link) gets the explicit "no catalog" state, never an invented list.
+   */
+  getCatalog?(options?: { fresh?: boolean; limit?: number }): Promise<PageCatalogSnapshot>;
+  /** Optional local hint clear (`DELETE /api/pages/catalog`). Returns the cleared count. */
+  clearCatalog?(): Promise<number>;
 }

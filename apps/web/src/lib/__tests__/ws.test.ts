@@ -75,6 +75,7 @@ describe('ws: envelope parser', () => {
       'page_site',
       'page_fetch_progress',
       'page_cache',
+      'page_catalog',
       'send_result',
       'contact_url',
       'channel_url',

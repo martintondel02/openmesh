@@ -38,6 +38,7 @@ const KNOWN_WS_TYPES = new Set([
   'page_site',
   'page_fetch_progress',
   'page_cache',
+  'page_catalog',
   'send_result',
   'cancel_result',
   'message_cancelled',

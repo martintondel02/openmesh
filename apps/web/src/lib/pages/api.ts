@@ -15,6 +15,9 @@
 import type {
   BridgePagesCacheReport,
   PageBlockBytes,
+  PageCatalogEvent,
+  PageCatalogHint,
+  PageCatalogSnapshot,
   PageSiteDetail,
   PageSiteSummary,
   PageSourcePage,
@@ -23,7 +26,7 @@ import type {
   PageAssetSummary,
 } from '../../types/pages';
 import { isValidPagePath, isValidSiteKey, shortSiteKey } from './address';
-import { parsePageDocumentCbor, parsePageDocumentCborBase64, parsePageDocumentJson } from './om-page';
+import { parsePageDocumentCbor, parsePageDocumentCborBase64, parsePageDocumentJson, sanitizePageText } from './om-page';
 
 export class PagesApiError extends Error {
   readonly status: number;
@@ -284,6 +287,148 @@ function normalizeBridgeCacheReport(raw: unknown): BridgePagesCacheReport {
     evictions: Math.max(0, num(raw, 'evictions', 'evicted') ?? 0),
     privateBytes: Math.max(0, num(raw, 'private_bytes') ?? num(session, 'bytes') ?? 0),
     privatePages: Math.max(0, num(raw, 'private_pages', 'private_entries') ?? num(session, 'blocks') ?? 0),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* v0.9 Public Mesh site catalog (unsigned hints)                     */
+/* ------------------------------------------------------------------ */
+
+/** The client never asks for more hints than the bridge contract's documented default. */
+export const CATALOG_LIMIT_DEFAULT = 50;
+export const CATALOG_LIMIT_MAX = 50;
+/** One catalog document holds at most eight entries (pages-catalog.md §5.1). */
+export const CATALOG_EVENT_MAX_ENTRIES = 8;
+export const CATALOG_MAX_TITLE_CHARS = 64;
+export const CATALOG_MAX_DESCRIPTION_CHARS = 160;
+export const CATALOG_MAX_ENTRY_PAGES = 8;
+export const CATALOG_MAX_ENTRY_BYTES = 65_536;
+const CATALOG_CHANNEL_RE = /^[0-9a-f]{16}$/;
+
+function catalogText(record: Record<string, unknown>, ...keys: string[]): string | null {
+  const value = str(record, ...keys);
+  if (!value) return null;
+  const clean = sanitizePageText(value).trim();
+  return clean.length > 0 ? clean : null;
+}
+
+function catalogClampedText(
+  record: Record<string, unknown>,
+  limit: number,
+  ...keys: string[]
+): string | null {
+  const value = catalogText(record, ...keys);
+  return value ? Array.from(value).slice(0, limit).join('') : null;
+}
+
+function catalogInt(
+  record: Record<string, unknown>,
+  min: number,
+  max: number,
+  ...keys: string[]
+): number | null {
+  const value = num(record, ...keys);
+  if (value === null) return null;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+/**
+ * Timestamps use 0 as the bridge's "no value" sentinel (for example `updated_ms: 0`
+ * for an empty catalog), so never render it as 1 January 1970.
+ */
+function catalogTimestamp(record: Record<string, unknown>, ...keys: string[]): number | null {
+  const value = catalogInt(record, 0, Number.MAX_SAFE_INTEGER, ...keys);
+  return value !== null && value > 0 ? value : null;
+}
+
+/**
+ * The JSON encoding of the optional 8-byte `channel` hint is not pinned by the
+ * contract yet. The UI accepts the same lowercase-hex form used by the checked-in
+ * fixture/public-channel id and drops anything else instead of guessing.
+ */
+function catalogChannel(record: Record<string, unknown>): string | null {
+  const value = str(record, 'channel', 'channel_id');
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  return CATALOG_CHANNEL_RE.test(normalized) ? normalized : null;
+}
+
+/**
+ * Normalise one catalog entry from either `GET /api/pages/catalog` or a
+ * `page_catalog` event. Unknown fields are ignored, required identity is validated
+ * and every display bound is clamped. A hint never becomes verified here.
+ */
+export function normalizeCatalogHint(raw: unknown): PageCatalogHint | null {
+  if (!isRecord(raw)) return null;
+  const site = str(raw, 'site_key', 'site', 'key', 'address')?.trim().toLowerCase();
+  if (!site || !isValidSiteKey(site)) return null;
+
+  const updatedMs = catalogTimestamp(raw, 'updated_ms', 'updatedMs');
+  const expiresCandidate = catalogTimestamp(raw, 'expires_ms', 'expiresMs');
+  const expiresMs =
+    updatedMs !== null && expiresCandidate !== null && expiresCandidate > updatedMs ? expiresCandidate : null;
+
+  return {
+    site,
+    version: catalogInt(raw, 0, Number.MAX_SAFE_INTEGER, 'version', 'manifest_version') ?? 0,
+    title:
+      catalogClampedText(raw, CATALOG_MAX_TITLE_CHARS, 'title', 'name') ?? `Mesh site ${shortSiteKey(site)}`,
+    pages: catalogInt(raw, 0, CATALOG_MAX_ENTRY_PAGES, 'pages', 'page_count') ?? 0,
+    bytes: catalogInt(raw, 0, CATALOG_MAX_ENTRY_BYTES, 'bytes', 'size') ?? 0,
+    updatedMs,
+    expiresMs,
+    channel: catalogChannel(raw),
+    description: catalogClampedText(raw, CATALOG_MAX_DESCRIPTION_CHARS, 'description', 'summary'),
+    source: catalogClampedText(raw, 32, 'source') ?? 'unknown',
+    firstSeenMs: catalogTimestamp(raw, 'first_seen_ms', 'firstSeenMs'),
+    lastSeenMs: catalogTimestamp(raw, 'last_seen_ms', 'lastSeenMs'),
+    fresh: typeof raw.fresh === 'boolean' ? raw.fresh : null,
+  };
+}
+
+function catalogEntries(
+  value: unknown,
+  limit: number,
+): PageCatalogHint[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const entries: PageCatalogHint[] = [];
+  for (const raw of value) {
+    if (entries.length >= limit) break;
+    const hint = normalizeCatalogHint(raw);
+    if (!hint || seen.has(hint.site)) continue;
+    seen.add(hint.site);
+    entries.push(hint);
+  }
+  return entries;
+}
+
+/**
+ * Parse `GET /api/pages/catalog` safely. The documented shape is
+ * `{updated_ms, entries:[…]}`; a bare array is tolerated for older/newer bridges.
+ * Unknown fields are ignored, invalid entries are dropped and the list is capped.
+ */
+export function parseCatalogResponse(raw: unknown): PageCatalogSnapshot {
+  const record = isRecord(raw) ? raw : {};
+  const list = Array.isArray(raw) ? raw : record.entries;
+  return {
+    updatedMs: isRecord(raw) ? catalogTimestamp(raw, 'updated_ms', 'updatedMs') : null,
+    entries: catalogEntries(list, CATALOG_LIMIT_MAX),
+  };
+}
+
+/**
+ * Parse a `page_catalog` WS event (pages-catalog.md §10.1). The event reports one
+ * validated hint document. It carries no page bytes and this parser never fetches
+ * anything; an unknown/malformed event is dropped (`null`).
+ */
+export function parsePageCatalogEvent(raw: unknown): PageCatalogEvent | null {
+  if (!isRecord(raw) || !Array.isArray(raw.entries)) return null;
+  return {
+    id: hashHex(raw, 'id', 'catalog_id'),
+    receivedMs: catalogTimestamp(raw, 'received_ms', 'receivedMs'),
+    updatedMs: catalogTimestamp(raw, 'updated_ms', 'updatedMs'),
+    entries: catalogEntries(raw.entries, CATALOG_EVENT_MAX_ENTRIES),
   };
 }
 
@@ -553,5 +698,33 @@ export class PagesRestClient implements PagesSource {
 
   async getCache(): Promise<BridgePagesCacheReport> {
     return normalizeBridgeCacheReport(await this.request('/api/pages/cache'));
+  }
+
+  /**
+   * List the bridge's local catalog hints (`GET /api/pages/catalog?fresh=1&limit=50`).
+   *
+   * `fresh: true` asks the bridge to filter stale/expired hints; omit it to include
+   * them (the client marks stale/expired rows itself). This is a hint cache, not a
+   * browsing history and not a site list; no site manifest or page body is fetched.
+   */
+  async getCatalog(options: { fresh?: boolean; limit?: number } = {}): Promise<PageCatalogSnapshot> {
+    const params = new URLSearchParams();
+    if (options.fresh === true) params.set('fresh', '1');
+    const requested = Number.isFinite(options.limit) ? Math.floor(options.limit as number) : CATALOG_LIMIT_DEFAULT;
+    const limit = Math.min(CATALOG_LIMIT_MAX, Math.max(1, requested));
+    params.set('limit', String(limit));
+    const payload = await this.request(`/api/pages/catalog?${params.toString()}`);
+    return parseCatalogResponse(payload);
+  }
+
+  /**
+   * Clear the bridge's local hint table (`DELETE /api/pages/catalog`). This never
+   * touches sites, cached page bodies, saved copies or the local hidden/blocked lists.
+   * The bridge may answer `{cleared:N}`; a missing count is reported as zero.
+   */
+  async clearCatalog(): Promise<number> {
+    const payload = await this.request('/api/pages/catalog', { method: 'DELETE' });
+    if (!isRecord(payload)) return 0;
+    return catalogInt(payload, 0, Number.MAX_SAFE_INTEGER, 'cleared', 'deleted', 'count') ?? 0;
   }
 }

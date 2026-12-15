@@ -20,6 +20,7 @@ import type {
   PageSummary,
   PagesCacheReport,
   PagesCatalogEntry,
+  PageCatalogResult,
   PagesCatalogResult,
   PagesSource,
 } from '../../types/pages';
@@ -122,6 +123,45 @@ export class PagesRepository {
         failure: this.classify(error, { endpoint: 'catalog' }),
       };
     }
+  }
+
+  /**
+   * Load the unsigned Public Mesh catalog hints (`GET /api/pages/catalog`).
+   *
+   * This never calls `getSite`/`getPage`: a hint list is display data, and opening a
+   * listed site stays an explicit user action through `openPageAddress`. A source
+   * without catalog support gets the explicit "not available" state instead of an
+   * invented list.
+   */
+  async catalogHints(options: { fresh?: boolean; limit?: number } = {}): Promise<PageCatalogResult> {
+    if (!this.source.getCatalog) {
+      return {
+        entries: [],
+        updatedMs: null,
+        failure: failureFromApiError(
+          new PagesApiError('This bridge does not expose public site catalog hints.', 404, 'unsupported'),
+          { endpoint: 'catalog' },
+        ),
+        available: false,
+      };
+    }
+    try {
+      const snapshot = await this.source.getCatalog.call(this.source, options);
+      return { entries: snapshot.entries, updatedMs: snapshot.updatedMs, failure: null, available: true };
+    } catch (error) {
+      return {
+        entries: [],
+        updatedMs: null,
+        failure: this.classify(error, { endpoint: 'catalog' }),
+        available: true,
+      };
+    }
+  }
+
+  /** Clear the bridge's hint table (`DELETE /api/pages/catalog`); null when unsupported. */
+  async clearCatalogHints(): Promise<number | null> {
+    if (!this.source.clearCatalog) return null;
+    return this.source.clearCatalog.call(this.source);
   }
 
   async openPageAddress(input: string): Promise<PageOpenResult> {

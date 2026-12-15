@@ -551,6 +551,11 @@ export const HELP_TIPS: Record<string, HelpTipContent> = {
     why: 'Airtime is shared with everyone nearby, so pages are small and fetched only on an explicit tap.',
     topic: 'radio-and-region',
   },
+  'pages.catalog': {
+    what: 'Discover lists small public site hints heard on the Public Mesh. A hint is an unsigned claim, not a signed site.',
+    why: 'It gives you a way in without an address, but only opening a site fetches its signed page list and checks the signature. Nothing opens or downloads until you choose Open, and private sites never appear in a catalog.',
+    topic: 'pages',
+  },
 
   /* ---------------- generic ---------------- */
   'common.help': {

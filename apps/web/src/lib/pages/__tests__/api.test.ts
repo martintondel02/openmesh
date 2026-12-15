@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CATALOG_EVENT_MAX_ENTRIES,
+  CATALOG_LIMIT_MAX,
   PagesApiError,
   PagesRestClient,
   normalizePageSiteEvent,
+  parseCatalogResponse,
   parsePageCacheEvent,
+  parsePageCatalogEvent,
 } from '../api';
 import { failureFromApiError, unsupportedVersionFailure } from '../failures';
 import { FIXTURE_PAGE_BLOCKS } from '../fixture-blocks';
@@ -466,5 +470,173 @@ describe('pages REST client', () => {
       .catch((cause: unknown) => cause);
     expect(error).toBeInstanceOf(PagesApiError);
     expect((error as PagesApiError).code).toBe('timeout');
+  });
+});
+
+describe('v0.9 public site catalog REST + WS', () => {
+  const CATALOG_ENTRY = {
+    site_key: SITE,
+    version: 7,
+    title: 'Trail notes hint',
+    pages: 5,
+    bytes: 1_794,
+    updated_ms: 1_767_225_600_000,
+    expires_ms: 1_767_830_400_000,
+    channel: 'a16d63142854cef4',
+    description: 'A public trail notice board.',
+    source: 'announce',
+    first_seen_ms: 1_767_225_900_000,
+    last_seen_ms: 1_767_226_000_000,
+    fresh: true,
+    future_field: 'ignored',
+  };
+
+  it('GETs /api/pages/catalog with fresh=1&limit=50 and normalises the documented fields', async () => {
+    const { calls, impl } = fakeFetch(() => json({ updated_ms: 1_767_226_100_000, entries: [CATALOG_ENTRY] }));
+    const snapshot = await new PagesRestClient({ baseUrl: BASE, token: TOKEN, fetchImpl: impl }).getCatalog({
+      fresh: true,
+      limit: 50,
+    });
+
+    expect(calls[0]!.url).toBe(`${BASE}/api/pages/catalog?fresh=1&limit=50`);
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(headers['X-OpenMesh-Client']).toBe('web');
+    expect(snapshot.updatedMs).toBe(1_767_226_100_000);
+    expect(snapshot.entries).toHaveLength(1);
+    expect(snapshot.entries[0]).toEqual({
+      site: SITE,
+      version: 7,
+      title: 'Trail notes hint',
+      pages: 5,
+      bytes: 1_794,
+      updatedMs: 1_767_225_600_000,
+      expiresMs: 1_767_830_400_000,
+      channel: 'a16d63142854cef4',
+      description: 'A public trail notice board.',
+      source: 'announce',
+      firstSeenMs: 1_767_225_900_000,
+      lastSeenMs: 1_767_226_000_000,
+      fresh: true,
+    });
+  });
+
+  it('omits fresh by default and clamps the requested limit to 1..50', async () => {
+    const { calls, impl } = fakeFetch(() => json({ updated_ms: 1, entries: [] }));
+    const client = new PagesRestClient({ baseUrl: BASE, fetchImpl: impl });
+    await client.getCatalog();
+    await client.getCatalog({ limit: 999 });
+    await client.getCatalog({ limit: 0 });
+    expect(calls[0]!.url).toBe(`${BASE}/api/pages/catalog?limit=50`);
+    expect(calls[1]!.url).toBe(`${BASE}/api/pages/catalog?limit=${CATALOG_LIMIT_MAX}`);
+    expect(calls[2]!.url).toBe(`${BASE}/api/pages/catalog?limit=1`);
+  });
+
+  it('drops malformed entries, dedupes site keys, caps the list and clamps display bounds', async () => {
+    const generated = Array.from({ length: CATALOG_LIMIT_MAX + 5 }, (_, index) => ({
+      site_key: index.toString(16).padStart(64, '0'),
+      version: index,
+      title: `Hint ${index}`,
+      pages: 1,
+      bytes: 1,
+      updated_ms: 1_000 + index,
+      source: 'announce',
+      fresh: true,
+    }));
+    const malformed = [
+      { site_key: 'not-a-key', title: 'bad', pages: 1, bytes: 1 },
+      { site_key: 'f'.repeat(64), title: 'ok', version: -3, pages: 99, bytes: 999_999, channel: 'zz' },
+    ];
+    const snapshot = parseCatalogResponse({
+      updated_ms: 5_000,
+      entries: [
+        ...malformed,
+        ...generated,
+        { site_key: generated[0]!.site_key, title: 'duplicate', version: 999, pages: 1, bytes: 1 },
+        'nope',
+        null,
+      ],
+    });
+
+    expect(snapshot.entries).toHaveLength(CATALOG_LIMIT_MAX);
+    expect(snapshot.updatedMs).toBe(5_000);
+    expect(snapshot.entries[0]).toMatchObject({ site: 'f'.repeat(64), version: 0, pages: 8, bytes: 65_536 });
+    expect(snapshot.entries[0]?.channel).toBeNull();
+    expect(snapshot.entries[1]?.site).toBe(generated[0]!.site_key);
+    expect(snapshot.entries.some((entry) => entry.title === 'duplicate')).toBe(false);
+  });
+
+  it('sanitises catalog text, clamps title/description and ignores an invalid expiry', () => {
+    const snapshot = parseCatalogResponse({
+      entries: [
+        {
+          site_key: SITE,
+          title: `${'A'.repeat(80)}\u0000\u202e`,
+          description: 'B'.repeat(200),
+          pages: 2,
+          bytes: 20,
+          updated_ms: 2_000,
+          expires_ms: 1_000,
+          channel: 'A16D63142854CEF4',
+          fresh: false,
+        },
+      ],
+    });
+    const hint = snapshot.entries[0]!;
+    expect(hint.title).toBe('A'.repeat(64));
+    expect(hint.description).toBe('B'.repeat(160));
+    expect(hint.expiresMs).toBeNull();
+    expect(hint.channel).toBe('a16d63142854cef4');
+    expect(hint.fresh).toBe(false);
+    expect(hint.source).toBe('unknown');
+  });
+
+  it('tolerates a bare catalog array and reports an unknown freshness without inventing one', () => {
+    const snapshot = parseCatalogResponse([CATALOG_ENTRY]);
+    expect(snapshot.updatedMs).toBeNull();
+    expect(snapshot.entries).toHaveLength(1);
+    expect(parseCatalogResponse(null).entries).toEqual([]);
+    expect(parseCatalogResponse({ entries: 'nope' }).entries).toEqual([]);
+    expect(parseCatalogResponse({ updated_ms: 0, entries: [] }).updatedMs).toBeNull();
+  });
+
+  it('clears the bridge catalog with DELETE and reads the cleared count', async () => {
+    const { calls, impl } = fakeFetch(() => json({ cleared: 3 }));
+    const cleared = await new PagesRestClient({ baseUrl: BASE, token: TOKEN, fetchImpl: impl }).clearCatalog();
+    expect(cleared).toBe(3);
+    expect(calls[0]!.url).toBe(`${BASE}/api/pages/catalog`);
+    expect(calls[0]!.init?.method).toBe('DELETE');
+
+    const empty = await new PagesRestClient({
+      baseUrl: BASE,
+      fetchImpl: fakeFetch(() => json({})).impl,
+    }).clearCatalog();
+    expect(empty).toBe(0);
+  });
+
+  it('parses a page_catalog event, validates its id and caps it at one document', () => {
+    const entries = Array.from({ length: CATALOG_EVENT_MAX_ENTRIES + 3 }, (_, index) => ({
+      ...CATALOG_ENTRY,
+      site_key: index.toString(16).padStart(64, '0'),
+      version: index,
+    }));
+    const event = parsePageCatalogEvent({
+      id: 'd'.repeat(64),
+      received_ms: 1_767_226_200_000,
+      entries,
+      future_field: true,
+    });
+    expect(event).not.toBeNull();
+    expect(event?.id).toBe('d'.repeat(64));
+    expect(event?.receivedMs).toBe(1_767_226_200_000);
+    expect(event?.entries).toHaveLength(CATALOG_EVENT_MAX_ENTRIES);
+    expect(event?.entries[0]).toMatchObject({ site: '0'.repeat(64), fresh: true, source: 'announce' });
+
+    expect(parsePageCatalogEvent({ id: 'short', entries: [], received_ms: 0 })?.id).toBeNull();
+    expect(parsePageCatalogEvent({ id: 'short', entries: [], received_ms: 0 })?.receivedMs).toBeNull();
+    expect(parsePageCatalogEvent({ entries: [] })?.entries).toEqual([]);
+    expect(parsePageCatalogEvent({ id: 'd'.repeat(64) })).toBeNull();
+    expect(parsePageCatalogEvent(null)).toBeNull();
+    expect(parsePageCatalogEvent([])).toBeNull();
   });
 });

@@ -43,10 +43,20 @@ import { BackboneRestClient } from '../lib/backbone-api';
 import { applyPeerEvent, buildBackboneConnectionString, buildFallbackSetup, mergeBackboneConfig, normalizeBackboneConfig, normalizeBackboneSetup } from '../lib/backbone';
 import type { SetupRecommendation, SetupRole, SetupState, QuickSetupRequest, QuickSetupResult, OnboardingState, OnboardingDraft } from '../types/setup';
 import type { ActivityEntry } from '../types/agents';
-import type { BridgePagesCacheReport, PageDocument, PageFailure, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
+import type { BridgePagesCacheReport, PageCatalogHint, PageDocument, PageFailure, PageLoadedImage, PageOpenResult, PageProvenance, PageSiteDetail, PageSiteUpdate, PageSummary, PagesCacheReport, PagesCatalogEntry } from '../types/pages';
 import { PagesCache } from '../lib/pages/cache';
 import { PagesImageCache } from '../lib/pages/images';
-import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent } from '../lib/pages/api';
+import { PagesRestClient, normalizePageSiteEvent, parsePageCacheEvent, parsePageCatalogEvent } from '../lib/pages/api';
+import {
+  CATALOG_BLOCKED_STORAGE_KEY,
+  CATALOG_HIDDEN_STORAGE_KEY,
+  loadCatalogLists,
+  mergeCatalogHints,
+  saveCatalogSiteList,
+  sortCatalogHints,
+  withCatalogSite,
+  withoutCatalogSite,
+} from '../lib/pages/catalog';
 import { DemoPagesSource } from '../lib/pages/demo';
 import { PagesRepository, pageAddress } from '../lib/pages/repository';
 import { formatOmAddress } from '../lib/pages/address';
@@ -446,6 +456,15 @@ export interface AppState {
   pagesCacheLoading: boolean;
   /** Set by the shell address-bar button so the Pages screen focuses its input. */
   pagesFocusAddress: boolean;
+  /* v0.9 Public Mesh catalog hints (unsigned discovery; never provenance). */
+  pagesCatalog: PageCatalogHint[] | null;
+  pagesCatalogUpdatedMs: number | null;
+  pagesCatalogLoading: boolean;
+  pagesCatalogFailure: PageFailure | null;
+  pagesCatalogClearing: boolean;
+  /** Local-only hidden/blocked site keys, persisted in localStorage. */
+  pagesCatalogHidden: string[];
+  pagesCatalogBlocked: string[];
 
   /* actions */
   bootstrap: () => Promise<void>;
@@ -532,6 +551,16 @@ export interface AppState {
   updatePagesSite: () => Promise<void>;
   loadPagesCache: () => Promise<void>;
   clearPagesCache: () => void;
+  /** Load the unsigned Public Mesh catalog hints (GET /api/pages/catalog). */
+  loadPagesCatalog: (options?: { fresh?: boolean }) => Promise<void>;
+  /** Local-only: hide a hint from the Discover panel (persisted, restorable). */
+  hideCatalogHint: (site: string) => void;
+  /** Local-only: block a site key from the Discover panel (persisted). */
+  blockCatalogHint: (site: string) => void;
+  unhideAllCatalogHints: () => void;
+  unblockCatalogHint: (site: string) => void;
+  /** Clear the bridge's hint table after an explicit user confirmation. */
+  clearBridgeCatalog: () => Promise<void>;
   consumePagesAddressFocus: () => void;
   pushToast: (toast: Omit<Toast, 'id'>) => void;
   dismissToast: (id: string) => void;
@@ -681,26 +710,26 @@ function applyPagesResult(set: SetState, get: GetState, result: PageOpenResult, 
   if (result.ok) {
     const site = result.site;
     const current = get().pagesSites;
-    const next = current
-      ? sortPagesCatalog([
-          ...current.filter((entry) => entry.site !== site.site),
-          {
-            site: site.site,
-            title: site.title,
-            version: site.version,
-            updatedMs: site.updatedMs,
-            index: site.index,
-            pageCount: site.pages.length || site.pageCount,
-            bytes: site.bytes,
-            verified: site.verified,
-            private: site.private,
-            cachedAtMs: site.cachedAtMs,
-            demo: site.demo,
-            pages: site.pages,
-            cached: result.fromCache || result.cacheStatus !== 'not-saved',
-          },
-        ])
-      : null;
+    // A catalog hint can be opened before the site list has loaded; always add the
+    // opened site so its verified/example values can supersede the hint immediately.
+    const next = sortPagesCatalog([
+      ...(current ?? []).filter((entry) => entry.site !== site.site),
+      {
+        site: site.site,
+        title: site.title,
+        version: site.version,
+        updatedMs: site.updatedMs,
+        index: site.index,
+        pageCount: site.pages.length || site.pageCount,
+        bytes: site.bytes,
+        verified: site.verified,
+        private: site.private,
+        cachedAtMs: site.cachedAtMs,
+        demo: site.demo,
+        pages: site.pages,
+        cached: result.fromCache || result.cacheStatus !== 'not-saved',
+      },
+    ]);
     set({
       pagesPageLoading: false,
       pagesPageFailure: null,
@@ -1109,6 +1138,13 @@ export const useAppStore = create<AppState>()((set, get) => ({
   pagesBridgeCacheFailure: null,
   pagesCacheLoading: false,
   pagesFocusAddress: false,
+  pagesCatalog: null,
+  pagesCatalogUpdatedMs: null,
+  pagesCatalogLoading: false,
+  pagesCatalogFailure: null,
+  pagesCatalogClearing: false,
+  pagesCatalogHidden: loadCatalogLists().hidden,
+  pagesCatalogBlocked: loadCatalogLists().blocked,
   mcpStatus: null,
 
   resolveAttachmentUrl: async (attachmentId, mime) => {
@@ -1606,6 +1642,113 @@ export const useAppStore = create<AppState>()((set, get) => ({
           ? 'There were no saved pages on this device.'
           : `Removed ${cleared.entries} saved page${cleared.entries === 1 ? '' : 's'} from this device. The bridge keeps its own copy.`,
     });
+  },
+
+  loadPagesCatalog: async (options = {}) => {
+    if (get().pagesCatalogLoading) return;
+    const state = get();
+    if (state.mode !== 'demo' && state.connection !== 'connected') {
+      set({
+        pagesCatalogLoading: false,
+        pagesCatalogFailure: offlineFailure(
+          'Public site hints come from your bridge. Connect it in Settings, or open a site address you already have.',
+        ),
+      });
+      return;
+    }
+    set({ pagesCatalogLoading: true, pagesCatalogFailure: null });
+    try {
+      const result = await pagesRepository(state.settings, state.mode).catalogHints({
+        fresh: options.fresh === true,
+        limit: 50,
+      });
+      set({
+        pagesCatalog: result.failure ? get().pagesCatalog : sortCatalogHints(result.entries),
+        pagesCatalogUpdatedMs: result.failure ? get().pagesCatalogUpdatedMs : result.updatedMs,
+        pagesCatalogLoading: false,
+        pagesCatalogFailure: result.failure,
+      });
+    } catch (error) {
+      set({
+        pagesCatalogLoading: false,
+        pagesCatalogFailure: offlineFailure(errorMessage(error)),
+      });
+    }
+  },
+
+  hideCatalogHint: (site) => {
+    const key = site.trim().toLowerCase();
+    if (!key) return;
+    const hidden = withCatalogSite(get().pagesCatalogHidden, key);
+    set({ pagesCatalogHidden: hidden });
+    saveCatalogSiteList(undefined, CATALOG_HIDDEN_STORAGE_KEY, hidden);
+  },
+
+  blockCatalogHint: (site) => {
+    const key = site.trim().toLowerCase();
+    if (!key) return;
+    const blocked = withCatalogSite(get().pagesCatalogBlocked, key);
+    const hidden = withoutCatalogSite(get().pagesCatalogHidden, key);
+    set({ pagesCatalogBlocked: blocked, pagesCatalogHidden: hidden });
+    saveCatalogSiteList(undefined, CATALOG_BLOCKED_STORAGE_KEY, blocked);
+    saveCatalogSiteList(undefined, CATALOG_HIDDEN_STORAGE_KEY, hidden);
+  },
+
+  unhideAllCatalogHints: () => {
+    set({ pagesCatalogHidden: [] });
+    saveCatalogSiteList(undefined, CATALOG_HIDDEN_STORAGE_KEY, []);
+  },
+
+  unblockCatalogHint: (site) => {
+    const blocked = withoutCatalogSite(get().pagesCatalogBlocked, site.trim().toLowerCase());
+    set({ pagesCatalogBlocked: blocked });
+    saveCatalogSiteList(undefined, CATALOG_BLOCKED_STORAGE_KEY, blocked);
+  },
+
+  clearBridgeCatalog: async () => {
+    const state = get();
+    if (state.mode === 'demo' || state.connection !== 'connected' || state.pagesCatalogClearing) return;
+    set({ pagesCatalogClearing: true });
+    try {
+      const cleared = await pagesRepository(state.settings, state.mode).clearCatalogHints();
+      if (cleared === null) {
+        set({
+          pagesCatalogClearing: false,
+          pagesCatalogFailure: {
+            kind: 'unsupported',
+            title: 'This bridge cannot clear catalog hints',
+            message: 'Update the bridge to a version with the public catalog API, then refresh.',
+            helpTopic: 'install',
+            retryable: false,
+          },
+        });
+        return;
+      }
+      set({
+        pagesCatalog: [],
+        pagesCatalogUpdatedMs: null,
+        pagesCatalogClearing: false,
+        pagesCatalogFailure: null,
+      });
+      get().pushToast({
+        kind: 'info',
+        title: 'Catalog cleared',
+        message:
+          cleared === 0
+            ? 'The bridge had no catalog hints stored.'
+            : `Removed ${cleared} unsigned hint${cleared === 1 ? '' : 's'} from the bridge. Sites and saved pages are unchanged.`,
+      });
+    } catch (error) {
+      set({
+        pagesCatalogClearing: false,
+        pagesCatalogFailure: offlineFailure(errorMessage(error)),
+      });
+      get().pushToast({
+        kind: 'warn',
+        title: 'The catalog was not cleared',
+        message: 'The bridge did not answer. Nothing on your device was changed; try again when it is connected.',
+      });
+    }
   },
 
   consumePagesAddressFocus: () => set({ pagesFocusAddress: false }),
@@ -3374,6 +3517,20 @@ export const useAppStore = create<AppState>()((set, get) => ({
       case 'page_cache': {
         const report = parsePageCacheEvent(event.data);
         if (report) set({ pagesBridgeCache: report });
+        break;
+      }
+      case 'page_catalog': {
+        // v0.9 catalog hint document. This is display data only: the event never
+        // triggers a site/page/image fetch. Merge defensively and let the Discover
+        // panel label every row as an unverified hint until a manifest is opened.
+        const eventData = parsePageCatalogEvent(event.data);
+        if (!eventData) break;
+        set({
+          pagesCatalog: mergeCatalogHints(state.pagesCatalog ?? [], eventData.entries),
+          pagesCatalogUpdatedMs:
+            eventData.receivedMs ?? eventData.updatedMs ?? state.pagesCatalogUpdatedMs,
+          pagesCatalogFailure: null,
+        });
         break;
       }
       case 'page_fetch_progress':

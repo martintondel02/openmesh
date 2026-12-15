@@ -20,13 +20,14 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/app';
-import { Badge, Button, EmptyState, IconButton } from '../components/ui/primitives';
+import { Badge, Button, EmptyState, IconButton, SegmentedControl } from '../components/ui/primitives';
 import { ConfirmDialog, Modal } from '../components/ui/overlay';
 import { HelpLink, HelpTip } from '../components/ui/help';
 import { CopyButton } from '../components/ui/signals';
 import { PageRenderer } from '../components/pages/PageRenderer';
 import { PageProvenanceBar } from '../components/pages/PageProvenance';
-import { parseOmAddress, shortSiteKey } from '../lib/pages/address';
+import { CatalogDiscovery } from '../components/pages/CatalogDiscovery';
+import { formatOmAddress, parseOmAddress, shortSiteKey } from '../lib/pages/address';
 import { EXAMPLE_SITE_EXPLANATION, VERIFICATION_EXPLANATION } from '../lib/pages/failures';
 import { DEMO_FIXTURE_TEST_KEY_NOTE, DEMO_SITE_INDEX, DEMO_SITE_KEY } from '../lib/pages/demo';
 import { cn } from '../lib/utils';
@@ -61,8 +62,21 @@ export function PagesScreen() {
   const bridgeCacheFailure = useAppStore((state) => state.pagesBridgeCacheFailure);
   const cacheLoading = useAppStore((state) => state.pagesCacheLoading);
   const pagesUpdates = useAppStore((state) => state.pagesUpdates);
+  const catalogHints = useAppStore((state) => state.pagesCatalog);
+  const catalogUpdatedMs = useAppStore((state) => state.pagesCatalogUpdatedMs);
+  const catalogLoading = useAppStore((state) => state.pagesCatalogLoading);
+  const catalogFailure = useAppStore((state) => state.pagesCatalogFailure);
+  const catalogClearing = useAppStore((state) => state.pagesCatalogClearing);
+  const catalogHidden = useAppStore((state) => state.pagesCatalogHidden);
+  const catalogBlocked = useAppStore((state) => state.pagesCatalogBlocked);
 
   const openPageAddress = useAppStore((state) => state.openPageAddress);
+  const loadPagesCatalog = useAppStore((state) => state.loadPagesCatalog);
+  const hideCatalogHint = useAppStore((state) => state.hideCatalogHint);
+  const blockCatalogHint = useAppStore((state) => state.blockCatalogHint);
+  const unhideAllCatalogHints = useAppStore((state) => state.unhideAllCatalogHints);
+  const unblockCatalogHint = useAppStore((state) => state.unblockCatalogHint);
+  const clearBridgeCatalog = useAppStore((state) => state.clearBridgeCatalog);
   const openPageAt = useAppStore((state) => state.openPageAt);
   const loadPageImage = useAppStore((state) => state.loadPageImage);
   const loadPagesSites = useAppStore((state) => state.loadPagesSites);
@@ -76,6 +90,7 @@ export function PagesScreen() {
   const setScreen = useAppStore((state) => state.setScreen);
 
   const advanced = uiMode === 'advanced';
+  const [asideTab, setAsideTab] = useState<'sites' | 'discover'>('discover');
   const [addressInput, setAddressInput] = useState(activeAddress ?? '');
   const [confirmAddress, setConfirmAddress] = useState<string | null>(null);
   const [siteInfoOpen, setSiteInfoOpen] = useState(false);
@@ -92,7 +107,8 @@ export function PagesScreen() {
     if (connection === 'idle' || connection === 'connecting') return;
     void loadPagesSites();
     void loadPagesCache();
-  }, [connection, mode, loadPagesSites, loadPagesCache]);
+    void loadPagesCatalog();
+  }, [connection, mode, loadPagesSites, loadPagesCache, loadPagesCatalog]);
 
   // Deep link (?site=<key>&path=<page>) or the bundled demo example, once per visit.
   useEffect(() => {
@@ -151,6 +167,20 @@ export function PagesScreen() {
     void openPageAt(entry.site, entry.index || 'index');
   };
 
+  /** Catalog hints use the existing address flow, which fetches and verifies the manifest. */
+  const openCatalogHint = (site: string) => {
+    void openPageAddress(formatOmAddress(site));
+  };
+
+  const refreshAside = () => {
+    if (asideTab === 'discover') {
+      void loadPagesCatalog({ fresh: true });
+      return;
+    }
+    void loadPagesSites();
+    void loadPagesCache();
+  };
+
   const retry = () => {
     if (activeAddress) void openPageAddress(activeAddress);
     else if (addressInput.trim()) void openPageAddress(addressInput.trim());
@@ -160,28 +190,76 @@ export function PagesScreen() {
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
       {/* Site catalog */}
       <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.06] bg-ink-925/40 lg:w-[306px] lg:border-b-0 lg:border-r">
-        <div className="flex items-center gap-2 px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-100">
-              Mesh sites
-              <HelpTip helpKey="pages.address" label="Mesh site addresses" />
-            </h2>
-            <p className="mt-0.5 truncate text-3xs text-slate-500">
-              {mode === 'demo' ? 'Bundled example — no bridge needed' : 'Known to this bridge, plus saved pages'}
-            </p>
+        <div className="px-4 py-3">
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-100">
+                {asideTab === 'discover' ? 'Discover' : 'Mesh sites'}
+                <HelpTip
+                  helpKey={asideTab === 'discover' ? 'pages.catalog' : 'pages.address'}
+                  label={asideTab === 'discover' ? 'Public site catalog' : 'Mesh site addresses'}
+                />
+              </h2>
+              <p className="mt-0.5 truncate text-3xs text-slate-500">
+                {asideTab === 'discover'
+                  ? mode === 'demo'
+                    ? 'Bundled hints — no bridge needed'
+                    : 'Unsigned Public Mesh hints'
+                  : mode === 'demo'
+                    ? 'Bundled example — no bridge needed'
+                    : 'Known to this bridge, plus saved pages'}
+              </p>
+            </div>
+            <IconButton
+              icon={RefreshCw}
+              label={asideTab === 'discover' ? 'Refresh public site hints' : 'Refresh mesh sites'}
+              size="sm"
+              onClick={refreshAside}
+            />
           </div>
-          <IconButton
-            icon={RefreshCw}
-            label="Refresh mesh sites"
-            size="sm"
-            onClick={() => {
-              void loadPagesSites();
-              void loadPagesCache();
-            }}
+          <SegmentedControl<'sites' | 'discover'>
+            value={asideTab}
+            onChange={setAsideTab}
+            ariaLabel="Sites or Discover"
+            className="mt-2"
+            options={[
+              { value: 'sites', label: 'Sites', icon: HardDrive, count: sites?.length },
+              { value: 'discover', label: 'Discover', icon: Compass, count: catalogHints?.length },
+            ]}
           />
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          {asideTab === 'discover' ? (
+            <div className="pt-1">
+              <CatalogDiscovery
+                mode={mode}
+                bridgeConnected={connection === 'connected'}
+                hints={catalogHints}
+                loading={catalogLoading}
+                clearing={catalogClearing}
+                failure={catalogFailure}
+                updatedMs={catalogUpdatedMs}
+                hidden={catalogHidden}
+                blocked={catalogBlocked}
+                verifiedSites={sites}
+                advanced={advanced}
+                onOpen={openCatalogHint}
+                onHide={hideCatalogHint}
+                onBlock={blockCatalogHint}
+                onUnhideAll={unhideAllCatalogHints}
+                onUnblock={unblockCatalogHint}
+                onRefresh={() => void loadPagesCatalog({ fresh: true })}
+                onClearBridge={() => void clearBridgeCatalog()}
+                onOpenSettings={() => setScreen('settings')}
+                onFocusAddress={() => {
+                  inputRef.current?.focus();
+                  inputRef.current?.select();
+                }}
+              />
+            </div>
+          ) : (
+            <>
           {sitesLoading && !sites ? (
             <div className="flex items-center gap-2 px-2 py-6 text-2xs text-slate-500">
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -323,6 +401,8 @@ export function PagesScreen() {
               />
             </div>
           ) : null}
+            </>
+          )}
         </div>
 
         <div className="border-t border-white/[0.06] px-3 py-2.5">

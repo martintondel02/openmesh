@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   DEMO_FIXTURE_PAGES,
   DEMO_FIXTURE_TEST_KEY_NOTE,
@@ -98,6 +98,32 @@ describe('demo pages from the golden fixture', () => {
       expect(cached.provenance.demo).toBe(true);
       expect(cached.provenance.cachedAtMs).toBe(1_000);
     }
+  });
+
+  it('lists catalog hints without opening a site, fetching a page or loading an image', async () => {
+    const source = new DemoPagesSource();
+    const siteSpy = vi.spyOn(source, 'getSite');
+    const pageSpy = vi.spyOn(source, 'getPage');
+    const repository = new PagesRepository({
+      source,
+      cache: new PagesCache({ storage: new MemoryPageCacheStorage() }),
+    });
+
+    const result = await repository.catalogHints();
+    expect(result.failure).toBeNull();
+    expect(result.available).toBe(true);
+    expect(result.entries).toHaveLength(3);
+    expect(result.entries[0]).toMatchObject({
+      site: DEMO_SITE_KEY,
+      title: 'Trail notes',
+      pages: 5,
+      bytes: 1_794,
+      demo: true,
+      exampleOnly: false,
+    });
+    expect(result.entries.slice(1).every((hint) => hint.exampleOnly === true)).toBe(true);
+    expect(siteSpy).not.toHaveBeenCalled();
+    expect(pageSpy).not.toHaveBeenCalled();
   });
 
   it('lists the example in the demo catalog', async () => {
