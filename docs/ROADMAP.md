@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v0.9.0** · last updated **2026-12-15**
+**Status:** living document · current release **v1.0.0** · last updated **2026-12-15**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -47,20 +47,22 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v0.7.2](https://github.com/martintondel02/openmesh/releases/tag/v0.7.2) | 2026-12-13 | **Security hardening + Public Mesh release** | Post-audit hardening fixes, identity seed encrypted at rest, Public Mesh channel + confirmed factory reset, AVIF/WebP images and smaller tiers, media cancel/pacing reliability |
 | [v0.8.0](https://github.com/martintondel02/openmesh/releases/tag/v0.8.0) | 2026-12-14 | **OpenWeb Pages MVP + device indicators** | Signed OMPage v1 sites over existing resources, bridge page store + REST/WS API + flow-C pull, CLI `pages` tools, web `om://` reader/browser/cache, MCP pages tools, configurable light/sound/button indicators, four-board firmware CI |
 | [v0.9.0](https://github.com/martintondel02/openmesh/releases/tag/v0.9.0) | 2026-12-15 | **Pages at speed** | Block-level deltas + version manifests, image tiers in bundles, public-mesh site catalog with bridge/CLI/web discovery, opt-in repeater page cache, Android renderer parity with Rust-core-verified provenance, `pages serve`, Playwright e2e |
+| [v1.0.0](https://github.com/martintondel02/openmesh/releases/tag/v1.0.0) | 2026-12-15 | **v1.0 engineering gates (owner QA/review pending)** | Composite `(sender,msg_id)` keys end to end, opt-in OBB/2 mutual-auth backbone flag, Android + firmware data-safety hardening, identity backup/restore, Playwright e2e in CI, Vite 8, release automation |
 
-**Today:** v0.9.0 is the current tagged release, shipped from `main`. It delivers "Pages at
-speed" on top of the v0.8.0 Pages MVP: block-level deltas and version manifests, image tiers inside
-bundles, the public-mesh site catalog with bridge ingest/REST/WS plus CLI verbs and a web Discover
-UI, the opt-in repeater/room-server page cache, Android renderer parity with Rust-core-verified
-manifest provenance, `pages serve`, and the Playwright end-to-end suite. The tree carries **566
-Rust tests**, **555 web tests**, **223 Android JVM test methods** and **71 firmware host cases
-(4,275 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change —
-pages, deltas and catalogs ride existing resource MIME paths. Honest caveats: the first-load target
-is still a **computed estimate** (≤ 15 s channel airtime for a 3.5 KiB first paint at
-`MEDIUM_FAST`), not a field measurement; the five-page update delta is **1,003 B on the wire**
-(291 B carried payload), so the ROADMAP's "100–800 B" wording needs an owner metric decision; and
-OpenWeb mirroring is **not shipped** — ADR-0019 is proposed and implementation waits for owner
-sign-off. Field QA, signed-APK keystore secrets and external security review remain owner-gated.
+**Today:** v1.0.0 is the current tagged release, shipped from `main`. It is the **v1.0
+engineering-complete** release, not yet a "recommended for real use" field release: all
+agent-implementable v1.0 gates are in, while the owner-only gates are explicitly outstanding. On
+top of v0.9 "Pages at speed" (deltas, image tiers, catalog/discovery, repeater cache, Android
+renderer parity, `pages serve`, Playwright), v1.0 adds composite `(sender, msg_id)` keys end to end
+(bridge schema v2 migration plus engine/FFI step 2), opt-in OBB/2 mutual-auth backbone sessions
+behind a default-off `protocol` flag, the Android and firmware ADR-0017 data-safety work,
+passphrase-encrypted identity backup/restore, Vite 8, and release automation with a version checker
+and runbook. The tree carries **628 Rust tests**, **569 web tests**, **274 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical
+since v0.5 and OMP/1 has no wire change. **Owner-gated, not claimed complete:** real-radio field QA
+(the first-load target is still a computed ≤ 15 s estimate, not a measurement), signed-APK
+keystore secrets, external crypto/security review of OBB/2 and the identity-backup format,
+ADR-0015/0016 owner acceptance, ADR-0017 device/hardware QA, the delta-envelope metric decision
+(1,003 B on the wire / 291 B carried), and OpenWeb mirroring (ADR-0019 sign-off pending).
 
 ---
 
@@ -165,7 +167,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
     [mirroring contract](design/pages-mirroring.md) are proposed; implementation waits for owner
     sign-off, so v0.9.0 ships without it and documents the gap.
 
-#### v1.0 — Field-ready *(dependent on hardware; 4–8 weeks elapsed)*
+#### v1.0 — Field-ready *(engineering shipped in v1.0.0, 2026-12-15; owner QA/review outstanding)*
 
 - Real-radio field validation: range/profile/duty, text + ack, media round-trip, store-forward via
   repeater, backbone + Openflare, power budget — the honest gate before "recommended for real use".
@@ -188,9 +190,19 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   review. Release automation landed: `scripts/check_versions.py` fails CI on version drift,
   `scripts/release.py` is a dry-run-first bump tool (never runs git) and
   [`docs/operations/release.md`](operations/release.md) is the owner runbook.
-- Exit criteria: field report with measured numbers and dated limitations; reproducible signed
-  release; e2e suite green in CI (shipped in v0.9.0, extended here); security review findings
-  triaged and fixed.
+- Engineering status in v1.0.0:
+  - [x] composite `(sender, msg_id)` storage keys and migrations (bridge schema v2 + engine/FFI
+    step 2, compatibility layer for old FFI callers).
+  - [x] OBB/2 handshake/session module, `protocol` config + CLI flag and live listener/link wiring,
+    default **off**, refusing to downgrade; activation deliberately waits on external review.
+  - [x] Android and firmware data-safety work with host/JVM test coverage (device/hardware QA
+    pending).
+  - [x] Playwright e2e in CI; identity backup/export UX; release automation, version checker and
+    runbook; Vite 8.
+  - [ ] real-radio field report with measured numbers and dated limitations — **owner/hardware**.
+  - [ ] reproducible **signed** release APK — **owner keystore/secrets**.
+  - [ ] external crypto/security review findings triaged and fixed — **owner/external review**;
+    this also gates flipping OBB/2's default and the ADR-0015/0016/0019 acceptances.
 
 #### v1.1 — Apps & interop *(2–4 focused weeks)*
 

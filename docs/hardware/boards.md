@@ -1,6 +1,6 @@
 # OpenMesh hardware support
 
-**Status:** v0.9.0 · normative for the four reference boards
+**Status:** v1.0.0 · normative for the four reference boards
 **Firmware:** `firmware/` (PlatformIO, C++17) · **Flashers:** `apps/flasher/` (web), `tools/flash/` (CLI)
 
 OpenMesh v0.1 supports four reference boards. All four run the same firmware codebase; the board
@@ -237,7 +237,7 @@ Source: Heltec schematic and vendor variant definitions.
 
 Source: `firmware/boards/board.h` (the shared capability table the board files copy) and the
 per-board pins above. **Status of this behaviour:** unreleased working-tree change on top of
-v0.9.0 (released). The normative pattern model is
+v1.0.0 (released). The normative pattern model is
 [indicators.md §3](../design/indicators.md).
 
 | Board | Notification LED | Colour | Other LED | Buzzer | Charge-done sense | Indicator defaults |

@@ -14,7 +14,7 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Roadmap:** shipped through **v0.9.0** · next: **Field-ready** (v1.0) →
+> **Roadmap:** shipped through **v1.0.0** · next: **owner QA/review + Apps & interop** (v1.1) →
 > [visual roadmap & milestones](docs/ROADMAP.md)
 
 **Docs:** [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -37,7 +37,7 @@ LoRa boards, repeater nodes that extend range and store messages for people who 
 local bridge daemon, and web/desktop/Android clients with chat, group chats, a live map, location
 sharing, media, and an AI-native control plane.
 
-**What you get today (v0.9.0):**
+**What you get today (v1.0.0):**
 
 - 🔐 **Encrypted text and group channels** over a 240-byte-frame LoRa protocol, with ACKs, retries,
   store-and-forward repeaters and golden-vector conformance between Rust and C++.
@@ -77,7 +77,7 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 
 ---
 
-## Feature status (v0.9.0)
+## Feature status (v1.0.0)
 
 | Area | Status |
 | --- | --- |
@@ -96,10 +96,11 @@ Every screenshot is the real client in demo mode (`?demo=1`) — no mockups.
 | **Firmware** — T1000-E, RAK4631 solar, SenseCAP Solar P1, Heltec Tracker | ✅ source + CI matrix, field QA pending |
 | **Flashers** — browser (WebSerial/UF2) + Linux CLI | ✅ |
 | **Pages at speed (v0.9)** — block deltas/version manifests, image tiers, public-mesh catalog, repeater cache, Android renderer parity | ✅ v0.9.0; mirroring awaits ADR-0019 sign-off |
-| **Later: OMP/2, NomadNet bridge** — ratchets, directed routing, interop | 🗺️ [roadmap](docs/ROADMAP.md) |
+| **v1.0 engineering gates** — composite keys, OBB/2 behind a default-off flag, Android/firmware data safety, identity backup, Playwright e2e, release automation | ✅ v1.0.0; owner field QA / signed-APK keystore / external review pending |
+| **Later: Apps & interop (v1.1), OMP/2, NomadNet bridge** | 🗺️ [roadmap](docs/ROADMAP.md) |
 
-**Verified at this tag:** 566 Rust tests · 555 web tests · 223 Android JVM test methods · 71 firmware host
-cases (4,275 assertions) · 20 help topics · `check_docs`/`check_help`/`check_openapi` green · CI,
+**Verified at this tag:** 628 Rust tests · 569 web tests · 274 Android JVM test methods · 75 firmware host
+cases (4,463 assertions) · 20 help topics · `check_docs`/`check_help`/`check_openapi` green · CI,
 Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
 
 ---
@@ -264,7 +265,7 @@ pipeline and secure presets as the web client.
 
 ```bash
 # use the latest APK from Releases (debug builds in CI; signed release APKs when keystore is configured)
-adb install openmesh-v0.9.0-android-debug.apk
+adb install openmesh-v1.0.0-android-debug.apk
 # open the app → onboarding → pair your radio (BLE or USB) → send a message
 ```
 

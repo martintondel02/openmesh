@@ -5,7 +5,21 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-15
+
+OpenMesh 1.0.0 — **engineering-complete, owner QA/review still outstanding**. This release closes
+the v1.0 engineering gates on top of the v0.8 Pages MVP and v0.9 "Pages at speed": sender-scoped
+composite storage keys end to end (bridge schema v2 migration + engine/FFI step 2), opt-in OBB/2
+mutual-auth backbone sessions behind a default-off flag, the Android and firmware ADR-0017
+data-safety work with host/JVM tests, passphrase-encrypted identity backup/restore, the Playwright
+end-to-end suite in CI, Vite 8, and release automation/version-check tooling. **No OMP/1 wire
+change**: golden vectors are byte-identical.
+
+This is not yet a "recommended for real use" field release: real-radio field QA, the signed-APK
+keystore, external crypto/security review of OBB/2 and the identity-backup format, ADR-0015/0016
+owner acceptance, ADR-0017 device/hardware QA, the delta-envelope metric decision and OpenWeb
+mirroring (ADR-0019 sign-off) remain owner-gated. See
+[`docs/operations/release.md`](docs/operations/release.md) §2.
 
 ### Changed
 - Web: Vite 6 → Vite 8.4 (Rolldown). The `manualChunks` chunk groups migrate to
