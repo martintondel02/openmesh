@@ -320,6 +320,16 @@ fn write_seed_with_material(path: &Path, seed: &[u8; 32], material: Option<&[u8]
         .with_context(|| format!("writing identity seed {}", path.display()))
 }
 
+/// Persist a caller-supplied seed at `path`, preserving the configured at-rest scheme.
+///
+/// Used by the confirmed identity restore: it reuses the exact envelope writer (0600 atomic
+/// rename, `OPENMESH_IDENTITY_KEY_FILE` sealing) instead of duplicating the format. Nothing is
+/// logged; the seed and derived key buffers stay in the caller's zeroizing wrappers.
+pub(crate) fn write_seed(path: &Path, seed: &[u8; 32]) -> Result<()> {
+    let material = identity_key_material()?;
+    write_seed_with_material(path, seed, material.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,8 +1,9 @@
 # OpenMesh Backbone Mode (OBB/1, opt-in OBB/2)
 
 **Status:** OBB/1 normative for v0.2.0; multiple outbound links (§7b) normative for v0.7.0;
-OBB/2 (§3b) **proposed, opt-in, not externally reviewed and not wired into the live listener in
-this build** (see §3b.8). Default stays `protocol: "v1"`.
+OBB/2 (§3b) **implemented and wired behind the opt-in `protocol: "v2"|"auto"` flag, not externally
+reviewed and never enabled by default** (see §3b.8). Default stays `protocol: "v1"`; OBB/1 bytes
+and the OMP/1 radio wire are unchanged.
 **Applies to:** `crates/openmesh-bridge` (server + client), `apps/web` (control panel),
 `tools/flash`/installers (deployment), `docs/INSTALL.md`
 **Related:** [PROTOCOL.md](PROTOCOL.md) (OMP/1 frames), [WEBSOCKET-API.md](WEBSOCKET-API.md) §8
@@ -113,11 +114,15 @@ necessarily the source of every frame it relays.
 ---
 ---
 
-## 3b. OBB/2 — mutually authenticated, encrypted sessions (opt-in, proposed)
+## 3b. OBB/2 — mutually authenticated, encrypted sessions (opt-in, implemented, unreviewed)
 
-**Status:** proposed implementation behind the `protocol` flag. OBB/2 has **not** been externally
-reviewed and MUST NOT be enabled by default. ADR 0016 is the design contract; this section is the
-wire contract for the `obb2` module (`crates/openmesh-bridge/src/transport/backbone/obb2.rs`).
+**Status:** implemented and wired behind the `protocol` flag; **not externally reviewed** and
+MUST NOT be enabled by default. The listener performs the OBB/2 handshake, enforces
+pin/token/allowlist checks and runs sealed sessions when `protocol: "v2"`; the link connector dials
+OBB/2 for `v=2`. `auto` follows the explicit policy in §3b.1. ADR 0016 is the design contract; this
+section is the wire contract for the `obb2` module
+(`crates/openmesh-bridge/src/transport/backbone/obb2.rs`) and its live wiring
+(`server.rs`/`client.rs`).
 OBB/2 replaces the OBB/1 "shared token + node id in `hello`" trust with proof of the Ed25519 node
 identity on both sides, ephemeral X25519 key agreement and sealed records. The OMP/1 radio wire is
 **unchanged** (§3b.7).
@@ -137,12 +142,30 @@ connection string carries the requested revision as `v=1`, `v=2` or `v=auto`; an
 * A v2 client that offers `obb/2` and receives an OBB/1 `challenge` MUST refuse the connection
   (`downgrade refused`). It MUST NOT send the OBB/1 HMAC or accept OBB/1 frames.
 * `auto` is the migration mode only. An `auto` client may retry over OBB/1 **only** when the peer
-  does not speak OBB/2 (`server_full`, `unsupported_version`, or a clean EOF). Pin mismatches,
-  identity/signature failures, token failures and allowlist rejects are never retried over OBB/1.
+  does not speak OBB/2 (`server_full`, `unsupported_version`, a clean EOF, or a v1 `challenge` in
+  answer to a v2 hello, which is a downgrade attempt and counts as "no v2" for `auto` only). Pin
+  mismatches, identity/signature failures, token failures and allowlist rejects are never retried
+  over OBB/1.
 * OBB/2 refuses tokenless `open` mode: a server without a token rejects with `auth_failed:
   bad_token`, and a client without a token does not connect at all.
 * Server identity pinning is mandatory in v2: a client without `node=` (the expected server node
   id) refuses with `pin required`; a different server identity is rejected with `pin mismatch`.
+
+**Implemented `auto` policy.** The migration mode is deliberately asymmetric and bounded:
+
+* **Listener (`auto`):** decode the first OBB control message exactly once. An `obb/2` hello runs
+  the OBB/2 handshake; anything that decodes as a legacy `hello` runs the unchanged OBB/1
+  handshake. There is no in-band fallback after a v2 hello: a v2 peer that fails authentication is
+  refused, never renegotiated as OBB/1. A `v2` listener refuses a legacy hello with
+  `auth_failed: unsupported_version`; a `v1` listener refuses an `obb/2` hello through the
+  unchanged OBB/1 rejection path (`auth_failed: server_full`).
+* **Client (`v=auto`):** prefer OBB/2. It attempts OBB/2 only when the connection string carries
+  both a token and `node=` (the mandatory pin); without them it uses OBB/1 directly and logs that
+  OBB/2 cannot be attempted. If OBB/2 fails because the peer does not speak it
+  (`unsupported_version`, `server_full`, a clean EOF, or a v1 challenge/downgrade answer), the
+  client dials **once more** with a fresh TCP connection and completes OBB/1. Pin mismatches,
+  identity/signature failures, token failures, allowlist rejects, timeouts and protocol errors are
+  never retried over OBB/1.
 
 ### 3b.2 Handshake sequence
 
@@ -275,12 +298,17 @@ the "PROTO_VERSION-style note" required by ADR 0016 §2: the revision lives here
 
 **This implementation is not externally reviewed. Do not enable it by default.** In addition:
 
-* The live listener/client wiring is **not** enabled in this build: the backbone manager is
-  constructed without the bridge signing identity (the identity is owned by the engine), so
-  `start_server` refuses `protocol: "v2"` with an explicit error and a `v=2` link refuses to dial
-  rather than silently using OBB/1. `auto` currently serves OBB/1 only. The `obb2` module and its
-  configuration are exercised by in-process duplex tests; wiring the identity capability is the
-  remaining step (report/ADR implementation note).
+* **Activation gate:** OBB/2 is implemented and wired behind the opt-in flag, but it is not
+  externally reviewed and must not become the default. The shipped default remains `v1`. Enabling
+  `v2` is an explicit operator decision; production use waits for external crypto/protocol review
+  and owner acceptance (ADR 0016 §2.6). The bridge shares a narrow signing capability
+  (`BackboneSigner`) with the backbone manager; it exposes node id/public identity/signature
+  operations only, never the identity seed, and the seed is not logged or serialized.
+* `auto` is a **migration** mode, not a security upgrade: an active attacker who can interfere
+  with the first v2 attempt can force the bounded OBB/1 retry. Use it only during an upgrade
+  window, then move both ends to `v2`.
+* A `v1` listener and a `v2` listener are mutually incompatible by design; mixed-version
+  backbones work only through `auto` on both sides during the window.
 * No native TLS and no Web PKI/certificate interop: OBB/2 authenticates the two bridge node
   identities with OMP primitives. It does not claim TLS, X.509, ACME or "HTTPS for backbones".
 * Per-session forward secrecy only (ephemeral X25519). There is no ratchet, rekey, revocation or
@@ -356,9 +384,10 @@ Persisted at `<data-dir>/backbone.json` (mode 0600, created on first run):
   panel's per-peer kick) drops a single peer.
 * `max_peers` rejects new handshakes with `max_peers` once reached.
 * `protocol` selects the OBB wire revision (§3b): `"v1"` (default), `"v2"` or `"auto"`. Changing
-  it affects **new** handshakes; established sessions keep their revision. In this build a `v2`
-  listener refuses to start with an explicit error until the OBB/2 identity wiring lands, so the
-  flag cannot silently fall back to v1. `auto` currently serves OBB/1 only.
+  it affects **new** handshakes without restarting the listener: established sessions keep their
+  revision, and the accept loop reads the policy per connection. A `v2` listener now starts and
+  serves OBB/2; it refuses OBB/1 rather than silently falling back. `auto` serves both revisions
+  under the §3b.1 policy. A `v=2` link requires both a token and `node=` (pin).
 * Values are clamped/validated server-side (`port` 1..65535, `max_peers` 1..256, `name` ≤ 32
   chars, `public_host` ≤ 255 chars, allowlist entries 8-byte node ids, `protocol` one of the
   three literals).
@@ -390,7 +419,7 @@ openmesh://backbone?host=<host>&port=<port>&token=<base64url>&node=<server_node_
 | GET | `/api/backbone/links` | `[{name, mode:"client", enabled, running, connected, connected_at_ms, attempts, last_error, url (token redacted), stats:{frames_in,frames_out,bytes_in,bytes_out}}]` |
 | PUT | `/api/backbone/links/{name}` | Add/update one outbound link `{url, enabled?}`; persists `<data-dir>/backbone-links.json` (0600) and starts/stops its reconnect loop |
 | DELETE | `/api/backbone/links/{name}` | Remove one outbound link and stop its reconnect loop |
-| GET | `/api/backbone/peers` | `[{node_id, name, direction, remote_addr, connected_at_ms, last_seen_ms, frames_in, frames_out, bytes_in, bytes_out, rtt_ms, app_version, auth}]` |
+| GET | `/api/backbone/peers` | `[{node_id, name, direction, remote_addr, connected_at_ms, last_seen_ms, frames_in, frames_out, bytes_in, bytes_out, rtt_ms, app_version, auth}]`; `auth` is `token`, `open`, or `obb/2` for a sealed OBB/2 session |
 | POST | `/api/backbone/config` | Partial update of §5 fields (except token), including `protocol`; returns the new config + `restarted` flag |
 | POST | `/api/backbone/token/rotate` | Returns `{token: "<new base64url>"}` **once**; the old token is invalid immediately for new handshakes. Optional body `{"kick_peers": true}` also disconnects every established peer after the rotation (default `false`) |
 | DELETE | `/api/backbone/peers/:node_id` | Disconnect a peer (`{disconnected:true}`) |
@@ -554,6 +583,7 @@ The web panel renders these with copy buttons and a QR code; the CLI prints the 
 openmesh-bridge backbone [--bind 0.0.0.0] [--port 9443] [--data-dir DIR]
                          [--token-file FILE] [--token TOKEN] [--open]
                          [--max-peers N] [--allowlist ID,ID] [--name NAME]
+                         [--protocol v1|v2|auto]      # v2 = unreviewed, opt-in, default off
                          [--public-host HOST] [--no-store-forward]
                          [--listen 127.0.0.1:8787] [--serve-web DIR] [--print-setup]
 
@@ -630,7 +660,7 @@ Hard rules when exposing a backbone:
 | DoS | per-IP handshake rate limit, 10 s handshake timeout, `max_peers`, per-peer queue cap, 90 s idle close, backpressure on slow peers |
 | Privilege | backbone runs unprivileged, binds a high port, stores config 0600; systemd unit applies `NoNewPrivileges`, `ProtectSystem`, `PrivateTmp` |
 | Replay | handshake nonces are fresh per connection; HMAC binds both nonces and both node ids. OBB/2 adds fresh ephemeral keys, signed transcript binding and strict per-direction record counters |
-| OBB/2 confidentiality/authentication (opt-in) | §3b: mutual Ed25519 proof + ephemeral X25519/HKDF + XChaCha20-Poly1305 sealed records with monotonic counters; mandatory server pinning. **Not externally reviewed, not enabled by default, not wired live in this build.** |
+| OBB/2 confidentiality/authentication (opt-in) | §3b: mutual Ed25519 proof + ephemeral X25519/HKDF + XChaCha20-Poly1305 sealed records with monotonic counters; mandatory server pinning; wired into the listener/client behind `protocol: "v2"|"auto"`. **Not externally reviewed, never enabled by default, still gated on external review + owner acceptance.** |
 | Web PKI / TLS interop | **Not provided.** OBB/2 uses OMP primitives and bridge node identities only; it is not TLS and does not interoperate with certificate-based peers. Terminate TLS in front of the port if that is an operational requirement. |
 
 **What the operator can and cannot see:** metadata (which pseudonymous node ids exchange how many

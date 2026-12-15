@@ -481,6 +481,8 @@ address, and is not returned by the API.
 | GET | `/api/health` | Public liveness probe. |
 | GET | `/api/status` | Same payload as the `status` event. |
 | POST | `/api/admin/reset` | **Confirmed factory reset** (authenticated): clears messages/contacts/channels/nodes/attachments and activity, keeps the API token + radio config, optionally rotates the bridge identity, re-creates Public Mesh, announces and returns counts + the new node id. Body `{ "confirm": "WIPE", "new_identity": true }`; see §5.1. |
+| POST | `/api/identity/backup` | **Export the node identity** (authenticated, `confirm: true`): returns `{ format: "OMBK1", backup: "<base64>", node_id, created_ms, kdf }`. Passphrase-encrypted (Argon2id + XChaCha20-Poly1305), `Cache-Control: no-store`, never returns or logs the seed. Body `{ "confirm": true, "passphrase": "…", "label"?: "…" }`; see §5.3. |
+| POST | `/api/identity/restore` | **Restore a backup** (authenticated, `confirm: true`): verifies the passphrase/envelope, writes the seed atomically (0600) and returns `202 { ok: true, node_id, restart_required: true }`. The running engine keeps the old identity until restart; there is no live rotation. Body `{ "confirm": true, "passphrase": "…", "backup": "<base64>" }`; `409` wrong passphrase/tamper/version; see §5.3. |
 | GET | `/api/config` | Same as the `config` event. |
 | GET | `/api/nodes` | Array of node objects. |
 | GET | `/api/nodes/:id` | One node. |
@@ -582,6 +584,54 @@ invalid path/key, `404` for an unknown site/page or missing block, and `413` for
 bodies or quota violations. A request with `fetch=1` for an uncached site/page returns `202`
 `{ "requested": true, "kind": "manifest"|"block", … }` and reports progress through
 `page_fetch_progress`.
+
+
+### 5.3 Identity backup and restore (v1.0)
+
+Both routes are token-authenticated, confirm-gated (`"confirm": true`, a boolean), body-bounded
+(8 KiB) and rate-limited to 8 attempts per rolling minute per bridge process; a `429` carries
+`Retry-After`. Responses are marked `Cache-Control: no-store, max-age=0`, `Pragma: no-cache` and
+`Referrer-Policy: no-referrer`. Neither route accepts or returns the seed as text; activity-log
+entries are metadata only (`export identity backup`, `restore identity backup (written; restart
+required)`).
+
+```json
+POST /api/identity/backup
+{ "confirm": true, "passphrase": "…", "label": "phone backup" }
+
+200
+{ "format": "OMBK1",
+  "backup": "<base64 OMBK1 envelope>",
+  "node_id": "68102c09d9c0aeca",
+  "created_ms": 1767500000000,
+  "kdf": { "name": "argon2id", "m_cost": 19456, "t_cost": 2, "p_cost": 1,
+           "salt": "<base64 16-byte salt>" } }
+```
+
+The envelope is `magic("OMBK1") || header_len:u32 BE || canonical-CBOR header || ciphertext(48)`.
+The header carries `v`, `kdf`, `salt`, optional `label`, `nonce`, `m_cost`, `p_cost`, `t_cost`,
+`node_id` and `created_ms`; the seed is sealed with XChaCha20-Poly1305 using
+`AAD = "openmesh/v1/identity-backup" || header`. Defaults are the OWASP Argon2id parameters
+(m=19456 KiB, t=2, p=1); import bounds are m=8192–262144 KiB, t=1–10, p=1–8. The full normative
+contract is [`docs/design/identity-backup.md`](../design/identity-backup.md).
+
+```json
+POST /api/identity/restore
+{ "confirm": true, "passphrase": "…", "backup": "<base64 OMBK1 envelope>" }
+
+202
+{ "ok": true, "node_id": "71b2c3d4e5f60718", "restart_required": true }
+```
+
+Restore verifies the magic, exact length, canonical-CBOR header, version, KDF bounds, salt/nonce
+lengths and AEAD tag before writing anything. `400` covers malformed JSON/backup, unknown fields, a
+passphrase outside 8–256 bytes and a structurally invalid envelope; `409` covers a wrong
+passphrase, tampered ciphertext/header (`wrong_passphrase_or_tampered`), an unsupported version/KDF
+and a seed/node-id mismatch; `413` covers an oversized body/envelope. On success the seed file is
+replaced atomically with mode 0600 using the normal at-rest writer, but the **running engine keeps
+the old identity**: no announce, `hello` or snapshot update happens, and contacts/QR codes keep
+referring to the old node id until the bridge restarts. Never describe this route as a live
+identity rotation.
 
 ---
 

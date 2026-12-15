@@ -1,9 +1,10 @@
 //! OBB/2: mutually authenticated, encrypted backbone sessions (ADR 0016).
 //!
-//! **Status: opt-in and not externally reviewed.** OBB/2 is an alternative wire revision for
-//! backbone links. OBB/1 remains the default and the only revision the live listener speaks until
-//! the identity/plumbing in [`super`] is wired (see the module report in the ADR). The OMP/1 radio
-//! wire format is untouched: OBB/2 is bridge-only framing.
+//! **Status: implemented, opt-in and not externally reviewed.** OBB/2 is an alternative wire
+//! revision for backbone links. OBB/1 remains the default and the reviewed transport; the live
+//! listener/connector speak OBB/2 only when the operator selects `protocol: "v2"` (or `auto`
+//! during migration), using the identity capability in [`super::signing`]. The OMP/1 radio wire
+//! format is untouched: OBB/2 is bridge-only framing.
 //!
 //! ## Handshake
 //!
@@ -76,6 +77,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use openmesh_core::{Identity, NodeId, PublicIdentity};
 
 use super::Protocol;
+use super::signing::BackboneSigner;
 use super::wire::{self, ControlMsg, WireError, WireMessage};
 
 /// Protocol string carried in the OBB/2 `hello`.
@@ -357,8 +359,8 @@ impl From<WireError> for SessionError {
 
 /// Client-side OBB/2 handshake parameters.
 pub struct ClientParams<'a> {
-    /// Long-term node identity (proves the claimed node id).
-    pub identity: &'a Identity,
+    /// Long-term node identity capability (proves the claimed node id).
+    pub identity: &'a BackboneSigner,
     pub app: &'a str,
     pub caps: u16,
     /// Bootstrap token; OBB/2 refuses to connect without one.
@@ -370,8 +372,8 @@ pub struct ClientParams<'a> {
 
 /// Server-side OBB/2 handshake parameters.
 pub struct ServerParams<'a> {
-    /// Long-term node identity.
-    pub identity: &'a Identity,
+    /// Long-term node identity capability.
+    pub identity: &'a BackboneSigner,
     pub server_name: &'a str,
     /// Bootstrap token; OBB/2 refuses tokenless `open` mode.
     pub token: Option<[u8; 32]>,
@@ -856,6 +858,25 @@ async fn reject<T, S: AsyncWrite + Unpin>(
     )
     .await;
     Err(HandshakeError::AuthFailed(format!("{reason}: {detail}")))
+}
+
+/// Send an OBB/2 `auth_failed` control message without running a handshake.
+///
+/// The map is `{"type":"auth_failed","reason":...}`, which also decodes as the OBB/1 rejection
+/// control message, so a v1 peer that offered OBB/2 receives a parseable `unsupported_version`
+/// instead of a bare EOF. Reasons never contain token material.
+pub async fn send_auth_failed<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    reason: &str,
+) -> Result<(), HandshakeError> {
+    write_handshake(
+        stream,
+        &HandshakeMsg::AuthFailed {
+            reason: reason.to_string(),
+        },
+        HANDSHAKE_STEP_TIMEOUT,
+    )
+    .await
 }
 
 /// Run the client half of an OBB/2 handshake.

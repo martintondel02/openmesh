@@ -16,6 +16,7 @@
 pub mod client;
 pub mod obb2;
 pub mod server;
+mod signing;
 pub mod wire;
 
 use std::collections::{HashMap, VecDeque};
@@ -28,7 +29,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use openmesh_core::{LinkId, LinkInfo, NodeId, SendMode, util};
@@ -36,6 +37,8 @@ use openmesh_core::{LinkId, LinkInfo, NodeId, SendMode, util};
 use crate::json::event_json;
 use crate::runtime::{ClientCommand, CommandKind, EngineInput, broadcast_event};
 use crate::transport::{Inbound, LinkStats, TransportFrame, TransportHandle, make_link_stats};
+
+pub use signing::BackboneSigner;
 
 /// Upper bound on per-remote-IP handshake rate-limit entries (unique source addresses).
 ///
@@ -811,6 +814,8 @@ pub struct BackboneManager {
     config_path: PathBuf,
     links_path: PathBuf,
     own_node_id: NodeId,
+    /// Narrow OBB/2 signing capability (bridge identity). Never exposes the seed.
+    identity: BackboneSigner,
     api_listen: SocketAddr,
     executable: PathBuf,
     serve_web: Option<PathBuf>,
@@ -837,6 +842,7 @@ impl BackboneManager {
     pub fn new(
         data_dir: PathBuf,
         own_node_id: NodeId,
+        identity: BackboneSigner,
         api_listen: SocketAddr,
         executable: PathBuf,
         serve_web: Option<PathBuf>,
@@ -846,11 +852,17 @@ impl BackboneManager {
         shutdown: watch::Receiver<bool>,
         envelopes: Arc<AtomicUsize>,
     ) -> Arc<Self> {
+        debug_assert_eq!(
+            identity.node_id(),
+            own_node_id,
+            "backbone signing identity must match the bridge node id"
+        );
         let manager = Arc::new(Self {
             config_path: data_dir.join("backbone.json"),
             links_path: data_dir.join("backbone-links.json"),
             data_dir,
             own_node_id,
+            identity,
             api_listen,
             executable,
             serve_web,
@@ -891,6 +903,12 @@ impl BackboneManager {
 
     pub fn own_node_id(&self) -> NodeId {
         self.own_node_id
+    }
+
+    /// Narrow signing capability shared with the OBB/2 listener/client. Public and crate-only
+    /// operations only; the seed is not reachable through this accessor.
+    pub(crate) fn signing_identity(&self) -> &BackboneSigner {
+        &self.identity
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1179,6 +1197,7 @@ impl BackboneManager {
             allowlist: inner.config.allowlist_ids(),
             max_peers: inner.config.max_peers,
             ping_interval_s: inner.config.ping_interval_s,
+            protocol: inner.config.protocol(),
         }
     }
 
@@ -1243,13 +1262,11 @@ impl BackboneManager {
             }
             config
         };
-        // Safety gate until OBB/2 is wired into the listener: never start an OBB/2 listener that
-        // would silently speak OBB/1. `auto` is allowed to serve OBB/1 during the migration window;
-        // v2-capable peers are refused by the v2 client rather than downgraded.
-        if config.protocol() == Protocol::V2 {
+        // The listener needs the bridge signing identity for OBB/2. It is shared (Arc) with the
+        // engine's copy; a mismatch would mean the listener would prove a different node id.
+        if self.identity.node_id() != self.own_node_id {
             return Err(
-                "OBB/2 listener wiring is not enabled in this build (the backbone manager has no \
-                 signing identity yet); set backbone protocol to \"v1\" or \"auto\""
+                "internal error: backbone signing identity does not match the bridge node id"
                     .to_string(),
             );
         }
@@ -1277,7 +1294,18 @@ impl BackboneManager {
             inner.started_at_ms.get_or_insert_with(util::now_ms);
         }
         self.running_flag.store(true, Ordering::Relaxed);
-        tracing::info!(listen = %address, port = bound_port, "backbone listener started");
+        if config.protocol() != Protocol::V1 && config.auth_mode() == AuthMode::Open {
+            tracing::warn!(
+                protocol = config.protocol().as_str(),
+                "OBB/2 refuses tokenless open mode: enable \"auth\": \"token\" or v2 handshakes will be rejected"
+            );
+        }
+        tracing::info!(
+            listen = %address,
+            port = bound_port,
+            protocol = config.protocol().as_str(),
+            "backbone listener started"
+        );
         self.push_store_forward(config.store_forward).await;
         self.broadcast_status().await;
         Ok(())
@@ -2043,7 +2071,7 @@ impl BackboneManager {
                 {
                     "title": "Open the firewall",
                     "commands": [firewall_add.clone(), firewall_reload.clone()],
-                    "note": "Only the OBB/1 port needs to be reachable from the internet."
+                    "note": "Only the backbone TCP port (OBB/1, or OBB/2 when enabled) needs to be reachable from the internet."
                 },
                 crate::setup::exposure_step(port),
                 {
@@ -2066,7 +2094,7 @@ impl BackboneManager {
             "notes": [
                 "OpenMesh payloads are end-to-end encrypted; the backbone relays ciphertext only.",
                 "The token in the connection string is a bearer secret: share it over a trusted channel and rotate it if leaked.",
-                "For hostile networks terminate TLS in front of the OBB/1 port or use WireGuard/Tailscale."
+                "For hostile networks terminate TLS in front of the backbone port or use WireGuard/Tailscale."
             ],
             "panel_url": format!("http://{}/backbone", self.api_listen),
         })
@@ -2101,6 +2129,8 @@ pub(crate) struct ServerHandshakeConfig {
     pub allowlist: Vec<NodeId>,
     pub max_peers: usize,
     pub ping_interval_s: u16,
+    /// Selected OBB wire revision policy for this listener (§3b.1).
+    pub protocol: Protocol,
 }
 
 impl BackboneManager {
@@ -2235,12 +2265,71 @@ impl Drop for PendingHandshakeGuard {
 // Sessions (shared by the server listener and the outbound join client)
 // ---------------------------------------------------------------------------------------------
 
+/// Reader half of a live backbone session: plain OBB/1 framing or OBB/2 sealed records.
+///
+/// The enum is the only place the session loop learns the wire revision. OBB/1 arms call the
+/// unchanged [`wire`] functions, so a `protocol: "v1"` session writes and reads exactly the bytes
+/// it did before OBB/2 existed.
+pub(crate) enum SessionReader {
+    V1(OwnedReadHalf),
+    V2(obb2::SealedReader<OwnedReadHalf>),
+}
+
+impl SessionReader {
+    async fn recv(&mut self) -> Result<Option<WireMessage>, String> {
+        match self {
+            Self::V1(reader) => wire::read_message(reader).await.map_err(|e| e.to_string()),
+            Self::V2(reader) => reader.recv().await.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Writer half of a live backbone session (see [`SessionReader`]).
+pub(crate) enum SessionWriter {
+    V1(OwnedWriteHalf),
+    V2(obb2::SealedWriter<OwnedWriteHalf>),
+}
+
+impl SessionWriter {
+    async fn write_frame(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::V1(writer) => wire::write_frame(writer, bytes)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::V2(writer) => writer.send_frame(bytes).await.map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn write_control(&mut self, message: &ControlMsg) -> Result<(), String> {
+        match self {
+            Self::V1(writer) => wire::write_control(writer, message)
+                .await
+                .map_err(|e| e.to_string()),
+            Self::V2(writer) => writer
+                .send_control(message)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::V1(writer) => {
+                let _ = writer.shutdown().await;
+            }
+            Self::V2(writer) => {
+                let _ = writer.shutdown().await;
+            }
+        }
+    }
+}
+
 /// Run the post-handshake read/write loop for one peer until it closes.
 pub(crate) async fn run_session(
     manager: Arc<BackboneManager>,
     peer: Arc<PeerSession>,
-    read_half: tokio::net::tcp::OwnedReadHalf,
-    mut write_half: OwnedWriteHalf,
+    reader: SessionReader,
+    mut writer: SessionWriter,
     outbound_rx: mpsc::Receiver<PeerOut>,
     ping_interval_s: u16,
     mut shutdown: watch::Receiver<bool>,
@@ -2264,22 +2353,16 @@ pub(crate) async fn run_session(
             };
             let written = match message {
                 PeerOut::Frame(bytes) => {
-                    match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
-                        wire::write_frame(&mut write_half, &bytes),
-                    )
-                    .await
+                    match tokio::time::timeout(SESSION_WRITE_TIMEOUT, writer.write_frame(&bytes))
+                        .await
                     {
                         Ok(result) => result.is_ok(),
                         Err(_) => false,
                     }
                 }
                 PeerOut::Control(msg) => {
-                    match tokio::time::timeout(
-                        SESSION_WRITE_TIMEOUT,
-                        wire::write_control(&mut write_half, &msg),
-                    )
-                    .await
+                    match tokio::time::timeout(SESSION_WRITE_TIMEOUT, writer.write_control(&msg))
+                        .await
                     {
                         Ok(result) => result.is_ok(),
                         Err(_) => false,
@@ -2288,10 +2371,10 @@ pub(crate) async fn run_session(
                 PeerOut::Close(reason) => {
                     let _ = tokio::time::timeout(
                         SESSION_WRITE_TIMEOUT,
-                        wire::write_control(&mut write_half, &ControlMsg::Close { reason }),
+                        writer.write_control(&ControlMsg::Close { reason }),
                     )
                     .await;
-                    let _ = write_half.shutdown().await;
+                    writer.shutdown().await;
                     break;
                 }
             };
@@ -2301,7 +2384,7 @@ pub(crate) async fn run_session(
                 break;
             }
         }
-        let _ = write_half.shutdown().await;
+        writer.shutdown().await;
     });
 
     // Keepalive / idle enforcement task.
@@ -2338,7 +2421,7 @@ pub(crate) async fn run_session(
         }
     });
 
-    let mut reader = read_half;
+    let mut reader = reader;
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -2351,7 +2434,7 @@ pub(crate) async fn run_session(
                 peer.close("session stopped");
                 break;
             }
-            message = wire::read_message(&mut reader) => {
+            message = reader.recv() => {
                 match message {
                     Ok(Some(WireMessage::Frame(bytes))) => {
                         last_seen.store(util::now_ms(), Ordering::Relaxed);
@@ -2384,9 +2467,10 @@ pub(crate) async fn run_session(
                     }
                     Ok(Some(WireMessage::Unknown(_))) => {}
                     Ok(None) => break,
-                    Err(WireError::Io(_)) | Err(WireError::AuthFailed(_)) => break,
-                    Err(e) => {
-                        tracing::debug!(peer = %peer.node_id, error = %e, "backbone session error");
+                    Err(error) => {
+                        // Covers OBB/1 wire errors and every fatal OBB/2 session error (tamper,
+                        // replay/reorder, truncation, wrong kind). The string contains no secrets.
+                        tracing::debug!(peer = %peer.node_id, error = %error, "backbone session error");
                         break;
                     }
                 }
@@ -2504,9 +2588,11 @@ mod tests {
         let (events, _events_rx) = broadcast::channel(1);
         let (commands, _commands_rx) = mpsc::channel(1);
         let (_shutdown_tx, shutdown) = watch::channel(false);
+        let identity = openmesh_core::Identity::from_seed(&[1; 32]);
         BackboneManager::new(
             PathBuf::from("/tmp/openmesh-backbone-limiter-test"),
-            NodeId::new([1; 8]),
+            identity.node_id(),
+            BackboneSigner::new(identity),
             SocketAddr::from(([127, 0, 0, 1], 0)),
             PathBuf::from("openmesh-bridge"),
             None,
@@ -2586,8 +2672,8 @@ mod tests {
         let session = tokio::spawn(run_session(
             manager.clone(),
             peer.clone(),
-            read_half,
-            write_half,
+            SessionReader::V1(read_half),
+            SessionWriter::V1(write_half),
             outbound_rx,
             30,
             shutdown_rx,

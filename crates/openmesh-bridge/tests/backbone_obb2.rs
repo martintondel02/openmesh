@@ -12,7 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use openmesh_bridge::transport::backbone::obb2::{
     self, HandshakeError, HandshakeMsg, Hello, SessionError, WireRevision,
 };
-use openmesh_bridge::transport::backbone::{BackboneConfig, JoinTarget, Protocol, wire};
+use openmesh_bridge::transport::backbone::{
+    BackboneConfig, BackboneSigner, JoinTarget, Protocol, wire,
+};
 use openmesh_core::{Identity, NodeId};
 
 const TOKEN: [u8; 32] = [0x42; 32];
@@ -25,7 +27,7 @@ fn features() -> Vec<&'static str> {
 }
 
 fn params<'a>(
-    identity: &'a Identity,
+    identity: &'a BackboneSigner,
     token: Option<[u8; 32]>,
     allowlist: &'a [NodeId],
 ) -> obb2::ServerParams<'a> {
@@ -60,14 +62,16 @@ async fn handshake(
     allowlist: &[NodeId],
 ) -> Outcome {
     let (mut client_io, mut server_io) = tokio::io::duplex(1 << 16);
+    let client_signer = BackboneSigner::new(client_identity.clone());
+    let server_signer = BackboneSigner::new(server_identity.clone());
     // `features` must outlive the params borrow across the join.
     let features = features();
     let server_params = obb2::ServerParams {
         features: &features,
-        ..params(server_identity, server_token, allowlist)
+        ..params(&server_signer, server_token, allowlist)
     };
     let client_params = obb2::ClientParams {
-        identity: client_identity,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: client_token,
@@ -165,11 +169,12 @@ async fn v2_mutual_auth_and_sealed_frames() {
 async fn v2_missing_token_is_refused_on_both_sides() {
     let client_id = Identity::from_seed(&[1u8; 32]);
     let server_id = Identity::from_seed(&[2u8; 32]);
+    let client_signer = BackboneSigner::new(client_id.clone());
 
     // Client refuses to even start without a bootstrap token.
     let (mut client_io, _server_io) = tokio::io::duplex(1 << 16);
     let client_params = obb2::ClientParams {
-        identity: &client_id,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: None,
@@ -253,7 +258,8 @@ async fn v2_claimed_node_spoof_is_rejected() {
         .await
         .unwrap();
     let allowlist = [victim.node_id()];
-    let server_params = params(&server_id, Some(TOKEN), &allowlist);
+    let server_signer = BackboneSigner::new(server_id.clone());
+    let server_params = params(&server_signer, Some(TOKEN), &allowlist);
     let (server, reply) = tokio::join!(
         obb2::server_handshake(&mut server_io, &server_params),
         wire::read_raw_message(&mut client_io),
@@ -319,10 +325,11 @@ async fn v2_pinning_is_mandatory_and_mismatch_is_fatal() {
     let client_id = Identity::from_seed(&[1u8; 32]);
     let server_id = Identity::from_seed(&[2u8; 32]);
 
+    let client_signer = BackboneSigner::new(client_id.clone());
     // No pin: the client refuses before connecting, and `auto` must not downgrade this.
     let (mut client_io, _server_io) = tokio::io::duplex(1 << 16);
     let params = obb2::ClientParams {
-        identity: &client_id,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: Some(TOKEN),
@@ -373,8 +380,9 @@ async fn v2_downgrade_to_v1_challenge_is_refused() {
     )
     .await
     .unwrap();
+    let client_signer = BackboneSigner::new(client_id.clone());
     let params = obb2::ClientParams {
-        identity: &client_id,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: Some(TOKEN),
@@ -409,7 +417,8 @@ async fn v2_server_refuses_v1_but_auto_accepts_it() {
     )
     .await
     .unwrap();
-    let server_params = params(&server_id, Some(TOKEN), &[]);
+    let server_signer = BackboneSigner::new(server_id.clone());
+    let server_params = params(&server_signer, Some(TOKEN), &[]);
     let (server, reply) = tokio::join!(
         obb2::server_handshake(&mut server_io, &server_params),
         wire::read_message(&mut client_io),
@@ -480,6 +489,8 @@ async fn v2_replay_of_previous_handshake_is_rejected() {
     let client_id = Identity::from_seed(&[1u8; 32]);
     let server_id = Identity::from_seed(&[2u8; 32]);
     let allowlist: [NodeId; 0] = [];
+    let client_signer = BackboneSigner::new(client_id.clone());
+    let server_signer = BackboneSigner::new(server_id.clone());
 
     // Relay the handshake and record the two client messages (hello + proof).
     let (mut client_io, proxy_client) = tokio::io::duplex(1 << 16);
@@ -488,10 +499,10 @@ async fn v2_replay_of_previous_handshake_is_rejected() {
     let features = features();
     let server_params = obb2::ServerParams {
         features: &features,
-        ..params(&server_id, Some(TOKEN), &allowlist)
+        ..params(&server_signer, Some(TOKEN), &allowlist)
     };
     let client_params = obb2::ClientParams {
-        identity: &client_id,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: Some(TOKEN),
@@ -511,7 +522,7 @@ async fn v2_replay_of_previous_handshake_is_rejected() {
     // Replay the recorded hello+proof into a fresh connection: the fresh server nonce and
     // ephemeral key make the old token MAC and signature invalid.
     let (mut replay_client, mut replay_server) = tokio::io::duplex(1 << 16);
-    let server_params = params(&server_id, Some(TOKEN), &allowlist);
+    let server_params = params(&server_signer, Some(TOKEN), &allowlist);
     let replay = async {
         replay_client.write_all(&records[0]).await.unwrap();
         let _challenge = wire::read_raw_message(&mut replay_client)
@@ -544,16 +555,18 @@ async fn v2_tampered_proof_is_rejected() {
     let client_id = Identity::from_seed(&[1u8; 32]);
     let server_id = Identity::from_seed(&[2u8; 32]);
     let allowlist: [NodeId; 0] = [];
+    let client_signer = BackboneSigner::new(client_id.clone());
+    let server_signer = BackboneSigner::new(server_id.clone());
     let (mut client_io, proxy_client) = tokio::io::duplex(1 << 16);
     let (proxy_server, mut server_io) = tokio::io::duplex(1 << 16);
     let relay = tokio::spawn(record_client_records(proxy_client, proxy_server, true));
     let features = features();
     let server_params = obb2::ServerParams {
         features: &features,
-        ..params(&server_id, Some(TOKEN), &allowlist)
+        ..params(&server_signer, Some(TOKEN), &allowlist)
     };
     let client_params = obb2::ClientParams {
-        identity: &client_id,
+        identity: &client_signer,
         app: "obb2-test",
         caps: 0,
         token: Some(TOKEN),

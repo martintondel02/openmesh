@@ -432,7 +432,7 @@ live-editable in the panel (and via `POST /api/backbone/config`), and persisted 
 
 | Knob | Default | What it does | When to change |
 | --- | --- | --- | --- |
-| `max_peers` | spec default (see panel) | hard cap on concurrent OBB/1 peers | raise only after CPU/bandwidth check; lower to reduce attack surface |
+| `max_peers` | spec default (see panel) | hard cap on concurrent backbone peers | raise only after CPU/bandwidth check; lower to reduce attack surface |
 | handshake rate limit | 10/min per remote IP, 30 pending | limits connection churn/brute force | usually leave; VPN deployments make it per-VPN-IP |
 | handshake timeout | 10 s | closes half-open connections | leave |
 | idle timeout | 90 s without traffic | drops dead peers | leave (clients reconnect with backoff) |
@@ -476,26 +476,48 @@ Backbone protocol compatibility: OBB/1 is versioned in the handshake (`obb/1`, `
 keeps it; a future change will be negotiated, and the release notes will say whether mixed-version
 peers work. Keep at least one previous binary on disk for rollback.
 
-### 10.1 OBB/2 opt-in flag and migration (not externally reviewed)
+### 10.1 OBB/2 opt-in (implemented, unreviewed, default off)
 
-OBB/2 is the proposed mutual-authentication/encryption revision in
-[BACKBONE.md §3b](../architecture/BACKBONE.md#3b-obb2--mutually-authenticated-encrypted-sessions-opt-in-proposed).
-**It is not externally reviewed, is not enabled by default and is not wired into the live
-listener in this build.** Do not enable it on a production backbone yet.
+OBB/2 is the mutual-authentication/encryption revision in
+[BACKBONE.md §3b](../architecture/BACKBONE.md#3b-obb2--mutually-authenticated-encrypted-sessions-opt-in-implemented-unreviewed).
+**It is implemented and wired behind the opt-in flag, but it is not externally reviewed, is not
+enabled by default and must not become the default before external crypto/protocol review and
+owner acceptance (ADR 0016).** Do not enable it on a production backbone yet.
 
-What the flag does today:
+What works now:
 
 * `protocol` (`backbone.json`, `POST /api/backbone/config`, `GET /api/backbone`) accepts `v1`
   (default), `v2` and `auto`. A file with an unknown value falls back to `v1`; the API rejects an
-  unknown value.
+  unknown value. `openmesh-bridge backbone --protocol v1|v2|auto` sets it at startup without
+  changing the other config.
 * Connection strings carry `v=1`, `v=2` or `v=auto`. Existing `v=1` strings are unchanged.
-* `protocol: "v2"` on a listener fails to start with an explicit error ("OBB/2 listener wiring is
-  not enabled in this build"). A link with `v=2` refuses to dial rather than silently using OBB/1.
-  This is deliberate: a requested revision must never be downgraded. `auto` currently serves
-  OBB/1 only.
+* A `v2` listener performs the OBB/2 handshake and runs sealed sessions; it refuses an OBB/1
+  handshake (`unsupported_version`). A `v=2` link requires both the token and `node=` (server
+  pin), and refuses an OBB/1 answer instead of downgrading. `auto` follows the documented policy:
+  a listener dispatches once from the first hello (v2 hello → OBB/2, legacy hello → OBB/1); a
+  client prefers OBB/2 and retries once over OBB/1 only when the peer does not speak OBB/2.
+* Peer rows report `auth: "obb/2"` for sealed sessions (`token`/`open` stay the OBB/1 labels).
 * No OMP/1 radio change: firmware, `PROTO_VERSION` and golden vectors are untouched.
 
-When OBB/2 is activated (after owner acceptance and external review), the intended migration is:
+Try it on a test pair (never on the only production link):
+
+1. Server (or set it live): `openmesh-bridge backbone --protocol v2 ...` or
+   `POST /api/backbone/config {"protocol": "v2"}`. Changing the value affects new handshakes; a
+   restart is not required. Check `GET /api/backbone` reports `"protocol": "v2"`.
+2. Client: re-issue the connection string with `node=<server_node_id>&v=2` (the panel/`--print-setup`
+   does this) and update the link (`PUT /api/backbone/links/{name}`), or run
+   `openmesh-bridge join '<...&node=...&v=2>'`.
+3. Verify `GET /api/backbone/peers` shows `"auth": "obb/2"` on both ends and frames flow.
+4. Revert to `v1` with the same flag or API call; established sessions keep their revision until
+   they reconnect, so kick peers (`DELETE /api/backbone/peers/{node_id}`) or restart if you need
+   them renegotiated immediately.
+
+Warnings: unreviewed code; both ends of every link must speak v2; `auto` is migration-only and an
+active attacker can force its bounded v1 retry; the token is still a bearer bootstrap secret; OBB/2
+is not TLS/Web PKI, does not pad records and provides per-session forward secrecy only. Keep the
+firewall/VPN/TLS hygiene in §6.
+
+Migration after review/acceptance:
 
 1. Upgrade every bridge on the link first; keep `protocol: "v1"` and existing `v=1` URLs.
 2. Switch the **server** to `protocol: "auto"` for the upgrade window (accepts both revisions).
@@ -508,7 +530,8 @@ When OBB/2 is activated (after owner acceptance and external review), the intend
 6. Keep the previous binary for rollback. There is no in-band downgrade from a v2 peer.
 
 Operational checks: `GET /api/backbone` reports `protocol`; peer rows report the session
-authentication label (`token`/`open` for OBB/1, OBB/2 when wired). `auth_failures` and the panel's
+authentication label (`token`/`open` for OBB/1, `obb/2` for a sealed OBB/2 session).
+`auth_failures` and the panel's
 peer table remain the first place to look after a protocol change. Never expose the API port
 (§9b); OBB/2 does not replace firewall/VPN hygiene, and it is **not** TLS/Web-PKI interoperability.
 
@@ -612,6 +635,10 @@ openmesh-cli backbone disconnect <node_id>
 
 # Onboarding output without starting the daemon
 openmesh-bridge backbone --data-dir ~/.openmesh --print-setup
+
+# OBB/2 opt-in (unreviewed; see §10.1): server + client
+openmesh-bridge backbone --data-dir ~/.openmesh --protocol v2
+openmesh-bridge join 'openmesh://backbone?host=...&port=9443&token=...&node=<server_id>&v=2'
 ```
 
 Secret reminder: on the `backbone` subcommand, `--token-file`/`--token` provision the **local

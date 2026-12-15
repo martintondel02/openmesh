@@ -1,9 +1,10 @@
 # ADR 0016 — OBB/2 backbone trust model
 
-* **Status:** **proposed — implemented behind the opt-in protocol flag; default stays v1;
+* **Status:** **implemented and wired behind the opt-in `protocol` flag; default stays v1;
   activation pending owner acceptance + external crypto review.** The implementation is not
   externally reviewed and MUST NOT be enabled by default.
-* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; implementation note added 2026-12-15)
+* **Date:** 2026-12-08 (deferred in v0.7.2, 2026-12-13; implementation note added 2026-12-15;
+  live-wiring note added 2026-12-15)
 * **Decision record:** supersedes the trust section of [ADR 0009](0009-backbone-mode.md) for the
   OBB/2 transition; implementation contract for [BACKBONE.md](../architecture/BACKBONE.md)
 * **Related:** [ADR 0003](0003-static-ecdh-then-ratchet.md) (static ECDH),
@@ -86,14 +87,23 @@ authorization; downgrade refusal; bounded handshake sizes/timeouts. It reuses th
 `Identity`/`PublicIdentity`/`dm_key` primitives and adds no dependency and no OMP/1 wire/vector
 change. The normative wire contract is `docs/architecture/BACKBONE.md` §3b.
 
-**Live wiring is deliberately incomplete.** The backbone manager is constructed without the
-bridge signing identity (it is owned by the engine in `lib.rs`), so a `v2` listener refuses to start
-with an explicit error, a `v=2` link refuses to dial instead of silently using OBB/1, and `auto`
-currently serves OBB/1 only. The module and configuration are covered by in-process duplex tests in
-`crates/openmesh-bridge/tests/backbone_obb2.rs`; the remaining step is passing a narrow signing
-capability (or the identity) into `BackboneManager::new` and the link loop in `lib.rs`/`main.rs`,
-then switching the accept loop and session I/O to the sealed codec. A `--protocol` CLI flag is also
-not present yet (config file/API/connection string only).
+**Live wiring (2026-12-15).** `Bridge::start` shares a narrow signing capability
+(`BackboneSigner`, `transport/backbone/signing.rs`) with `BackboneManager` before `Engine::new`
+takes its own identity copy. The capability exposes only the node id/public identity and detached
+Ed25519 signatures — never the seed — and is not serializable or logged with key material. The
+server accept loop now dispatches on the configured revision: `v1` keeps the byte-identical OBB/1
+path, `v2` performs the OBB/2 handshake and runs sealed sessions, and `auto` decodes the first
+hello once and serves either revision (v2 first-class, legacy OBB/1 for migration). Pin, allowlist,
+token and peer-cap checks run in the handshake; established sessions use sealed readers/writers
+for control and OMP frames, and tamper/replay/reorder/truncation/non-sealed input closes the
+session. The link connector dials v2 for `v=2` (requiring token + `node=`) and implements the
+bounded `auto` fallback described in BACKBONE.md §3b.1. `--protocol v1|v2|auto` is available on
+`openmesh-bridge backbone`; the REST/connection-string surface already carried `protocol`/`v`.
+
+The default remains `v1`; OBB/2 cannot become the default without the external review and owner
+acceptance in §2.6. Tests: `tests/backbone_obb2.rs` (module duplex), `tests/backbone_obb2_live.rs`
+(two in-process bridges over TCP, refusal matrix, `auto`, sealed-session tamper/replay, config
+route) plus the unchanged OBB/1 `backbone`/`backbone_links` suites.
 
 New bridge-only domain strings: `openmesh/v1/obb2/handshake`, `/token`, `/session`, `/c2s`,
 `/s2c`, `/frame`. They follow the existing `openmesh/v1/...` convention but are not OMP/1 payload

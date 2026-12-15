@@ -81,6 +81,10 @@
     {
       "name": "pages",
       "description": "OpenWeb / OMPage v1 signed page bundles, cached reads and the page-store cache (docs/design/pages.md §8–§10)."
+    },
+    {
+      "name": "identity",
+      "description": "Portable passphrase-encrypted identity backup and deliberate restore (v1.0)."
     }
   ],
   "components": {
@@ -1688,7 +1692,7 @@
               "auto"
             ],
             "default": "v1",
-            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth session protocol (wired live but experimental, not externally reviewed, and never the default); auto uses the documented migration policy (servers accept both revisions, clients prefer v2 with a bounded fresh-connection v1 retry only for legacy/unsupported responses)."
           }
         },
         "example": {
@@ -1778,7 +1782,7 @@
               "auto"
             ],
             "default": "v1",
-            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth session protocol (wired live but experimental, not externally reviewed, and never the default); auto uses the documented migration policy (servers accept both revisions, clients prefer v2 with a bounded fresh-connection v1 retry only for legacy/unsupported responses)."
           }
         },
         "example": {
@@ -1887,7 +1891,8 @@
             "type": "string",
             "enum": [
               "token",
-              "open"
+              "open",
+              "obb/2"
             ]
           }
         },
@@ -2013,7 +2018,7 @@
               "auto"
             ],
             "default": "v1",
-            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth module (not wired into the live listener in this build and not externally reviewed); auto is reserved for migration and currently serves v1."
+            "description": "Backbone wire protocol. v1 is the default legacy authenticated transport; v2 is the opt-in OBB/2 mutual-auth session protocol (wired live but experimental, not externally reviewed, and never the default); auto uses the documented migration policy (servers accept both revisions, clients prefer v2 with a bounded fresh-connection v1 retry only for legacy/unsupported responses)."
           }
         },
         "example": {
@@ -4224,6 +4229,186 @@
             "minimum": 0,
             "description": "Number of catalog hints removed. Cached sites and pages are never touched."
           }
+        }
+      },
+      "IdentityBackupRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "passphrase"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Must be the boolean true: exporting the identity key is deliberate."
+          },
+          "passphrase": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 256,
+            "writeOnly": true,
+            "description": "UTF-8 passphrase (8..256 bytes). Never logged or stored by the bridge."
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "Optional non-secret label echoed inside the encrypted-backup header."
+          }
+        },
+        "example": {
+          "confirm": true,
+          "passphrase": "correct horse battery staple",
+          "label": "phone backup"
+        }
+      },
+      "IdentityBackupResponse": {
+        "type": "object",
+        "required": [
+          "format",
+          "backup",
+          "node_id",
+          "created_ms",
+          "kdf"
+        ],
+        "properties": {
+          "format": {
+            "type": "string",
+            "const": "OMBK1"
+          },
+          "backup": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "Complete OMBK1 envelope: magic + big-endian header length + canonical-CBOR header + XChaCha20-Poly1305 ciphertext of the seed."
+          },
+          "node_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Node id derived from the backed-up seed (authenticated in the header)."
+          },
+          "created_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Export time, epoch milliseconds."
+          },
+          "kdf": {
+            "$ref": "#/components/schemas/IdentityKdf"
+          }
+        },
+        "example": {
+          "format": "OMBK1",
+          "backup": "T01CSzEAAAABqgF2AXY",
+          "node_id": "68102c09d9c0aeca",
+          "created_ms": 1767500000000,
+          "kdf": {
+            "name": "argon2id",
+            "m_cost": 19456,
+            "t_cost": 2,
+            "p_cost": 1,
+            "salt": "ZhTYQoBDxQEOWbg3ju9syA=="
+          }
+        }
+      },
+      "IdentityKdf": {
+        "type": "object",
+        "required": [
+          "name",
+          "m_cost",
+          "t_cost",
+          "p_cost",
+          "salt"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "argon2id"
+          },
+          "m_cost": {
+            "type": "integer",
+            "minimum": 8192,
+            "maximum": 262144,
+            "description": "Argon2 memory cost in KiB."
+          },
+          "t_cost": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Argon2 iterations."
+          },
+          "p_cost": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "Argon2 parallelism."
+          },
+          "salt": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "16-byte KDF salt (non-secret)."
+          }
+        }
+      },
+      "IdentityRestoreRequest": {
+        "type": "object",
+        "required": [
+          "confirm",
+          "passphrase",
+          "backup"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "Must be the boolean true: restoring overwrites the identity key file (a restart activates it)."
+          },
+          "passphrase": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 256,
+            "writeOnly": true
+          },
+          "backup": {
+            "type": "string",
+            "maxLength": 4096,
+            "contentEncoding": "base64",
+            "description": "Base64 OMBK1 envelope. Structural, version, KDF-parameter and AEAD failures are rejected without writing anything."
+          }
+        },
+        "example": {
+          "confirm": true,
+          "passphrase": "correct horse battery staple",
+          "backup": "T01CSzEAAAABqgF2AXY"
+        }
+      },
+      "IdentityRestoreResponse": {
+        "type": "object",
+        "required": [
+          "ok",
+          "node_id",
+          "restart_required"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "node_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Node id of the seed that was written, i.e. the identity after the next restart."
+          },
+          "restart_required": {
+            "type": "boolean",
+            "const": true,
+            "description": "The running engine still uses the old identity until the bridge restarts; this route never performs a live rotation."
+          }
+        },
+        "example": {
+          "ok": true,
+          "node_id": "71b2c3d4e5f60718",
+          "restart_required": true
         }
       }
     }
@@ -8873,6 +9058,279 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/identity/backup": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Export the node identity as a passphrase-encrypted OMBK1 backup",
+        "description": "Seals the 32-byte identity seed with XChaCha20-Poly1305 under an Argon2id-derived key (OWASP defaults m=19456 KiB, t=2, p=1; salt 16 bytes, nonce 24 bytes) inside a versioned OMBK1 envelope. The response is base64 and marked Cache-Control: no-store. The seed itself is never returned, logged, put in a URL or kept in normal web state. Anyone with the file and the passphrase owns this identity: store it offline and use a unique passphrase. A wrong passphrase cannot be detected at export time. Rate limit: 8 requests per rolling minute per bridge process (429 + Retry-After).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityBackupRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Backup envelope created",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `no-store, max-age=0`."
+              },
+              "Pragma": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityBackupResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/invalid confirm, malformed JSON, unknown field, or passphrase outside 8..256 bytes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "bad_passphrase",
+                  "code": "bad_passphrase",
+                  "message": "Use a passphrase of at least 8 characters (and at most 256 bytes).",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds the 8 KiB backup/restore cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too_large",
+                  "code": "too_large",
+                  "message": "That file is too large to be an OpenMesh identity backup.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; retry after the Retry-After delay",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "Seconds until the next attempt may succeed."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "rate_limited",
+                  "code": "rate_limited",
+                  "message": "Too many identity-backup attempts. Wait a minute, then try again.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Cryptography or response construction failed (never contains the seed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal",
+                  "code": "internal",
+                  "message": "The bridge could not process the identity backup.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/identity/restore": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Verify an OMBK1 backup and write its seed for the next restart",
+        "description": "Verifies the passphrase, the OMBK1 version, the canonical header and the AEAD tag, then writes the recovered 32-byte seed atomically (mode 0600) to the identity key path. The running engine keeps its current identity and this route never announces or broadcasts a rotation; `restart_required: true` means exactly that. Restart the bridge to activate the restored identity. A wrong passphrase and tampering are indistinguishable and both return 409. Rate limit: 8 requests per rolling minute per bridge process (429 + Retry-After).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityRestoreRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Seed written; restart required to activate it (the running identity is unchanged)",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Always `no-store, max-age=0`."
+              },
+              "Pragma": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityRestoreResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing/invalid confirm, malformed JSON/unknown field, bad passphrase, non-base64 or structurally invalid backup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid_backup",
+                  "code": "invalid_backup",
+                  "message": "That file is not a valid OpenMesh identity backup. Nothing was changed.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "unauthorized"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Wrong passphrase, tampered envelope, unsupported version/KDF, or seed/node-id mismatch; nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "wrong_passphrase_or_tampered",
+                  "code": "wrong_passphrase_or_tampered",
+                  "message": "The passphrase did not open this backup, or the file is damaged. Nothing was changed.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 8 KiB or the decoded envelope exceeds the OMBK1 cap",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too_large",
+                  "code": "too_large",
+                  "message": "That file is too large to be an OpenMesh identity backup.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded; retry after the Retry-After delay",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "rate_limited",
+                  "code": "rate_limited",
+                  "message": "Too many identity-backup attempts. Wait a minute, then try again.",
+                  "help_topic": "security"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The seed could not be written; the previous identity file is unchanged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "internal",
+                  "code": "internal",
+                  "message": "The bridge could not write the restored identity. Nothing was changed; check the data-directory permissions and try again.",
+                  "help_topic": "security"
                 }
               }
             }

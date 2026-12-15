@@ -18,6 +18,7 @@ import { BEGINNER_COPY } from '../../lib/beginner-copy';
 import { checklistForMode, checklistProgress, isSetupStateComplete } from '../../lib/setup';
 import { LegalLimitLine } from '../../components/regulatory/Regulatory';
 import { RadioLinkCard } from './RadioLinkCard';
+import { IdentityBackupCard } from './IdentityBackupCard';
 import { deriveRegulatoryState } from '../../lib/regulatory';
 import { REGION_IDS, REGIONS } from '../../lib/airtime';
 import { cn } from '../../lib/utils';
@@ -45,6 +46,7 @@ export function BeginnerSettings({ setMode }: { setMode: (mode: 'beginner' | 'ad
   const bridgeStatus = useAppStore((state) => state.bridgeStatus);
   const regulatory = deriveRegulatoryState(config, bridgeStatus);
   const setDemoMode = useAppStore((state) => state.setDemoMode);
+  const mode = useAppStore((state) => state.mode);
 
   const [nodeName, setNodeName] = useState(config?.node.name ?? '');
   const [role, setRole] = useState(config?.node.class ?? 'client');
@@ -203,6 +205,15 @@ export function BeginnerSettings({ setMode }: { setMode: (mode: 'beginner' | 'ad
                 <Button variant="primary" size="sm" icon={Check} onClick={saveNode} disabled={Boolean(nameError) || !nameDirty}>Save name</Button>
               </div>
             </section>
+
+            <IdentityBackupCard
+              mode={mode}
+              bridgeUrl={settings.bridgeUrl}
+              token={settings.token}
+              nodeId={ownNodeId}
+              variant="beginner"
+              onToast={pushToast}
+            />
 
             <section className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
               <CardTitle icon={Radio} title="Radio coverage" helpKey="settings.radio.profile" />

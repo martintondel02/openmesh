@@ -50,6 +50,7 @@ import { Modal } from '../components/ui/overlay';
 import { HelpTip } from '../components/ui/help';
 import { BeginnerSettings } from './settings/BeginnerSettings';
 import { RadioLinkCard } from './settings/RadioLinkCard';
+import { IdentityBackupCard } from './settings/IdentityBackupCard';
 import { LegalMaximaCard, RegulatoryOverrideCard } from '../components/regulatory/Regulatory';
 
 const NODE_CLASSES = [
@@ -382,6 +383,17 @@ export function SettingsScreen() {
                 }}
               />
             </div>
+          </div>
+
+          <div className="border-t border-white/[0.05] pt-3">
+            <IdentityBackupCard
+              mode={mode}
+              bridgeUrl={settings.bridgeUrl}
+              token={settings.token}
+              nodeId={ownNodeId}
+              variant="advanced"
+              onToast={pushToast}
+            />
           </div>
 
           <div className="space-y-3 border-t border-white/[0.05] pt-3">

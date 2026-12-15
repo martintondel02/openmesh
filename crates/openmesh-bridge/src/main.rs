@@ -10,7 +10,7 @@
 //! openmesh-bridge                              # UDP LAN on :4403 + local API on :8787
 //! openmesh-bridge --serial /dev/ttyACM0        # requires --features real-serial
 //! openmesh-bridge --serve-web apps/web/dist     # also serve the built web client
-//! openmesh-bridge backbone                     # always-on authenticated OBB/1 backbone server
+//! openmesh-bridge backbone                     # always-on authenticated OBB backbone server (v1 default)
 //! openmesh-bridge backbone --print-setup        # print onboarding payload and exit
 //! openmesh-bridge join '<openmesh://backbone?...>'   # outbound link to a backbone
 //! openmesh-bridge install-service --backbone   # hardened systemd unit + enable commands
@@ -142,7 +142,7 @@ struct Args {
 
 #[derive(Debug, Clone, Subcommand)]
 enum Command {
-    /// Run an always-on authenticated OBB/1 backbone server (public TCP relay + panel).
+    /// Run an always-on authenticated OBB backbone server (public TCP relay + panel; v1 default).
     Backbone(BackboneArgs),
     /// Dial a backbone and keep an outbound link, reconnecting with backoff.
     Join(JoinArgs),
@@ -158,7 +158,7 @@ struct BackboneArgs {
     #[arg(long, default_value = "0.0.0.0", value_name = "ADDR")]
     pub bind: String,
 
-    /// Backbone TCP port (OBB/1 listener).
+    /// Backbone TCP port (OBB/1 or opt-in OBB/2 listener).
     #[arg(long, default_value_t = 9443, value_name = "PORT")]
     pub port: u16,
 
@@ -185,6 +185,13 @@ struct BackboneArgs {
     /// Disable store-and-forward on the backbone engine.
     #[arg(long)]
     pub no_store_forward: bool,
+
+    /// OBB wire revision: v1, v2 or auto. Default is v1 (the reviewed transport). v2 is the
+    /// experimental, externally unreviewed mutually-authenticated/encrypted session and is not
+    /// enabled unless you pass this flag (or it is already persisted in backbone.json). auto is
+    /// the migration mode: prefer v2, retry once over v1 only for a peer that does not speak v2.
+    #[arg(long, value_name = "v1|v2|auto", value_parser = parse_protocol_arg)]
+    pub protocol: Option<String>,
 
     /// Print the onboarding payload and exit without starting the server.
     #[arg(long)]
@@ -228,6 +235,13 @@ fn init_tracing(filter: &str) {
         .with_target(false)
         .with_timer(tracing_subscriber::fmt::time::uptime())
         .try_init();
+}
+
+/// Parse and normalise `--protocol` through the shared [`backbone::Protocol`] spelling.
+fn parse_protocol_arg(value: &str) -> Result<String, String> {
+    backbone::Protocol::parse(value)
+        .map(|protocol| protocol.as_str().to_string())
+        .ok_or_else(|| "protocol must be v1, v2 or auto".to_string())
 }
 
 async fn shutdown_signal() {
@@ -457,6 +471,7 @@ async fn run_backbone(args: Args, bb: BackboneArgs) -> anyhow::Result<()> {
         public_host: bb.public_host.clone(),
         store_forward: bb.no_store_forward.then_some(false),
         auth: bb.open.then(|| "open".to_string()),
+        protocol: bb.protocol.clone(),
         ..ConfigOverrides::default()
     };
     if let Some(list) = &bb.allowlist {
@@ -514,6 +529,17 @@ async fn run_backbone(args: Args, bb: BackboneArgs) -> anyhow::Result<()> {
     let bridge = Bridge::start(options).await?;
 
     let setup = bridge.backbone.setup().await;
+    match setup.get("protocol").and_then(|value| value.as_str()) {
+        Some("v2") => tracing::warn!(
+            "OBB/2 is experimental, has not been externally reviewed and is NOT the default; \
+             both ends of every link must speak v2, which this listener enforces"
+        ),
+        Some("auto") => tracing::warn!(
+            "OBB/2 auto migration mode: prefer v2 and fall back to OBB/1 only for peering; \
+             use it only during an upgrade window"
+        ),
+        _ => {}
+    }
     print_setup(&setup, setup_output(!config_existed, bb.print_setup));
     if bb.print_setup {
         bridge.shutdown().await;
@@ -631,7 +657,7 @@ fn render_setup(setup: &serde_json::Value, output: SetupOutput) -> String {
     } else {
         out.push_str("=== OpenMesh backbone setup (summary) ===\n");
     }
-    for key in ["listen", "public_host", "auth"] {
+    for key in ["listen", "public_host", "auth", "protocol"] {
         if let Some(value) = setup.get(key) {
             out.push_str(&format!(
                 "  {key:<12} {}\n",
@@ -890,5 +916,35 @@ mod tests {
         let displayed = targets.connection.authority();
         assert_eq!(displayed, "backbone.example.org:9443");
         assert!(!displayed.contains(&token));
+    }
+
+    #[test]
+    fn backbone_protocol_flag_is_optional_and_validated() {
+        // Absent: do not clobber a persisted `protocol` (the safe default stays v1).
+        let args = Args::try_parse_from(["openmesh-bridge", "backbone"]).expect("parse");
+        match args.command {
+            Some(Command::Backbone(bb)) => assert_eq!(bb.protocol, None),
+            _ => panic!("expected the backbone subcommand"),
+        }
+
+        for (input, expected) in [
+            ("v1", "v1"),
+            ("V2", "v2"),
+            ("auto", "auto"),
+            ("obb/2", "v2"),
+        ] {
+            let args = Args::try_parse_from(["openmesh-bridge", "backbone", "--protocol", input])
+                .expect("valid protocol value");
+            match args.command {
+                Some(Command::Backbone(bb)) => {
+                    assert_eq!(bb.protocol.as_deref(), Some(expected), "input {input}")
+                }
+                _ => panic!("expected the backbone subcommand"),
+            }
+        }
+        assert!(
+            Args::try_parse_from(["openmesh-bridge", "backbone", "--protocol", "v9"]).is_err(),
+            "an unknown revision must fail closed at the CLI"
+        );
     }
 }

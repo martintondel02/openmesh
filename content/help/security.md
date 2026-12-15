@@ -43,6 +43,36 @@ mode. Then do this five-minute checklist:
 5. **Leave position sharing off** unless you deliberately need it; then share a pin or a short
    live window, not continuous tracking.
 
+## Back up your identity
+
+Your identity is the thing that makes you *you* on the mesh: your node id, your name's signatures
+and the keys that decrypt messages addressed to you. It is a single 32-byte secret on the bridge.
+You can save it as a **portable, passphrase-encrypted backup** and bring it back later — on the
+same device or a replacement.
+
+1. Open **Settings** and find the **Identity backup** card (in Advanced mode it sits under **Identity**), then choose **Export**.
+2. Pick a long, unique passphrase (at least 8 characters; a short phrase of several words is
+   better) and confirm it. The bridge never shows, logs or stores the seed itself.
+3. Save the downloaded `.ombk` file somewhere offline — a USB stick in a drawer, or encrypted
+   storage you control. Keep it out of cloud folders you share.
+4. Test the restore before you need it, ideally on a spare data directory or a fresh bridge.
+
+> **The file and the passphrase together are your identity.** Anyone who has both can impersonate
+> this node and read its direct messages. Store them in two different safe places, and never email
+> or chat the passphrase. OpenMesh has no recovery service: if you lose both, the identity is gone.
+
+**Restoring** is deliberately slow and explicit. In the card's **Restore** section pick the
+`.ombk` file, enter the passphrase and type `RESTORE`. The bridge checks the file and writes the
+seed, then says **restart required**. Until you restart the bridge process, its running engine
+still uses the old identity — that is intentional, not a bug. After the restart, the node id in the
+panel changes to the restored one. Contacts and QR codes that belonged to the previous identity
+must be re-added.
+
+A backup contains **only the identity**, not your messages, contacts, channel list, page cache or
+API token. If the bridge encrypts its seed at rest, the same protection is kept when you restore;
+make sure the host's identity key file is available at the next start. The advanced details live in
+[Contacts and identity](contacts-identity.md) and the "Security and privacy" help you are reading.
+
 ## Advanced notes
 
 ### What each party can see

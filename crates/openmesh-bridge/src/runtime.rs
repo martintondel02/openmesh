@@ -448,10 +448,17 @@ fn resolve_message(
 ///
 /// Holds the bridge node identity owned by the runtime so the REST authoring routes can sign a
 /// canonical [`ManifestBody`] without ever exposing, copying into an API response, or logging the
-/// seed. Only the public site key and detached signatures leave this type.
+/// seed. Only the public site key and detached signatures leave the normal authoring surface.
+///
+/// It additionally carries the v1.0 identity-backup capability: export seals the seed with a
+/// passphrase in memory, restore verifies a backup and writes the new seed to the identity key
+/// path. Neither operation logs or returns the seed, and restore never swaps the running engine's
+/// identity (that requires a restart, see `docs/design/identity-backup.md`).
 pub struct PageAuthoring {
     identity: Identity,
     site_key: SiteKey,
+    backup_export_limiter: crate::identity_backup::RateLimiter,
+    backup_restore_limiter: crate::identity_backup::RateLimiter,
 }
 
 impl PageAuthoring {
@@ -459,7 +466,12 @@ impl PageAuthoring {
     pub fn new(identity: Identity) -> Self {
         // Compute the public site key once; the GET route never needs the signing key.
         let site_key = SiteKey::from_identity(&identity);
-        Self { identity, site_key }
+        Self {
+            identity,
+            site_key,
+            backup_export_limiter: crate::identity_backup::RateLimiter::new(),
+            backup_restore_limiter: crate::identity_backup::RateLimiter::new(),
+        }
     }
 
     /// Site key derived from the identity's Ed25519 public key only (`om://` authoring address).
@@ -471,7 +483,66 @@ impl PageAuthoring {
     pub fn sign(&self, body: &ManifestBody) -> openmesh_core::Result<ManifestEnvelope> {
         body.sign(&self.identity)
     }
+
+    /// Export the bridge identity as a portable, passphrase-encrypted `OMBK1` backup.
+    ///
+    /// The seed is copied into a zeroizing buffer for the duration of the call; the returned
+    /// envelope holds no plaintext seed. Rate-limited per bridge process.
+    pub fn export_identity_backup(
+        &self,
+        passphrase: &[u8],
+        label: Option<&str>,
+        created_ms: u64,
+    ) -> Result<crate::identity_backup::CreatedBackup, crate::identity_backup::BackupError> {
+        self.backup_export_limiter.check()?;
+        let seed = zeroize::Zeroizing::new(self.identity.seed());
+        crate::identity_backup::create_backup(
+            &seed,
+            self.identity.node_id(),
+            label,
+            passphrase,
+            created_ms,
+        )
+    }
+
+    /// Verify a backup and write its seed to `seed_path` atomically (0600, preserving the
+    /// configured at-rest envelope). The running engine keeps its current identity; the caller
+    /// must tell the operator that a restart is required.
+    pub fn restore_identity_backup(
+        &self,
+        seed_path: &std::path::Path,
+        backup: &[u8],
+        passphrase: &[u8],
+    ) -> Result<crate::identity_backup::RestoredBackup, IdentityRestoreError> {
+        self.backup_restore_limiter
+            .check()
+            .map_err(IdentityRestoreError::Backup)?;
+        let restored = crate::identity_backup::open_backup(backup, passphrase)
+            .map_err(IdentityRestoreError::Backup)?;
+        crate::token::write_seed(seed_path, restored.seed())
+            .map_err(IdentityRestoreError::Write)?;
+        Ok(restored)
+    }
 }
+
+/// Failure while restoring an identity backup: either the envelope was rejected (client error) or
+/// the new seed could not be persisted (server error). Neither variant carries secret material.
+#[derive(Debug)]
+pub enum IdentityRestoreError {
+    Backup(crate::identity_backup::BackupError),
+    Write(anyhow::Error),
+}
+
+impl core::fmt::Display for IdentityRestoreError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Backup(error) => write!(f, "{error}"),
+            Self::Write(_) => write!(f, "could not write the restored identity seed"),
+        }
+    }
+}
+
+impl std::error::Error for IdentityRestoreError {}
 
 /// Everything the API layer and transports share with the engine task.
 pub struct Shared {

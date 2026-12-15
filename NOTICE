@@ -55,6 +55,14 @@ were studied as prior art and for hardware pin-map facts, and are credited here.
   is not legal advice.
 
 Rust crates are licensed under their respective terms (Apache-2.0/MIT/BSD), listed in each
-crate's Cargo metadata. The outbound gateway webhook client uses `reqwest` (Apache-2.0/MIT) with
+crate's Cargo metadata. The identity-backup KDF uses `argon2` 0.5 (RustCrypto,
+Apache-2.0/MIT, <https://github.com/RustCrypto/password-hashes>) with its permissive transitive
+dependencies `password-hash` (Apache-2.0/MIT), `blake2` (Apache-2.0/MIT) and `base64ct`
+(Apache-2.0/MIT). `zeroize` 1.9 (Apache-2.0/MIT) is used to wipe seed/passphrase-derived buffers.
+Android JVM unit tests use the test-only `org.xerial:sqlite-jdbc` 3.41.2.2
+(Apache-2.0, <https://github.com/xerial/sqlite-jdbc>) only for a real-SQLite migration fixture;
+it is not packaged in the app.
+
+No files are modified. The outbound gateway webhook client uses `reqwest` (Apache-2.0/MIT) with
 `rustls` (Apache-2.0/ISC/MIT) and `ring` (ISC); no system OpenSSL is linked. Firmware libraries (RadioLib, Adafruit nRF52 core, arduino-esp32) are
 licensed by their authors; see `firmware/THIRD_PARTY.md` when added.

@@ -41,6 +41,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 1024 * 1024;
 /// Maximum body for `POST /api/pages/sign` (base64 `ManifestBody` plus JSON framing).
 const MAX_SIGN_BODY_BYTES: usize = 16 * 1024;
+/// Maximum body for identity backup/restore (one base64 `OMBK1` envelope plus JSON framing).
+const MAX_IDENTITY_BACKUP_BODY: usize = 8 * 1024;
+/// Maximum base64 backup string accepted by restore (the decoded cap is enforced by the module).
+const MAX_IDENTITY_BACKUP_B64: usize = 4096;
 /// Maximum concurrent HTTP/WS connections handled at once (loopback API; generous but bounded).
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// Deadline for receiving a complete request head and body.
@@ -369,6 +373,8 @@ async fn route(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
                 Err(e) => command_error_response(e),
             }
         }
+        ("POST", "/api/identity/backup") => identity_backup_export(request, state),
+        ("POST", "/api/identity/restore") => identity_backup_restore(request, state),
         ("GET", "/api/status") => {
             let snapshot = state.shared.snapshot.read().await;
             HttpResponse::json(200, crate::json::json_value(&snapshot.status))
@@ -1076,6 +1082,275 @@ async fn command_response(state: &Arc<HttpState>, kind: CommandKind) -> HttpResp
     }
 }
 
+// --- v1.0 identity backup/restore -------------------------------------------------------------
+//
+// Both routes are authenticated by the shared middleware, confirm-gated, body-bounded and
+// rate-limited in the runtime capability. The response is marked no-store; the passphrase and
+// backup never enter the activity log, a URL or an error message. Restore writes the seed file and
+// returns `restart_required: true`; it never swaps the running engine's identity.
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityBackupRequest {
+    #[serde(default)]
+    confirm: bool,
+    passphrase: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityRestoreRequest {
+    #[serde(default)]
+    confirm: bool,
+    passphrase: String,
+    backup: String,
+}
+
+/// The bridge stores the identity at `<data-dir>/identity.key`; `AttachmentStore` keeps the
+/// canonical data directory, so the backup routes never need a second configuration path.
+fn identity_seed_path(state: &HttpState) -> PathBuf {
+    state
+        .shared
+        .attachments
+        .dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("identity.key")
+}
+
+fn mark_no_store(mut response: HttpResponse) -> HttpResponse {
+    response
+        .extra_headers
+        .push(("Cache-Control".into(), "no-store, max-age=0".into()));
+    response
+        .extra_headers
+        .push(("Pragma".into(), "no-cache".into()));
+    response
+        .extra_headers
+        .push(("Referrer-Policy".into(), "no-referrer".into()));
+    response
+}
+
+fn identity_backup_too_large() -> HttpResponse {
+    HttpResponse::json(
+        413,
+        serde_json::json!({
+            "error": "too_large",
+            "code": "too_large",
+            "message": "That file is too large to be an OpenMesh identity backup.",
+            "help_topic": "security",
+        }),
+    )
+}
+
+fn identity_error_response(error: crate::identity_backup::BackupError) -> HttpResponse {
+    use crate::identity_backup::BackupError;
+    let retry_after = match &error {
+        BackupError::RateLimited { retry_after_ms } => Some(*retry_after_ms),
+        _ => None,
+    };
+    let (status, code, message): (u16, &str, &str) = match &error {
+        BackupError::TooLarge => (
+            413,
+            "too_large",
+            "That file is too large to be an OpenMesh identity backup.",
+        ),
+        BackupError::Malformed(_) | BackupError::BadParams(_) => (
+            400,
+            "invalid_backup",
+            "That file is not a valid OpenMesh identity backup. Nothing was changed.",
+        ),
+        BackupError::BadPassphrase(_) => (
+            400,
+            "bad_passphrase",
+            "Use a passphrase of at least 8 characters (and at most 256 bytes).",
+        ),
+        BackupError::UnsupportedVersion(_) => (
+            409,
+            "unsupported_version",
+            "This backup was made by a newer OpenMesh version. Update the bridge, then try again. \
+             Nothing was changed.",
+        ),
+        BackupError::UnsupportedKdf => (
+            409,
+            "unsupported_kdf",
+            "This backup uses a key-derivation method this bridge does not support. Nothing was \
+             changed.",
+        ),
+        BackupError::AuthenticationFailed => (
+            409,
+            "wrong_passphrase_or_tampered",
+            "The passphrase did not open this backup, or the file is damaged. Nothing was changed.",
+        ),
+        BackupError::IdentityMismatch => (
+            409,
+            "identity_mismatch",
+            "The backup seed does not match the node id inside the file. Nothing was changed.",
+        ),
+        BackupError::RateLimited { .. } => (
+            429,
+            "rate_limited",
+            "Too many identity-backup attempts. Wait a minute, then try again.",
+        ),
+        BackupError::Crypto => (
+            500,
+            "internal",
+            "The bridge could not process the identity backup.",
+        ),
+    };
+    let mut response = HttpResponse::json(
+        status,
+        serde_json::json!({
+            "error": code,
+            "code": code,
+            "message": message,
+            "help_topic": "security",
+        }),
+    );
+    if let Some(retry_after_ms) = retry_after {
+        let seconds = retry_after_ms.div_ceil(1000).max(1);
+        response
+            .extra_headers
+            .push(("Retry-After".into(), seconds.to_string()));
+    }
+    mark_no_store(response)
+}
+
+fn identity_backup_export(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_IDENTITY_BACKUP_BODY {
+        return identity_backup_too_large();
+    }
+    let body: IdentityBackupRequest = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => {
+            return HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "bad_request",
+                    "code": "bad_request",
+                    "message": "Send JSON { \"confirm\": true, \"passphrase\": \"…\" }.",
+                    "help_topic": "security",
+                }),
+            );
+        }
+    };
+    if !body.confirm {
+        return HttpResponse::json(
+            400,
+            serde_json::json!({
+                "error": "confirmation_required",
+                "code": "confirmation_required",
+                "message": "confirm must be the boolean true to export the identity key.",
+                "help_topic": "security",
+            }),
+        );
+    }
+    let passphrase = zeroize::Zeroizing::new(body.passphrase);
+    let created = match state.shared.authoring.export_identity_backup(
+        passphrase.as_bytes(),
+        body.label.as_deref(),
+        openmesh_core::util::now_ms(),
+    ) {
+        Ok(created) => created,
+        Err(error) => return identity_error_response(error),
+    };
+    let response = HttpResponse::json(
+        200,
+        serde_json::json!({
+            "format": crate::identity_backup::FORMAT,
+            "backup": crate::json::b64(&created.bytes),
+            "node_id": created.node_id.to_hex(),
+            "created_ms": created.created_ms,
+            "kdf": {
+                "name": crate::identity_backup::KDF_NAME,
+                "m_cost": created.m_cost,
+                "t_cost": created.t_cost,
+                "p_cost": created.p_cost,
+                "salt": crate::json::b64(&created.salt),
+            },
+        }),
+    );
+    mark_no_store(response)
+}
+
+fn identity_backup_restore(request: &HttpRequest, state: &Arc<HttpState>) -> HttpResponse {
+    if request.body.len() > MAX_IDENTITY_BACKUP_BODY {
+        return identity_backup_too_large();
+    }
+    let body: IdentityRestoreRequest = match serde_json::from_slice(&request.body) {
+        Ok(body) => body,
+        Err(_) => {
+            return HttpResponse::json(
+                400,
+                serde_json::json!({
+                    "error": "bad_request",
+                    "code": "bad_request",
+                    "message": "Send JSON { \"confirm\": true, \"passphrase\": \"…\", \
+                                \"backup\": \"<base64 OMBK1>\" }.",
+                    "help_topic": "security",
+                }),
+            );
+        }
+    };
+    if !body.confirm {
+        return HttpResponse::json(
+            400,
+            serde_json::json!({
+                "error": "confirmation_required",
+                "code": "confirmation_required",
+                "message": "confirm must be the boolean true to restore an identity backup.",
+                "help_topic": "security",
+            }),
+        );
+    }
+    if body.backup.len() > MAX_IDENTITY_BACKUP_B64 {
+        return identity_backup_too_large();
+    }
+    let Some(backup) = crate::json::b64_decode(&body.backup) else {
+        return identity_error_response(crate::identity_backup::BackupError::Malformed(
+            "backup is not base64",
+        ));
+    };
+    let passphrase = zeroize::Zeroizing::new(body.passphrase);
+    let seed_path = identity_seed_path(state);
+    match state
+        .shared
+        .authoring
+        .restore_identity_backup(&seed_path, &backup, passphrase.as_bytes())
+    {
+        Ok(restored) => mark_no_store(HttpResponse::json(
+            202,
+            serde_json::json!({
+                "ok": true,
+                "node_id": restored.node_id.to_hex(),
+                "restart_required": true,
+            }),
+        )),
+        Err(runtime::IdentityRestoreError::Backup(error)) => identity_error_response(error),
+        Err(runtime::IdentityRestoreError::Write(error)) => {
+            // Never include the seed or backup bytes; the error is a filesystem failure.
+            tracing::warn!(
+                error = %error,
+                path = %seed_path.display(),
+                "failed to persist a restored identity seed"
+            );
+            mark_no_store(HttpResponse::json(
+                500,
+                serde_json::json!({
+                    "error": "internal",
+                    "code": "internal",
+                    "message": "The bridge could not write the restored identity. Nothing was \
+                                changed; check the data-directory permissions and try again.",
+                    "help_topic": "security",
+                }),
+            ))
+        }
+    }
+}
+
 /// Record one mutating REST call in the bounded activity log (never bodies or secrets).
 fn record_activity(request: &HttpRequest, response: &HttpResponse, state: &HttpState) {
     if !activity::is_write_method(&request.method) {
@@ -1150,6 +1425,10 @@ fn summarize_activity(request: &HttpRequest) -> String {
         ("DELETE", "/api/pages/cache") => "clear page cache".to_string(),
         ("POST", "/api/position") => "share position".to_string(),
         ("POST", "/api/announce") => "announce".to_string(),
+        ("POST", "/api/identity/backup") => "export identity backup (OMBK1, Argon2id)".to_string(),
+        ("POST", "/api/identity/restore") => {
+            "restore identity backup (written; restart required)".to_string()
+        }
         ("POST", "/api/admin/reset") => {
             let new_identity = body
                 .as_ref()

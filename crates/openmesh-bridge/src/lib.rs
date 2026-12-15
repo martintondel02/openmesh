@@ -24,6 +24,7 @@ mod fsutil;
 pub mod gateway;
 pub mod help;
 pub mod http;
+pub mod identity_backup;
 pub mod json;
 pub mod mcp;
 pub mod pages;
@@ -164,6 +165,10 @@ impl Bridge {
         // The REST authoring routes sign page manifests through a capability that only exposes
         // the public site key and detached signatures; the engine keeps its own identity copy.
         let authoring = Arc::new(runtime::PageAuthoring::new(identity.clone()));
+        // OBB/2 needs the bridge identity for mutual authentication and session key agreement.
+        // Share a narrow capability (public identity + detached signatures only, never the seed)
+        // before the engine takes ownership, exactly like the page-authoring capability above.
+        let backbone_identity = transport::backbone::BackboneSigner::new(identity.clone());
 
         // 2. Runtime configuration: persisted, overridable from the command line.
         let mut config: RuntimeConfig = store.get_meta_json("config")?.unwrap_or_default();
@@ -214,6 +219,7 @@ impl Bridge {
         let backbone = BackboneManager::new(
             options.data_dir.clone(),
             node_id,
+            backbone_identity,
             addr,
             std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("openmesh-bridge")),
             options.serve_web.clone(),
