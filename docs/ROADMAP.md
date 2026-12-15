@@ -175,7 +175,8 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   external crypto/protocol review.
 - Composite storage keys `(src, msg_id)` and schema migration
   ([ADR-0015](adr/0015-composite-storage-keys.md)) — bridge step 1 landed (schema v2, resumable
-  migration, sender-qualified API/WS); engine step 2 remains.
+  migration, sender-qualified API/WS) and engine step 2 (sender-aware pending/attachment lookups
+  with a compatibility layer for old FFI callers).
 - Data-safety work ([ADR-0017](adr/0017-android-firmware-data-safety.md)) — firmware (sequence
   slots, fail-closed RNG, atomic store) and Android (sender-scoped keys, log redaction, PSK at
   rest, atomic attachments, serialized lifecycle, lossless events) land with host/JVM tests;
@@ -183,8 +184,10 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 - Identity backup/export UX — passphrase-encrypted `OMBK1` export/restore through authenticated,
   confirm-gated bridge routes and a Settings card; restore requires a restart and is not a live
   rotation. Format/crypto await owner and external review.
-- Signed Android release APK (keystore secrets), F-Droid/Play readiness, release automation, and
-  external security review.
+- Signed Android release APK (keystore secrets), F-Droid/Play readiness, and external security
+  review. Release automation landed: `scripts/check_versions.py` fails CI on version drift,
+  `scripts/release.py` is a dry-run-first bump tool (never runs git) and
+  [`docs/operations/release.md`](operations/release.md) is the owner runbook.
 - Exit criteria: field report with measured numbers and dated limitations; reproducible signed
   release; e2e suite green in CI (shipped in v0.9.0, extended here); security review findings
   triaged and fixed.

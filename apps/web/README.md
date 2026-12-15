@@ -9,7 +9,7 @@ It speaks the normative bridge API in
 [`docs/architecture/WEBSOCKET-API.md`](../../docs/architecture/WEBSOCKET-API.md) when a bridge is
 running, and falls back to a seeded demo mesh so the UI can be reviewed with no backend at all.
 
-**Stack:** React 19 · TypeScript · Vite · Tailwind CSS 3.4 · zustand · lucide-react · MapLibre GL
+**Stack:** React 19 · TypeScript · Vite 8 · Tailwind CSS 4 · zustand · lucide-react · MapLibre GL
 JS · Vitest. Packaged for desktop with Tauri 2 (`src-tauri/`).
 
 **Screenshots (all captured in demo mode, no backend):**
@@ -53,7 +53,7 @@ open "http://127.0.0.1:5173/?demo=1&screen=agents&mode=advanced"
 open "http://127.0.0.1:5173/?demo=1&screen=settings&mode=beginner"
 open "http://127.0.0.1:5173/help/getting-started?demo=1"  # Help Center deep link
 
-pnpm --dir apps/web test         # vitest (44 suites / 484 unit tests)
+pnpm --dir apps/web test         # vitest (50 suites / 569 unit tests)
 pnpm --dir apps/web test:e2e     # Playwright end-to-end (builds first)
 pnpm --dir apps/web build        # tsc -b && vite build
 pnpm --dir apps/web preview      # serve the production build
@@ -217,7 +217,7 @@ caps documented in `src/lib/airtime.ts`.
 pnpm --dir apps/web test
 ```
 
-484 Vitest tests cover: LoRa airtime + chunk/transfer math and protocol worked examples, image
+569 Vitest tests cover: LoRa airtime + chunk/transfer math and protocol worked examples, image
 compression planning (dimensions, quality, slider mapping, Opus sizes), formatting/Unicode/focus
 helpers, `openmesh://` link parsing + identity validation, WebSocket envelope parsing + reconnect
 transport (fake socket), store reducers (optimistic send, acks, merge semantics, conversations),

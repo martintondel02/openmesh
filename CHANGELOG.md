@@ -8,15 +8,40 @@ explicitly.
 ## [Unreleased]
 
 ### Changed
+- Web: Vite 6 → Vite 8.4 (Rolldown). The `manualChunks` chunk groups migrate to
+  `build.rolldownOptions.output.codeSplitting.groups` (react/react-dom and maplibre-gl preserved);
+  vitest 5, @vitejs/plugin-react 5 and the Tailwind 4 plugin already accept Vite 8, so no other
+  dependency churn. Typecheck, production build, unit suite (569) and Playwright (11) pass; the
+  Docker web stage was built locally with podman. Tauri desktop bundling remains unverified here.
 - Bridge: message storage now uses composite `(sender, msg_id)` keys (schema v2, ADR-0015 step 1)
   with a resumable v1 → v2 migration (pre-migration `.pre-v2.bak`, bounded write transactions,
   inconsistency refusal, version written last) and sender-qualified message commands:
   `src` on `message`/`group_message` payloads, optional `src`/`?src` for mark-read/retry/cancel/
   delete, and `409 ambiguous_msg_id` with candidate senders instead of an arbitrary match. No
-  OMP/1 wire or golden-vector change; engine-side `(src, msg_id)` lookups remain step 2.
+  OMP/1 wire or golden-vector change; engine-side `(src, msg_id)` lookups landed separately (below).
+- Core/FFI: engine application-message bookkeeping is sender-keyed (ADR-0015 step 2). Pending
+  retries, retry/cancel lookups, attachment ownership and delivery ACK lookup now use
+  `(src, msg_id)` (outbound entries use the local node id), and read receipts keep the existing
+  bounded recipient association while still verifying the authenticated sender, so two senders
+  may share a numeric application id without confusing dedup, cancellation or acknowledgement. New
+  additive FFI methods `retryMessageFrom`, `cancelMessageFrom` and `markReadFrom` take the sender
+  explicitly; the existing `retryMessage`/`cancelMessage` default to the local node and `markRead`
+  keeps the unique-match behaviour (ambiguous ids now return an error listing the candidates
+  rather than picking one). Bridge cancel passes the resolved sender; no OMP/1 wire,
+  golden-vector or schema change.
 
 ### Added
 
+- Tooling: release automation for v1.0. `scripts/check_versions.py` derives the intended version
+  from `Cargo.toml` and fails on drift across the version surfaces (Cargo.lock, web/Tauri, Android,
+  firmware, README/ROADMAP, OpenAPI, SVG, web shell) with an explicit allowlist for historical
+  release references; it runs in the CI `docs` job and in `scripts/check.sh`. `scripts/release.py` is
+  a dry-run-first version bumper (`--write`, `--date`, `--changelog-section`, explicit measured test
+  counts, offline `cargo metadata` lock refresh) that prints the human git/tag commands and never
+  runs git writes, tags or pushes. Tests live in `scripts/tests/`; the owner runbook, including the
+  field-QA, Android-keystore and external-security-review gates that block a full v1.0, is
+  [`docs/operations/release.md`](docs/operations/release.md). No version files were changed by this
+  entry.
 - Bridge/web: portable passphrase-encrypted identity backups (`OMBK1`, v1.0). Export seals the
   32-byte seed with Argon2id (OWASP defaults m=19456 KiB, t=2, p=1) + XChaCha20-Poly1305 into a
   versioned envelope with a canonical-CBOR header and AAD-bound bytes; restore verifies it, writes
