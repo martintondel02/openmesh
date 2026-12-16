@@ -98,6 +98,12 @@ bool BleTransport::begin(const char* device_name) {
     Bluefruit.Periph.setConnInterval(9, 12);
     // BLEUart::begin() returns err_t (0 = ERROR_NONE), not bool.
     const err_t uart_err = g_bleuart.begin();
+    // Deliver RX writes directly from the BLE task instead of through the core's deferred
+    // AdaCallback queue: with the deferred path only the first write after a connect reached the
+    // RX FIFO on the T1000-E (a 66-byte Hello arrived; every later write was ACKed by the
+    // SoftDevice but never delivered, so the companion link went dead right after the
+    // handshake). Reproduced from the Android app and from a Linux BLE central.
+    g_bleuart.setRxCallback(nullptr, /*deferred=*/false);
     // RX overflow callback (installed after begin(); the BLEUart constructor leaves it null, which
     // made app-write bursts disappear with no diagnostic).
     g_bleuart.setRxOverflowCallback(noteBleRxOverflow);
