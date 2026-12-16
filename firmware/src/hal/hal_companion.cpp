@@ -40,6 +40,11 @@ int UsbTransport::read(uint8_t* buffer, size_t capacity) {
 
 size_t UsbTransport::write(const uint8_t* data, size_t len) {
     if (!begun_) return 0;
+#if OM_F17_ENABLED
+    // F17 v2: stage around the USB CDC write path (Serial.write -> TinyUSB CDC FIFO + the
+    // yield()-driven TinyUSB_Device_FlushCDC()).
+    diagStage(kDiagUsbTxEnter);
+#endif
     // A CDC write can be short when the TX buffer is full; never truncate a companion frame.
     size_t sent = 0;
     const uint32_t start = millis();
@@ -50,6 +55,9 @@ size_t UsbTransport::write(const uint8_t* data, size_t len) {
         if (millis() - start > 1000u) break;  // never wedge the main loop
         delay(1);
     }
+#if OM_F17_ENABLED
+    diagStage(kDiagUsbTxDone);
+#endif
     return sent;
 }
 
@@ -200,9 +208,13 @@ size_t BleTransport::write(const uint8_t* data, size_t len) {
 void BleTransport::service() {
     if (!enabled_) return;
 #if OM_F17_ENABLED
+    // F17 v2: stages inside the BLE TX drain, around the connection-object access and the
+    // notify path, so a hang in service() (e.g. after a disconnect) is localised.
+    diagStage(kDiagBleSvcEnter);
     // F17: loop-observed BLE state, independent of the BLE-task event callback: records when the
     // main loop sees the link drop (loop_disc) and the last state it saw.
     diagLoopBle(connected());
+    diagStage(kDiagBleSvcState);
 #endif
     // A BLE drop invalidates pending notifications for that app session: clear rather than deliver
     // stale Rx events to the next connection.
@@ -213,7 +225,13 @@ void BleTransport::service() {
     }
     if (ring_used() == 0) return;
     size_t chunk = 20;
+#if OM_F17_ENABLED
+    diagStage(kDiagBleSvcConn);
+#endif
     BLEConnection* conn = Bluefruit.Connection(Bluefruit.connHandle());
+#if OM_F17_ENABLED
+    diagStage(kDiagBleSvcMtu);
+#endif
     if (conn != nullptr) {
         const uint16_t mtu = conn->getMtu();
         mtu_ = mtu;
@@ -228,7 +246,13 @@ void BleTransport::service() {
         const size_t contiguous = kTxRingSize - g_tx_tail;
         size_t n = used < contiguous ? used : contiguous;
         if (n > chunk) n = chunk;
+#if OM_F17_ENABLED
+        diagStage(kDiagBleSvcNotify);
+#endif
         const size_t w = (size_t)g_bleuart.write(g_tx_ring + g_tx_tail, n);
+#if OM_F17_ENABLED
+        diagStage(kDiagBleSvcNext);
+#endif
         if (w == 0) {
             ++notify_failures_;
             break;

@@ -267,6 +267,9 @@ bool configureEngine() {
 }
 
 void companionSend(const CompanionMsg& msg) {
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagSendEnter);
+#endif
     const size_t chunk_len =
         encodeCompanionChunk(msg, g_companion_chunk, sizeof(g_companion_chunk));
     if (chunk_len == 0) return;
@@ -275,10 +278,19 @@ void companionSend(const CompanionMsg& msg) {
     if (slip_len == 0) return;
     // Only write to links that recently carried a companion Hello; a USB CDC write with no
     // host attached can block.
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagSendUsb);
+#endif
     if (millis() - g_last_usb_ms < kCompanionTimeoutMs) g_usb.write(g_companion_slip, slip_len);
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagSendBle);
+#endif
     if (g_ble.enabled() && g_ble.connected() && millis() - g_last_ble_ms < kCompanionTimeoutMs) {
         g_ble.write(g_companion_slip, slip_len);
     }
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagSendDone);
+#endif
 }
 
 void sendEvent(const char* kind, const char* detail) {
@@ -451,21 +463,51 @@ void drainOutbox() {
 }
 
 void handleCompanionMessage(const CompanionMsg& msg) {
+#if OM_F17_ENABLED
+    // F17 v2: generic handler marker; the Hello and Tx cases set more specific stages.
+    hal::diagStage(hal::kDiagHandleEnter);
+#endif
     switch (msg.type) {
         case CompanionType::Hello: {
+#if OM_F17_ENABLED
+            hal::diagStage(hal::kDiagHelloEnter);
+#endif
             g_engine.fillHelloAck(g_tx_msg);
             companionSend(g_tx_msg);
+#if OM_F17_ENABLED
+            hal::diagStage(hal::kDiagHelloAckSent);
+#endif
             sendEvent("boot", OM_FW_VERSION);
 #if OM_F17_ENABLED
+            hal::diagStage(hal::kDiagHelloBootSent);
             // F17: previous-run breadcrumb as a companion event, so a reset cycle with the bridge
             // attached shows the last stage in the bridge log ("serial radio event
-            // kind=breadcrumb detail=...") right after the boot event. The detail is the record of
-            // the run that ended in this reset, plus this boot's reset reason and boot counter.
+            // kind=breadcrumb detail=...") right after the boot event. The detail merges the
+            // .noinit record of the run that ended in this reset with the GPREGRET2 marker; see
+            // hal_diag.h for the fields.
             sendEvent("breadcrumb", hal::diagBreadcrumbEvent());
+            if (hal::diagPrevHardfault()) {
+                // F17 v2c: the previous run's HardFault: stacked pc/lr/cfsr/hfsr, then the
+                // faulting context (EXC_RETURN / frame SP / PSP / MSP) and the current task
+                // (xPSR / task name / TCB). Split into three Events because the detail buffer is
+                // 64 bytes.
+                sendEvent("hardfault", hal::diagHardfaultEvent());
+                sendEvent("hfctx", hal::diagHardfaultCtxEvent());
+                sendEvent("hftask", hal::diagHardfaultTaskEvent());
+                sendEvent("hfstacks", hal::diagHfStacksEvent(0));
+                sendEvent("hfstacks2", hal::diagHfStacksEvent(1));
+            }
+            // Free stack of every task in bytes (two Events: 64-byte detail buffer).
+            sendEvent("stacks", hal::diagStacksEvent(0));
+            sendEvent("stacks2", hal::diagStacksEvent(1));
+            hal::diagStage(hal::kDiagHelloCrumbSent);
 #endif
             if (g_fail_closed) sendEvent("error", "fail_closed");
             else if (!g_engine.sequenceAvailable()) sendEvent("error", "sequence_unavailable");
             g_indicators.play(IndicatorEvent::CompanionConnected, (uint32_t)millis());
+#if OM_F17_ENABLED
+            hal::diagStage(hal::kDiagHelloDone);
+#endif
             break;
         }
         case CompanionType::ConfigGet: {
@@ -536,6 +578,9 @@ void handleCompanionMessage(const CompanionMsg& msg) {
 }
 
 void pollCompanion() {
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagCompUsbRead);
+#endif
     int n = g_usb.read(g_companion_rx, sizeof(g_companion_rx));
     for (int i = 0; i < n; ++i) {
         if (g_usb_slip.feed(g_companion_rx[i]) && g_usb_slip.frameValid()) {
@@ -549,6 +594,9 @@ void pollCompanion() {
         }
     }
     if (g_ble.enabled()) {
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagCompBleRead);
+#endif
         n = g_ble.read(g_companion_rx, sizeof(g_companion_rx));
         for (int i = 0; i < n; ++i) {
             if (g_ble_slip.feed(g_companion_rx[i]) && g_ble_slip.frameValid()) {
@@ -568,7 +616,13 @@ void pollRadio() {
     uint8_t buffer[kMtu];
     int16_t rssi = 0;
     int16_t snr = 0;
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagRadioRxEnter);
+#endif
     const int len = g_radio.receive(buffer, sizeof(buffer), rssi, snr);
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagRadioRxDone);
+#endif
     if (len > 0) {
         g_engine.onBytes(buffer, (size_t)len, Link::Lora, rssi, snr, millis());
         if (!g_lora_rx_seen) {
@@ -815,6 +869,9 @@ void setup() {
     // F17: all blocking bring-up is done; start the watchdog before entering the loop.
     hal::diagStage(hal::kDiagSetupDone);
     hal::diagWdtStart();
+    // F17 v2: repeat the boot report now that USB CDC is up, so a serial reader that opened the
+    // port slightly after the reset still captures it.
+    hal::diagBootReport();
 #endif
 }
 
@@ -830,7 +887,13 @@ void loop() {
     if (!s_ble_started && now >= 5000u) {
         char device_name[24];
         std::snprintf(device_name, sizeof(device_name), "%s", g_board->display_name);
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagBleBeginEnter);
+#endif
         const bool ble_ok = g_ble.begin(device_name);
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagBleBeginDone);
+#endif
         s_ble_started = true;
         Serial.printf("[om] ble=%s\n", ble_ok ? "ok" : "ERROR");
         Serial.flush();
@@ -943,6 +1006,7 @@ void loop() {
         g_engine.tick(now);
 #if OM_F17_ENABLED
         hal::diagStage(hal::kDiagEngineTickDone);
+        hal::diagStage(hal::kDiagDrainEventsEnter);
 #endif
         drainEvents();
 #if OM_F17_ENABLED

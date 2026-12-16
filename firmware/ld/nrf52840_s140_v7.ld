@@ -35,16 +35,4 @@ SECTIONS
   } > RAM
 } INSERT AFTER .data;
 
-/* F17 diagnostic retained breadcrumb (noinit): between .bss and .heap, not zeroed at boot.
- * Empty in default builds (no .noinit input sections), so the layout is unchanged there. */
-SECTIONS
-{
-  .noinit (NOLOAD) :
-  {
-    PROVIDE(__start_noinit = .);
-    KEEP(*(.noinit*))
-    PROVIDE(__stop_noinit = .);
-  } > RAM
-} INSERT AFTER .bss;
-
 INCLUDE "nrf52_common.ld"
