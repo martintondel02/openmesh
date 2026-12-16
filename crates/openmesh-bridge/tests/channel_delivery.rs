@@ -197,7 +197,7 @@ async fn received_channel_message_is_marked_signature_valid_and_stays_single_fra
     assert_eq!(sent.status, 200, "send failed: {:?}", sent.json());
     let msg_id = sent.json()["msg_id"].as_u64().expect("send_result msg_id");
 
-    let received = wait_for_channel_message(b.bridge.addr, &public.id_hex, text).await;
+    let received = wait_for_channel_message(b.bridge.addr, public.id_hex, text).await;
     // The core verified the outer GroupMessage signature before emitting the event; the bridge
     // must not mark a canonical (inner sender/signature = None) message invalid.
     assert_eq!(
@@ -243,7 +243,7 @@ async fn tracked_long_channel_text_resource_reports_msg_id_and_is_marked_deliver
     let msg_id = sent.json()["msg_id"].as_u64().expect("send_result msg_id");
 
     // The receiver must surface the reassembled long text as a valid channel message.
-    let received = wait_for_channel_message(b.bridge.addr, &public.id_hex, &text).await;
+    let received = wait_for_channel_message(b.bridge.addr, public.id_hex, &text).await;
     assert_eq!(received["msg_id"].as_u64(), Some(msg_id));
     assert_eq!(
         received["signature_valid"], true,
