@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "hal_radio.h"
 
+#include "hal_diag.h"
+
 #if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES) || defined(ESP32)
 #include <Arduino.h>
 #include <RadioLib.h>
@@ -131,10 +133,19 @@ bool Radio::reconfigure(const LoraProfile& profile, const Region& region, int8_t
 bool Radio::transmit(const uint8_t* data, size_t len) {
     auto* radio = static_cast<RadioLibRadio*>(radio_);
     if (radio == nullptr || data == nullptr || len > 255) return false;
+#if OM_F17_ENABLED
+    diagStage(hal::kDiagRadioTxEnter);
+#endif
     const int16_t state = radio->transmit(const_cast<uint8_t*>(data), len);
+#if OM_F17_ENABLED
+    diagStage(hal::kDiagRadioTxExit);
+#endif
     last_tx_error_ = state;
     // Always return to RX so relays keep hearing frames.
     if (!armReceiver()) markUnhealthy((uint32_t)millis());
+#if OM_F17_ENABLED
+    diagStage(hal::kDiagRadioTxPostArm);
+#endif
     return state == RADIOLIB_ERR_NONE;
 }
 
@@ -190,7 +201,13 @@ bool Radio::startReceive() { return armReceiver(); }
 bool Radio::armReceiver() {
     auto* radio = static_cast<RadioLibRadio*>(radio_);
     if (radio == nullptr) return false;
+#if OM_F17_ENABLED
+    diagStage(hal::kDiagArmReceiverEnter);
+#endif
     const int16_t state = radio->startReceive();
+#if OM_F17_ENABLED
+    diagStage(hal::kDiagArmReceiverDone);
+#endif
     if (state != RADIOLIB_ERR_NONE) return false;
     last_activity_ms_ = (uint32_t)millis();
     return true;

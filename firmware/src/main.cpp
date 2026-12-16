@@ -10,6 +10,7 @@
 #include "board_select.h"
 #include "hal/hal.h"
 #include "hal/hal_companion.h"
+#include "hal/hal_diag.h"
 #include "hal/hal_radio.h"
 #include "hal/hal_storage.h"
 #include "openmesh/om_companion.h"
@@ -401,6 +402,9 @@ void drainOutbox() {
         const size_t len = out.frame.encode(encoded, sizeof(encoded));
         if (len > 0) {
             ++g_radio_tx_attempts;
+#if OM_F17_ENABLED
+            hal::diagStage(hal::kDiagDrainOutboxPreTx);
+#endif
             if (!g_radio.transmit(encoded, len)) {
                 // Radio TX failure: the frame is discarded here (no retry). Counted separately from
                 // malformed RX frames so a wedged/refusing transmitter is distinguishable.
@@ -431,7 +435,13 @@ void drainOutbox() {
             } else {
                 ++g_radio_tx_ok;
                 if (ack_frame) ++g_app_ack_tx_ok;
+#if OM_F17_ENABLED
+                hal::diagStage(hal::kDiagDrainOutboxPostTx);
+#endif
                 g_radio.startReceive();
+#if OM_F17_ENABLED
+                hal::diagStage(hal::kDiagDrainOutboxPostStartRx);
+#endif
             }
         } else {
             ++g_tx_encode_fail;  // encode failure: previously discarded silently
@@ -446,6 +456,13 @@ void handleCompanionMessage(const CompanionMsg& msg) {
             g_engine.fillHelloAck(g_tx_msg);
             companionSend(g_tx_msg);
             sendEvent("boot", OM_FW_VERSION);
+#if OM_F17_ENABLED
+            // F17: previous-run breadcrumb as a companion event, so a reset cycle with the bridge
+            // attached shows the last stage in the bridge log ("serial radio event
+            // kind=breadcrumb detail=...") right after the boot event. The detail is the record of
+            // the run that ended in this reset, plus this boot's reset reason and boot counter.
+            sendEvent("breadcrumb", hal::diagBreadcrumbEvent());
+#endif
             if (g_fail_closed) sendEvent("error", "fail_closed");
             else if (!g_engine.sequenceAvailable()) sendEvent("error", "sequence_unavailable");
             g_indicators.play(IndicatorEvent::CompanionConnected, (uint32_t)millis());
@@ -483,9 +500,18 @@ void handleCompanionMessage(const CompanionMsg& msg) {
             } else if (msg.frame_len > kMtu) {
                 sendEvent("error", "frame_too_large");
                 g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
-            } else if (!g_engine.originateFromApp(msg.frame, msg.frame_len, millis())) {
-                sendEvent("error", "tx_rejected");
-                g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
+            } else {
+#if OM_F17_ENABLED
+                hal::diagStage(hal::kDiagTxHandlerEnter);
+#endif
+                const bool app_ok = g_engine.originateFromApp(msg.frame, msg.frame_len, millis());
+#if OM_F17_ENABLED
+                hal::diagStage(hal::kDiagTxHandlerDone);
+#endif
+                if (!app_ok) {
+                    sendEvent("error", "tx_rejected");
+                    g_indicators.play(IndicatorEvent::TxDenied, (uint32_t)millis());
+                }
             }
             break;
         case CompanionType::StatsGet: {
@@ -671,7 +697,13 @@ void setup() {
     Serial.begin(115200);
     delay(250);
     Serial.println();
-    Serial.println("[om] setup: begin"); delay(150);
+    Serial.println("[om] setup: begin");
+#if OM_F17_ENABLED
+    // F17: snapshot + print the previous run's retained breadcrumb over USB, then start a fresh
+    // retained record for this run.
+    hal::diagInit();
+#endif
+    delay(150);
 #if defined(OM_EARLY_STOP)
     Serial.println("[om] EARLY STOP: USB alive"); Serial.flush();
     for (;;) { digitalWrite(LED_BUILTIN, (millis() / 500) % 2 ? HIGH : LOW); delay(1000); }
@@ -779,10 +811,19 @@ void setup() {
     g_engine.identity().nodeId().toHex(node_hex);
     Serial.printf("OpenMesh %s on %s, node %s, radio %s\n", OM_FW_VERSION, g_board->id, node_hex,
                   radio_ok ? "ok" : "ERROR");
+#if OM_F17_ENABLED
+    // F17: all blocking bring-up is done; start the watchdog before entering the loop.
+    hal::diagStage(hal::kDiagSetupDone);
+    hal::diagWdtStart();
+#endif
 }
 
 void loop() {
     const uint64_t now = millis();
+#if OM_F17_ENABLED
+    hal::diagLoopTick();
+    hal::diagStage(hal::kDiagLoopTop);
+#endif
 #if OM_ENABLE_BLE && (defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES))
     // Start advertising once the boot-time USB hand-off and radio bring-up have settled.
     static bool s_ble_started = false;
@@ -796,12 +837,24 @@ void loop() {
     }
 #endif
     if (!g_fail_closed) {
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagPollRadioEnter);
+#endif
         pollRadio();
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagPollRadioDone);
+#endif
     }
     // Radio health watchdog: a live retune (ConfigSet / app settings push) used to leave the
     // transceiver in standby with the receiver disarmed. The HAL now re-arms on retune and this
     // watchdog recovers any other "deaf but MCU alive" state without rebooting the node.
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagPollHealthEnter);
+#endif
     g_radio.pollHealth((uint32_t)now);
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagPollHealthDone);
+#endif
     for (const char* radio_detail = g_radio.takeRadioEvent(); radio_detail != nullptr;
          radio_detail = g_radio.takeRadioEvent()) {
         if (std::strcmp(radio_detail, "reinit_failed") == 0) {
@@ -811,14 +864,29 @@ void loop() {
             sendEvent("radio_recovered", radio_detail);
         }
     }
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagPollCompanionEnter);
+#endif
     pollCompanion();
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagPollCompanionDone);
+#endif
 #if OM_ENABLE_BLE
     // Drain companion replies/events toward the BLE app at the link's pace (burst-safe queue).
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagBleServiceEnter);
+#endif
     g_ble.service();
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagBleServiceDone);
+#endif
 #endif
     // Relay copies are best-effort while a companion app is attached (relay priority), including
     // across the bridge's ~12 s paced-batch gaps.
     g_engine.setCompanionLinkActive(companionTransportActive());
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagCompanionLinkDone);
+#endif
 #if OM_ENABLE_BLE
 #if OM_BLE_TX_DIAG
     {
@@ -865,10 +933,28 @@ void loop() {
 #endif  // OM_BLE_TX_DIAG
 #endif
     applyRadioConfigIfChanged();
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagRadioConfigDone);
+#endif
     if (!g_fail_closed) {
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagEngineTickEnter);
+#endif
         g_engine.tick(now);
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagEngineTickDone);
+#endif
         drainEvents();
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagDrainEventsDone);
+#endif
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagDrainOutboxEnter);
+#endif
         drainOutbox();
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagDrainOutboxDone);
+#endif
         static bool s_rng_fault_logged = false;
         if (g_engine.rngFaulted() && !s_rng_fault_logged) {
             s_rng_fault_logged = true;
@@ -876,11 +962,23 @@ void loop() {
             Serial.flush();
         }
     }
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagLoopPostEngine);
+#endif
 
     if (!g_fail_closed && now - g_last_battery_ms >= kBatteryIntervalMs) {
         g_last_battery_ms = now;
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagBatteryEnter);
+#endif
         const BatteryReading reading = hal::readBattery(*g_board);
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagBatteryReadDone);
+#endif
         g_engine.setBattery(reading, now);
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagBatteryDone);
+#endif
         const bool charging = reading.valid && reading.charging;
         if (charging && !g_charging_seen) {
             // The board's status pin reports charge complete, not "charging" (board.h).
@@ -891,14 +989,26 @@ void loop() {
         if (wall != 0) g_engine.setWallTime(wall, now);
     }
     if (!g_fail_closed) {
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagGpsEnter);
+#endif
         pollGps();
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagGpsDone);
+#endif
         pollButton();
+#if OM_F17_ENABLED
+        hal::diagStage(hal::kDiagButtonDone);
+#endif
     }
 
     if (!g_fail_closed && now - g_last_store_save_ms >= kStoreSaveIntervalMs) {
         g_last_store_save_ms = now;
         if (g_engine.store().dirty()) g_engine.saveStore(now);
     }
+#if OM_F17_ENABLED
+    hal::diagStage(hal::kDiagStoreSaveDone);
+#endif
     // Hardware indicators: watch engine/radio counters for TX refusals and deliveries, then let
     // the pattern state machine drive the LED/buzzer. This is the only LED/buzzer writer.
     const uint32_t budget_drops = g_engine.stats().budget_drops;
@@ -918,6 +1028,12 @@ void loop() {
     serviceIndicators();
 
     // Trackers and battery nodes sleep between scheduler ticks; repeaters stay responsive.
+#if OM_F17_ENABLED
+    // F17: one watchdog feed per completed main-loop iteration. A hang anywhere above stops the
+    // feed and the watchdog resets the MCU after kDiagWdtSeconds.
+    hal::diagStage(hal::kDiagLoopSleep);
+    hal::diagWdtFeed();
+#endif
     if (g_board->default_role == board::DefaultRole::Tracker) {
         hal::sleepMs(20);
     } else {

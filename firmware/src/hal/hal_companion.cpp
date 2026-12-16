@@ -2,6 +2,7 @@
 #include "hal_companion.h"
 
 #include "hal.h"
+#include "hal_diag.h"
 
 #if defined(ARDUINO_ARCH_NRF52) || defined(NRF52_SERIES) || defined(ESP32)
 #include <Arduino.h>
@@ -86,6 +87,23 @@ constexpr size_t kTxRingSize = 16u * 1024u;
 uint8_t g_tx_ring[kTxRingSize];
 size_t g_tx_head = 0;  // next write position
 size_t g_tx_tail = 0;  // next byte to notify
+
+#if OM_F17_ENABLED
+// F17: Bluefruit's user event callback runs synchronously in the BLE task at the end of
+// AdafruitBluefruit::_ble_handler (after the disconnect handling: connection delete,
+// advertising restart etc.). It records the connect/disconnect marker in the retained
+// breadcrumb. A fault *inside* the BLE task before the callback would leave the marker at the
+// previous event (e.g. "connected"), which is itself informative.
+void f17BleEventCb(ble_evt_t* evt) {
+    if (evt == nullptr) return;
+    const uint16_t id = (uint16_t)evt->header.evt_id;
+    if (id == BLE_GAP_EVT_CONNECTED) {
+        diagBleEvent(true);
+    } else if (id == BLE_GAP_EVT_DISCONNECTED) {
+        diagBleEvent(false);
+    }
+}
+#endif
 }  // namespace
 bool BleTransport::begin(const char* device_name) {
     // The SoftDevice may already be enabled (BLE-closed "SD for flash" images, or an early-start
@@ -94,6 +112,10 @@ bool BleTransport::begin(const char* device_name) {
     setSoftDeviceEnabled(sd_ok);
     Bluefruit.setName(device_name);
     Bluefruit.setTxPower(4);
+#if OM_F17_ENABLED
+    // F17: record BLE connect/disconnect events from the BLE task in the retained breadcrumb.
+    Bluefruit.setEventCallback(f17BleEventCb);
+#endif
     Bluefruit.Periph.setConnectCallback(nullptr);
     Bluefruit.Periph.setConnInterval(9, 12);
     // BLEUart::begin() returns err_t (0 = ERROR_NONE), not bool.
@@ -177,6 +199,11 @@ size_t BleTransport::write(const uint8_t* data, size_t len) {
 
 void BleTransport::service() {
     if (!enabled_) return;
+#if OM_F17_ENABLED
+    // F17: loop-observed BLE state, independent of the BLE-task event callback: records when the
+    // main loop sees the link drop (loop_disc) and the last state it saw.
+    diagLoopBle(connected());
+#endif
     // A BLE drop invalidates pending notifications for that app session: clear rather than deliver
     // stale Rx events to the next connection.
     if (!connected()) {
