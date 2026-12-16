@@ -2140,7 +2140,9 @@ class MeshRepository(
             disconnectCompanion()
             return
         }
-        if (companionKind == kind && _radio.value.connected) return
+        // A READY link whose radio stopped answering (health STALE) is not a live connection:
+        // reconnect instead of returning early, otherwise the connect button does nothing.
+        if (companionKind == kind && _radio.value.connected && _radio.value.health != RadioHealth.STALE) return
         userDisconnect = false
         disconnectCompanion()
         val newTransport: CompanionTransport = when (kind) {

@@ -266,7 +266,11 @@ fun ChatThreadScreen(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(thread, key = { it.key }) { message ->
+            // Compose saves lazy-item state through SaveableStateHolder, which on Android only
+            // accepts Bundle-supported key types. A MessageKey is not one, so rendering the first
+            // message in a thread crashed with IllegalArgumentException ("Type of the key
+            // MessageKey(...) is not supported"). Use a stable String key instead.
+            items(thread, key = { "${it.key.senderId}:${it.key.messageId}" }) { message ->
                 MessageBubble(
                     message = message,
                     isChannel = isChannel,
