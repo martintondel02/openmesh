@@ -16,7 +16,7 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 
 use openmesh_core::pages::{BlockId, ManifestBody, ManifestEnvelope, PagePath, SiteKey};
 use openmesh_core::regulatory;
-use openmesh_core::services::{caps, group_signature_payload};
+use openmesh_core::services::caps;
 use openmesh_core::{
     Ack, AckKind, AppMessage, Engine, EngineConfig, Event, Identity, MessageKind, NodeClass,
     NodeId, Processed, PublicIdentity, RelayConfig, ResourceKind, ResourceManifest, Role, Target,
@@ -909,7 +909,12 @@ impl CoreRuntime {
             .map(|s| self.node_name(s.node_id))
             .filter(|n| !n.is_empty() && n != &sender.to_hex())
             .unwrap_or_else(|| self.node_name(sender));
-        let signature_valid = verify_group_signature(&sender, &channel, &msg);
+        // `Event::GroupMessage` is only emitted by the core after it verified the outer
+        // `GroupMessage.signature` against the sender's Ed25519 key from the peer book. Per
+        // PROTOCOL.md §7.3 the inner `AppMessage.sender`/`AppMessage.signature` fields are unused
+        // in channel messages, and `ReceivedGroupMessage` does not carry the outer signature, so
+        // the bridge must not try to re-verify those unused fields here.
+        let signature_valid = true;
         let sender_key = msg
             .sender
             .as_ref()
@@ -968,19 +973,17 @@ impl CoreRuntime {
             };
             if changed {
                 self.store.put_message(&record)?;
-                if let Some(att) = record.attachment.as_ref() {
-                    self.emit(
-                        "message_update",
-                        MessageUpdateJson {
-                            cancelled: None,
-                            msg_id: record.msg_id,
-                            src: record.from.to_hex(),
-                            delivered: Some(record.delivered),
-                            read: Some(record.read),
-                            attachment: Some(att.to_json()),
-                        },
-                    );
-                }
+                self.emit(
+                    "message_update",
+                    MessageUpdateJson {
+                        cancelled: None,
+                        msg_id: record.msg_id,
+                        src: record.from.to_hex(),
+                        delivered: Some(record.delivered),
+                        read: Some(record.read),
+                        attachment: record.attachment.as_ref().map(StoredAttachment::to_json),
+                    },
+                );
             }
         }
         self.emit(
@@ -1052,22 +1055,20 @@ impl CoreRuntime {
             if let Some(mut record) = self.store.get_message(self.node(), msg_id)? {
                 if let Some(att) = record.attachment.as_mut() {
                     att.progress = 1.0;
-                    record.delivered = true;
                 }
+                record.delivered = true;
                 self.store.put_message(&record)?;
-                if let Some(att) = record.attachment.as_ref() {
-                    self.emit(
-                        "message_update",
-                        MessageUpdateJson {
-                            cancelled: None,
-                            msg_id: record.msg_id,
-                            src: record.from.to_hex(),
-                            delivered: Some(record.delivered),
-                            read: None,
-                            attachment: Some(att.to_json()),
-                        },
-                    );
-                }
+                self.emit(
+                    "message_update",
+                    MessageUpdateJson {
+                        cancelled: None,
+                        msg_id: record.msg_id,
+                        src: record.from.to_hex(),
+                        delivered: Some(record.delivered),
+                        read: None,
+                        attachment: record.attachment.as_ref().map(StoredAttachment::to_json),
+                    },
+                );
             }
         }
         Ok(())
@@ -1896,6 +1897,29 @@ impl CoreRuntime {
         }
     }
 
+    /// Register an engine-internal long-text resource with the bridge's outgoing map.
+    ///
+    /// `Engine::send_message` moves an oversized message onto the resource path on its own and
+    /// reports the generated `res_id` only through `Event::ResourceProgress` (`received == 0`,
+    /// `total > 0`); that event carries no `msg_id`, so the caller supplies the one it sent.
+    /// Without this entry, progress is treated as an unknown resource and the stored row can never
+    /// be marked delivered when the receiver completes the transfer.
+    fn track_outgoing_text_resource(&mut self, processed: &Processed, dest: NodeId, msg_id: u32) {
+        for event in &processed.events {
+            if let Event::ResourceProgress {
+                res_id,
+                received: 0,
+                total,
+                ..
+            } = event
+            {
+                if *total > 0 {
+                    self.outgoing_resources.insert(*res_id, (dest, msg_id));
+                }
+            }
+        }
+    }
+
     /// Largest attachment payload that can become one resource transfer on the active profile.
     fn attachment_limit(&self) -> usize {
         util::max_attachment_bytes(self.config.profile(), self.config.region())
@@ -2051,6 +2075,7 @@ impl CoreRuntime {
             }
         };
         let mut est = self.est_airtime_ms(&processed);
+        self.track_outgoing_text_resource(&processed, to, msg_id);
         self.process(processed, now).await;
         if let (Some(attachment), Some((mime, bytes))) = (attachment_ref, attachment_bytes) {
             match self.engine.send_resource(
@@ -2203,7 +2228,7 @@ impl CoreRuntime {
             attachment: attachment_ref.clone(),
             position: None,
             telemetry: None,
-            sender: Some(self.identity()),
+            sender: None,
             signature: None,
         };
         let target = Target::Channel(channel);
@@ -2215,6 +2240,7 @@ impl CoreRuntime {
             }
         };
         let mut est = self.est_airtime_ms(&processed);
+        self.track_outgoing_text_resource(&processed, channel, msg_id);
         self.process(processed, now).await;
         if let (Some(attachment), Some((mime, bytes))) = (attachment_ref, attachment_bytes) {
             match self.engine.send_resource(
@@ -2309,7 +2335,7 @@ impl CoreRuntime {
             attachment: None,
             position: None,
             telemetry: None,
-            sender: Some(self.identity()),
+            sender: None,
             signature: None,
         };
         let processed = match self.engine.send_message(Target::Channel(channel), app, now) {
@@ -2319,6 +2345,7 @@ impl CoreRuntime {
                 return Ok(());
             }
         };
+        self.track_outgoing_text_resource(&processed, channel, msg_id);
         self.process(processed, now).await;
         let from_name = match data.from.as_deref() {
             Some(from) => format!("{} ({})", data.connector_id, from),
@@ -2573,6 +2600,7 @@ impl CoreRuntime {
             }
         };
         let mut est = self.est_airtime_ms(&processed);
+        self.track_outgoing_text_resource(&processed, target.address(), record.msg_id);
         self.process(processed, now).await;
         if let (Some(attachment), Some((mime, bytes))) = (attachment_ref, attachment_bytes) {
             if let Ok(p) = self.engine.send_resource(
@@ -3384,6 +3412,9 @@ fn apply_ack_to_record(record: &mut StoredMessage, from: NodeId, kind: AckKind) 
         AckKind::ResourceComplete => {
             if let Some(att) = record.attachment.as_mut() {
                 att.progress = 1.0;
+                changed = true;
+            }
+            if !record.delivered {
                 record.delivered = true;
                 changed = true;
             }
@@ -3401,25 +3432,6 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize().into()
-}
-
-fn verify_group_signature(sender: &NodeId, channel: &NodeId, msg: &AppMessage) -> bool {
-    let Some(ident) = msg.sender.as_ref() else {
-        return false;
-    };
-    let Some(signature) = msg.signature.as_ref() else {
-        return false;
-    };
-    if ident.node_id != *sender {
-        return false;
-    }
-    let Ok(sig): std::result::Result<[u8; 64], _> = signature.as_slice().try_into() else {
-        return false;
-    };
-    let mut unsigned = msg.clone();
-    unsigned.signature = None;
-    let payload = group_signature_payload(sender, channel, &unsigned);
-    ident.verify(&payload, &sig).is_ok()
 }
 
 fn error_code(err: &openmesh_core::Error) -> &'static str {
@@ -4381,5 +4393,31 @@ mod ack_record_binding_tests {
         );
         assert!(record.delivered);
         assert_eq!(record.attachment.as_ref().unwrap().progress, 1.0);
+    }
+
+    #[test]
+    fn non_attachment_channel_rows_are_marked_delivered_by_resource_complete() {
+        let member = NodeId([5; 8]);
+        let channel = NodeId([0x82; 8]);
+        let mut record = stored_direct(member);
+        record.peer = None;
+        record.channel_id = Some(channel);
+        record.to = channel;
+        record.attachment = None;
+        assert_eq!(
+            apply_ack_to_record(&mut record, member, AckKind::ResourceWindow),
+            Some(false)
+        );
+        assert!(!record.delivered);
+        assert_eq!(
+            apply_ack_to_record(&mut record, member, AckKind::ResourceComplete),
+            Some(true)
+        );
+        assert!(record.delivered);
+        // A repeated completion is a no-op rather than another update event.
+        assert_eq!(
+            apply_ack_to_record(&mut record, member, AckKind::ResourceComplete),
+            Some(false)
+        );
     }
 }
