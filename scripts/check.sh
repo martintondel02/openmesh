@@ -12,6 +12,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> tests"
 cargo test --workspace --all-targets
 
+echo "==> bridge serial transport tests (real-serial feature)"
+cargo test -p openmesh-bridge --features real-serial --lib
+
 echo "==> golden vectors drift"
 cargo run -q -p openmesh-core --example gen_vectors
 git diff --exit-code -- protocol/vectors || {
