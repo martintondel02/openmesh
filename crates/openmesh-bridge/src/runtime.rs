@@ -20,7 +20,7 @@ use openmesh_core::services::caps;
 use openmesh_core::{
     Ack, AckKind, AppMessage, Engine, EngineConfig, Event, Identity, MessageKind, NodeClass,
     NodeId, Processed, PublicIdentity, RelayConfig, ResourceKind, ResourceManifest, Role, Target,
-    public_channel, util,
+    public_channel, util, wire::Frame,
 };
 
 use crate::attachments::AttachmentStore;
@@ -652,10 +652,32 @@ impl CoreRuntime {
         }
     }
 
+    /// Whether an outbound frame is a relay copy of a frame addressed to this node.
+    ///
+    /// Such a copy is useful to nobody: the bridge is the destination, every other node that
+    /// hears the copy already saw (or deduplicates) the original, and on the paced serial link it
+    /// would consume a whole 2.7 s TX slot. Measured on the bench (2026-12-16, s3): the bridge
+    /// relayed the phone's page request and the phone's window ACKs back out — both addressed to
+    /// the bridge — and those two relay copies delayed the page manifest past the phone's 20 s
+    /// waiter. `transmit()` drops them. The bridge's own frames have `src == local`; channel
+    /// frames have `dst == channel`; frames addressed to third parties are still relayed.
+    fn is_self_addressed_relay(local: NodeId, frame: &Frame) -> bool {
+        frame.src != local && frame.dst == local
+    }
+
     /// Send only the frames of a processing result. Used from event handlers (sending an ACK
     /// while handling an incoming message) to avoid recursing through the async event loop.
     fn transmit(&self, processed: &Processed, exclude: Option<NodeId>) {
         for outbound in &processed.outbound {
+            if Self::is_self_addressed_relay(self.node(), &outbound.frame) {
+                tracing::debug!(
+                    src = %outbound.frame.src,
+                    dst = %outbound.frame.dst,
+                    kind = ?outbound.frame.typ,
+                    "dropping relay copy of a frame addressed to this node"
+                );
+                continue;
+            }
             let bytes = match outbound.frame.encode() {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -4419,5 +4441,65 @@ mod ack_record_binding_tests {
             apply_ack_to_record(&mut record, member, AckKind::ResourceComplete),
             Some(false)
         );
+    }
+}
+
+#[cfg(test)]
+mod self_relay_filter_tests {
+    use super::*;
+    use openmesh_core::{BROADCAST, Flags, FrameType};
+
+    fn frame(src: NodeId, dst: NodeId) -> Frame {
+        Frame {
+            typ: FrameType::Data,
+            flags: Flags::empty(),
+            ttl: 5,
+            src,
+            dst,
+            seq: 1,
+            body: Vec::new(),
+        }
+    }
+
+    /// `transmit()` drops exactly the relay copies of frames addressed to this node: the phone's
+    /// request and window ACKs to the bridge must not be relayed back out (they cost a paced TX
+    /// slot and deliver to nobody new), while the bridge's own frames, channel relays and
+    /// third-party relays must still go out.
+    #[test]
+    fn only_relay_copies_addressed_to_this_node_are_dropped() {
+        let bridge = NodeId::new([0xAA; 8]);
+        let phone = NodeId::new([0xBB; 8]);
+        let other = NodeId::new([0xCC; 8]);
+        let channel = NodeId::new([0xDD; 8]);
+
+        // Relay copy of the phone's request / ACK addressed to the bridge: dropped.
+        assert!(CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(phone, bridge)
+        ));
+        // The bridge's own frames (ACKs, announcements, messages) are never dropped.
+        assert!(!CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(bridge, phone)
+        ));
+        assert!(!CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(bridge, bridge)
+        ));
+        // Channel frames (dst = channel id) are still relayed.
+        assert!(!CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(phone, channel)
+        ));
+        // Frames addressed to a third party are still relayed.
+        assert!(!CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(phone, other)
+        ));
+        // Broadcast announcements are still relayed.
+        assert!(!CoreRuntime::is_self_addressed_relay(
+            bridge,
+            &frame(phone, BROADCAST)
+        ));
     }
 }

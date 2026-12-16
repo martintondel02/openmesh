@@ -50,6 +50,76 @@ pub const SLIP_ESC_ESC: u8 = 0xDD;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Companion keepalive interval; must stay well below the firmware's 90 s companion timeout.
 pub const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Minimum wall-clock spacing between two OMP frames handed to the radio in one serial session.
+///
+/// Why this exists (F15, measured on the RAK4631 + T1000-E + Android bench, 2026-12-16): the radio
+/// is one half-duplex transceiver shared with a nearby phone over managed flooding. After a
+/// bridge frame ends on air (0.52–0.59 s for the 198–229 B manifest/chunk frames at MEDIUM_FAST),
+/// the phone ACKs and relays it and the T1000-E relays it once: a TX burst of roughly 1.5–1.6 s
+/// (phone ACK 0.40–0.57 s + phone relay 0.52–0.57 s + T1000-E's own relay 0.52–0.57 s, starting
+/// ~0.1 s after the frame ends). A bridge that wrote the next frame to the radio immediately — the
+/// core emits a resource manifest and the first chunk batch in one `Processed` — lost it: the
+/// T1000-E was still transmitting the relay/ACK burst and could not receive the next chunk, while
+/// the RAK was still transmitting chunks and could not hear the ACK. No progress was ever
+/// acknowledged and the resource failed after its retries.
+///
+/// Budget (airtime from `lora_airtime_ms(MEDIUM_FAST, …)`): the manifest stage is about 0.57 s
+/// air + 0.1 s + 1.6 s burst ≈ 2.2 s, and the chunk stage about 0.55 s air + 0.1 s + 1.0 s
+/// (ACK + phone relay) ≈ 1.6 s.
+/// With this 2.7 s gap there is ~0.5 s margin over the worst case. The first chunk batch after a
+/// manifest additionally avoids the receiver's 5 s end-of-burst ACK window (see
+/// [`MANIFEST_ACK_HOLD_START`]): with both in place the 2-chunk long text completes ≈8.2 s after
+/// its manifest write, the 4-chunk flow-C page manifest resolves ≈18.7 s after the phone's request
+/// (inside its 20 s waiter, ~1.3 s margin) and the block stage ≈13.6 s after the block request.
+/// It is not a duty-cycle limiter: the engine still paces resource batches
+/// (`resource_pace_interval_ms`) and the radio owns its own airtime budget. Companion keepalive
+/// `Ping`s are not gated: they are radio-level messages and never transmit on air.
+pub const TX_MIN_GAP: Duration = Duration::from_millis(2700);
+/// Start of the receiver's post-manifest window-ACK quiet window, measured from the manifest write.
+///
+/// The phone answers a resource manifest with an "end of burst" window ACK
+/// `RESOURCE_ACK_DELAY_MS` (5 s) after the manifest *reaches* it (`tick_incoming_resources`;
+/// `last_ack_ms` is the manifest RX time), and that ACK's transmission occupies the air for
+/// about 0.40–0.57 s. Measured on the bench (2026-12-16, s3), the ACK airs roughly 5.6–5.95 s
+/// after the manifest write and ends 6.20–6.50 s after it (page 146 B ACK: 6.20 s; channel
+/// long-text 218 B ACK: 6.22 s; worst case with manifest write→RX ≤ 0.9 s: ≈ 6.5 s), while
+/// the second chunk of the first batch is written 5.4 s after the manifest. That collision
+/// lost chunk 1 *and* the ACK on the long-text first attempt (20:45:06.36 vs ACK TX
+/// 20:45:06.61) and on the flow-C page manifest (20:46:44.10 vs ACK TX 20:46:44.50).
+///
+/// The pacer therefore holds any frame whose write would fall in this window until the window
+/// closes ([`MANIFEST_ACK_HOLD_END`]). The window starts at 5.0 s rather than 5.2 s: a frame
+/// written at 5.1 s would still be on the air when the receiver's ACK starts at ~5.6 s.
+pub const MANIFEST_ACK_HOLD_START: Duration = Duration::from_millis(5000);
+/// End of the receiver's post-manifest window-ACK quiet window (see [`MANIFEST_ACK_HOLD_START`]).
+///
+/// A held frame is written at manifest write + 6.8 s, which clears the ACK's worst-case air end
+/// (~+6.5 s) with ~0.3 s margin and keeps the page manifest inside the phone's 20 s waiter.
+pub const MANIFEST_ACK_HOLD_END: Duration = Duration::from_millis(6800);
+/// Start of the receiver's *second* post-manifest window-ACK quiet window.
+///
+/// While chunks remain unacknowledged the phone's delayed window ACK repeats `RESOURCE_ACK_DELAY_MS`
+/// (5 s) after its previous window ACK, so after a manifest at T a second ACK can be on the air
+/// around T+10.6…T+11.8: ACK#2 TX = manifest RX (T+0.64…0.93) + two 5.0–5.25 s tick delays, air
+/// 0.40 s. Measured on the bench (2026-12-16, s3 hold run, page root): ACK#2 TX T+11.05, air ended
+/// T+11.45, bridge accepted T+11.59; the paced chunk2 is written at T+9.52…T+10.52, i.e. right on
+/// top of it. The pacer holds any frame whose write would fall in this window until
+/// [`MANIFEST_ACK_HOLD2_END`]; a frame written before T+9.9 s ends by T+10.45 s, before the earliest
+/// second ACK (T+10.64 s).
+pub const MANIFEST_ACK_HOLD2_START: Duration = Duration::from_millis(9900);
+/// End of the receiver's second post-manifest window-ACK quiet window (see
+/// [`MANIFEST_ACK_HOLD2_START`]).
+///
+/// A held frame is written at manifest write + 11.9 s, after the measured ACK#2 air end
+/// (T+11.45 s) and the worst-case bound (T+11.83 s, leaving ~0.07–0.45 s margin).
+pub const MANIFEST_ACK_HOLD2_END: Duration = Duration::from_millis(11900);
+/// Quiet windows, relative to a manifest write, during which the receiver's delayed window ACKs
+/// may be on the air; `TxPacer` holds frames whose write would fall inside one (see
+/// [`MANIFEST_ACK_HOLD_START`] and [`MANIFEST_ACK_HOLD2_START`]).
+const MANIFEST_ACK_HOLD_WINDOWS: [(Duration, Duration); 2] = [
+    (MANIFEST_ACK_HOLD_START, MANIFEST_ACK_HOLD_END),
+    (MANIFEST_ACK_HOLD2_START, MANIFEST_ACK_HOLD2_END),
+];
 /// First delay before reopening a lost serial link; doubles on every consecutive failure.
 pub const RECONNECT_MIN: Duration = Duration::from_millis(250);
 /// Upper bound for the reconnect backoff.
@@ -521,6 +591,87 @@ fn write_frame_bytes(
     (result, written)
 }
 
+/// Whether an encoded OMP frame is a resource manifest: a sealed `Data` frame whose sealed-body
+/// `payload_flags` byte (the first body byte, right after the 22-byte header) carries
+/// `PAYLOAD_IS_MANIFEST` (PROTOCOL.md §5). Only used to arm the receiver-ACK quiet window; the
+/// frame bytes are neither modified nor otherwise interpreted here.
+fn is_manifest_frame(bytes: &[u8]) -> bool {
+    let Some(head) = bytes.get(..HEADER_LEN + 1) else {
+        return false;
+    };
+    let frame_type = head[0] & 0x1F;
+    let encrypted = (head[1] & openmesh_core::wire::Flags::ENCRYPTED) != 0;
+    frame_type == openmesh_core::wire::FrameType::Data as u8
+        && encrypted
+        && (head[HEADER_LEN] & openmesh_core::engine::PAYLOAD_IS_MANIFEST) != 0
+}
+
+/// Pacing gate for the OMP frames a serial session hands to the radio (see [`TX_MIN_GAP`]).
+///
+/// The first frame after a (re)connect or a long idle period is written immediately; every later
+/// frame waits until at least `gap` has passed since the previous write *completed*, and no frame
+/// is written inside the receiver's post-manifest window-ACK quiet window
+/// ([`MANIFEST_ACK_HOLD_START`]…[`MANIFEST_ACK_HOLD_END`]). The session loop keeps at most one
+/// frame pending while the gate is closed and the blocking port read wakes it every
+/// [`READ_TIMEOUT`], so waiting for the gate is a sleep, not a busy-spin; the gate opens within
+/// one read timeout of its deadline.
+struct TxPacer {
+    gap: Duration,
+    last_write: Option<Instant>,
+    /// Manifest write times (oldest first). Each anchors a receiver window-ACK quiet window.
+    manifests: Vec<Instant>,
+}
+
+impl TxPacer {
+    fn new(gap: Duration) -> Self {
+        Self {
+            gap,
+            last_write: None,
+            manifests: Vec::new(),
+        }
+    }
+
+    /// Whether a frame may be written now: the gap since the previous write has elapsed and the
+    /// write does not land inside a receiver post-manifest window-ACK quiet window. A fresh
+    /// session (or an idle link whose previous write is older than `gap`) is ready; immediately
+    /// after a write it is not.
+    fn ready(&self, now: Instant) -> bool {
+        self.last_write
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.gap)
+            && !self.in_manifest_ack_window(now)
+    }
+
+    /// True when `now` falls inside a receiver post-manifest window-ACK quiet window: the phone
+    /// sends its delayed window ACK ~5 s after a manifest reaches it (and repeats it 5 s later
+    /// while chunks remain unacknowledged), and each ACK's transmission owns the air for
+    /// 0.40–0.57 s, so a frame written now would collide with it.
+    fn in_manifest_ack_window(&self, now: Instant) -> bool {
+        self.manifests.iter().any(|written| {
+            let since = now.saturating_duration_since(*written);
+            MANIFEST_ACK_HOLD_WINDOWS
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&since))
+        })
+    }
+
+    /// Record that a frame write completed at `now`; gates the next frame from this instant.
+    /// `manifest` marks a resource manifest, which arms the receiver's ACK quiet windows.
+    fn wrote(&mut self, now: Instant, manifest: bool) {
+        self.last_write = Some(now);
+        if manifest {
+            // Drop manifests whose windows have already closed, then remember this one. More than
+            // a couple of manifests inside one 11.9 s span is not expected; the cap only bounds
+            // the bookkeeping if that ever happens.
+            self.manifests
+                .retain(|written| now.saturating_duration_since(*written) < MANIFEST_ACK_HOLD2_END);
+            self.manifests.push(now);
+            if self.manifests.len() > 4 {
+                self.manifests.remove(0);
+            }
+        }
+    }
+}
+
 /// Owns the `--serial` link: opens the port, detects the protocol and reconnects when it drops.
 struct SerialWorker {
     config: SerialConfig,
@@ -529,6 +680,8 @@ struct SerialWorker {
     outbound: mpsc::Receiver<TransportFrame>,
     shutdown: watch::Receiver<bool>,
     stats: Arc<LinkStats>,
+    /// Minimum spacing between OMP frames written to the radio; [`TX_MIN_GAP`] in production.
+    tx_min_gap: Duration,
     /// Current reconnect delay; reset to [`RECONNECT_MIN`] whenever a session attaches.
     backoff: Duration,
 }
@@ -693,32 +846,61 @@ impl SerialWorker {
         let mut read_buf = [0u8; 512];
         let mut last_ping = Instant::now();
         let mut nonce: u32 = 0;
+        let mut pacer = TxPacer::new(self.tx_min_gap);
+        // At most one frame is held here while the pacing gate is closed; the rest stay queued in
+        // `outbound` (bounded channel) until the gate opens.
+        let mut pending: Option<TransportFrame> = None;
         loop {
             if *self.shutdown.borrow() {
                 return LinkOutcome::Shutdown;
             }
-            while let Ok(frame) = self.outbound.try_recv() {
-                if frame.link.is_some_and(|preferred| preferred != self.link) {
-                    continue;
+            // Write as many frames as the pacing gate allows right now. In production that is at
+            // most one per loop iteration; the blocking read below sleeps until the gate opens
+            // (or until the radio sends something). A zero test gap drains the whole queue here,
+            // matching the unpaced behaviour the write-backpressure test relies on.
+            loop {
+                if pending.is_none() {
+                    while let Ok(frame) = self.outbound.try_recv() {
+                        if frame.link.is_some_and(|preferred| preferred != self.link) {
+                            continue;
+                        }
+                        if frame.bytes.len() > max_frame {
+                            tracing::warn!(
+                                len = frame.bytes.len(),
+                                max_frame = info.max_frame,
+                                "dropping OMP frame larger than the radio max_frame"
+                            );
+                            continue;
+                        }
+                        pending = Some(frame);
+                        break;
+                    }
                 }
-                if frame.bytes.len() > max_frame {
-                    tracing::warn!(
-                        len = frame.bytes.len(),
-                        max_frame = info.max_frame,
-                        "dropping OMP frame larger than the radio max_frame"
-                    );
-                    continue;
+                if !pacer.ready(Instant::now()) {
+                    break;
                 }
+                let Some(frame) = pending.take() else {
+                    break;
+                };
+                let manifest = is_manifest_frame(&frame.bytes);
                 match encode_companion_tx(&frame.bytes) {
                     Ok(bytes) => {
                         self.stats.record_tx();
                         // A write failure is radio backpressure, not link loss: drop the frame
                         // (OMP tolerates loss) and keep the session up.
                         let _ = self.write_frame(&mut *port, &bytes);
+                        // F15: gate the next frame from when this write *completed* — the radio
+                        // may have blocked on its own transmission, and the receiver's relay+ACK
+                        // burst starts when the frame finishes on air. A manifest also arms the
+                        // receiver's delayed window-ACK quiet window (see
+                        // [`MANIFEST_ACK_HOLD_START`]), which holds the next chunk batch's frames.
+                        pacer.wrote(Instant::now(), manifest);
                     }
                     Err(err) => tracing::warn!(error = %err, "failed to encode companion Tx"),
                 }
             }
+            // The keepalive is not an OMP frame (it never transmits on air), so it is neither
+            // paced nor able to be starved by a long resource burst: it stays on its 20 s timer.
             if last_ping.elapsed() >= PING_INTERVAL {
                 last_ping = Instant::now();
                 nonce = nonce.wrapping_add(1);
@@ -797,18 +979,36 @@ impl SerialWorker {
                 return LinkOutcome::Shutdown;
             }
         }
+        let mut pacer = TxPacer::new(self.tx_min_gap);
+        // Same one-frame pacing gate as companion mode: raw frames also go on air through the
+        // same half-duplex radio, so consecutive writes keep [`TX_MIN_GAP`] apart.
+        let mut pending: Option<TransportFrame> = None;
         loop {
             if *self.shutdown.borrow() {
                 return LinkOutcome::Shutdown;
             }
-            while let Ok(frame) = self.outbound.try_recv() {
-                if frame.link.is_some_and(|preferred| preferred != self.link) {
-                    continue;
+            loop {
+                if pending.is_none() {
+                    while let Ok(frame) = self.outbound.try_recv() {
+                        if frame.link.is_some_and(|preferred| preferred != self.link) {
+                            continue;
+                        }
+                        pending = Some(frame);
+                        break;
+                    }
                 }
+                if !pacer.ready(Instant::now()) {
+                    break;
+                }
+                let Some(frame) = pending.take() else {
+                    break;
+                };
+                let manifest = is_manifest_frame(&frame.bytes);
                 self.stats.record_tx();
                 // A write failure is radio backpressure, not link loss: drop the frame and keep
                 // the session (read errors/EOF handle real disconnects).
                 let _ = self.write_frame(&mut *port, &slip_encode(&frame.bytes));
+                pacer.wrote(Instant::now(), manifest);
             }
             match port.read(&mut read_buf) {
                 Ok(n) if n > 0 => {
@@ -857,6 +1057,20 @@ pub fn spawn(
     inbound: mpsc::Sender<Inbound>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<TransportHandle> {
+    spawn_with_tx_gap(config, link, inbound, shutdown, TX_MIN_GAP)
+}
+
+/// [`spawn`] with an explicit outbound frame gap.
+///
+/// Production passes [`TX_MIN_GAP`]; the write-backpressure test passes zero so it can fill the
+/// PTY buffer quickly (it exercises the backpressure path, not the pacing gate).
+fn spawn_with_tx_gap(
+    config: SerialConfig,
+    link: LinkId,
+    inbound: mpsc::Sender<Inbound>,
+    shutdown: watch::Receiver<bool>,
+    tx_min_gap: Duration,
+) -> Result<TransportHandle> {
     let port = open_serial(&config)?;
     let (tx, outbound) = mpsc::channel::<TransportFrame>(OUTBOUND_QUEUE);
     let stats = make_link_stats();
@@ -875,6 +1089,7 @@ pub fn spawn(
                 outbound,
                 shutdown,
                 stats: stats_task,
+                tx_min_gap,
                 backoff: RECONNECT_MIN,
             };
             worker.run(port);
@@ -1113,6 +1328,214 @@ mod tests {
         }
     }
 
+    /// F15 pacing gate: the first frame of a session (or after an idle link) is immediate; every
+    /// later frame waits until at least the gap has passed since the previous write completed.
+    #[test]
+    fn tx_pacer_gates_later_frames_but_not_the_first() {
+        let t0 = Instant::now();
+        let mut pacer = TxPacer::new(TX_MIN_GAP);
+        assert!(
+            pacer.ready(t0),
+            "first frame after connect/idle is immediate"
+        );
+        assert!(
+            TxPacer::new(TX_MIN_GAP).ready(t0),
+            "a fresh session (e.g. after a reconnect) starts un-gated"
+        );
+
+        pacer.wrote(t0, false);
+        assert!(!pacer.ready(t0), "no second frame at the same instant");
+        assert!(
+            !pacer.ready(t0 + TX_MIN_GAP - Duration::from_millis(1)),
+            "one millisecond short of the gap must still wait"
+        );
+        assert!(
+            pacer.ready(t0 + TX_MIN_GAP),
+            "the gate opens exactly TX_MIN_GAP after the previous write"
+        );
+
+        // The gate is measured from the last write, not from the first: with the gap open, a
+        // write at t0+gap closes it again for another full gap.
+        pacer.wrote(t0 + TX_MIN_GAP, false);
+        assert!(!pacer.ready(t0 + TX_MIN_GAP + Duration::from_millis(2699)));
+        assert!(pacer.ready(t0 + TX_MIN_GAP + TX_MIN_GAP));
+        // A long idle period only makes the gate more open (the next frame is immediate).
+        assert!(pacer.ready(t0 + Duration::from_secs(600)));
+
+        // Guard the production value: the measured manifest stage (air + relay/ACK burst) is
+        // ~2.2 s, so a value below 2.5 s would silently reintroduce the F15 collision on hardware.
+        assert!(
+            TX_MIN_GAP >= Duration::from_millis(2500),
+            "TX_MIN_GAP must cover the ~2.2 s manifest stage (air + relay/ACK burst)"
+        );
+    }
+
+    /// F15 follow-up: after a manifest is written the pacer keeps the air clear during the
+    /// receiver's 5 s delayed window-ACK window, so the second chunk of the first batch waits
+    /// until manifest + 6.8 s instead of colliding with the ACK at manifest + 5.4 s.
+    #[test]
+    fn tx_pacer_holds_frames_out_of_the_receiver_ack_window() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // A manifest written at t0 arms the window; chunk0 at +2.7 is allowed, chunk1 (due at
+        // +5.4) is held, and the gate reopens at +6.8.
+        let mut pacer = TxPacer::new(TX_MIN_GAP);
+        pacer.wrote(t0, true);
+        assert!(!pacer.ready(t0 + ms(2699)), "gap still closed at +2.699 s");
+        assert!(pacer.ready(t0 + TX_MIN_GAP), "chunk0 at +2.7 s is allowed");
+        pacer.wrote(t0 + TX_MIN_GAP, false);
+        assert!(
+            !pacer.ready(t0 + TX_MIN_GAP + TX_MIN_GAP),
+            "chunk1 due at +5.4 s is held out of the receiver's ACK window"
+        );
+        assert!(
+            !pacer.ready(t0 + MANIFEST_ACK_HOLD_START),
+            "the hold starts at manifest+5.0 s"
+        );
+        assert!(
+            !pacer.ready(t0 + MANIFEST_ACK_HOLD_END - ms(1)),
+            "one millisecond before the window closes must still wait"
+        );
+        assert!(
+            pacer.ready(t0 + MANIFEST_ACK_HOLD_END),
+            "the held frame goes out at manifest+6.8 s (gap since chunk0 is 4.1 s)"
+        );
+        pacer.wrote(t0 + MANIFEST_ACK_HOLD_END, false);
+        assert!(
+            pacer.ready(t0 + MANIFEST_ACK_HOLD_END + TX_MIN_GAP),
+            "normal pacing resumes after the held frame"
+        );
+
+        // A frame that would be written just before the window (5.1 s after the manifest) is
+        // still held: its airtime would overlap the ACK starting at ~5.6 s.
+        let mut early = TxPacer::new(TX_MIN_GAP);
+        early.wrote(t0, true);
+        assert!(
+            early.ready(t0 + ms(4900)),
+            "a frame due at +4.9 s is before the window"
+        );
+        assert!(
+            !early.ready(t0 + ms(5100)),
+            "a frame due at +5.1 s is held (airtime overlaps the ACK)"
+        );
+
+        // Non-manifest frames never arm the window (e.g. a short channel text at +5.4 s).
+        let mut plain = TxPacer::new(TX_MIN_GAP);
+        plain.wrote(t0, false);
+        assert!(plain.ready(t0 + ms(5400)), "only manifests arm the window");
+
+        // Two manifests 2.7 s apart keep both windows: the first closes at +6.8, the second at
+        // +9.5, so a frame at +8.0 s waits for the second window.
+        let mut two = TxPacer::new(TX_MIN_GAP);
+        two.wrote(t0, true);
+        two.wrote(t0 + TX_MIN_GAP, true);
+        assert!(!two.ready(t0 + ms(5400)), "first window");
+        assert!(two.ready(t0 + ms(7000)), "between the two windows");
+        assert!(
+            !two.ready(t0 + ms(8000)),
+            "second window from the second manifest"
+        );
+        assert!(two.ready(t0 + ms(9600)), "second window closed at +9.5 s");
+
+        // The production window must end strictly after the worst measured ACK air end
+        // (manifest write + ~6.2 s observed, ~6.5 s bound) and keep the page inside the waiter.
+        assert!(MANIFEST_ACK_HOLD_END >= ms(6600));
+        assert!(MANIFEST_ACK_HOLD_START >= ms(5000));
+        assert!(MANIFEST_ACK_HOLD_START < MANIFEST_ACK_HOLD_END);
+    }
+
+    /// The receiver's delayed window ACK repeats 5 s after the previous one, so the pacer keeps a
+    /// second quiet window at manifest + [9.9, 11.9] s for the paced chunk batch (page root).
+    #[test]
+    fn tx_pacer_holds_second_receiver_ack_window() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        let mut pacer = TxPacer::new(TX_MIN_GAP);
+        pacer.wrote(t0, true);
+        // A frame after the first window but before the second (e.g. the held chunk at +6.8 s,
+        // then the next one 2.7 s later at +9.5 s) is allowed.
+        assert!(pacer.ready(t0 + ms(7200)));
+        assert!(
+            pacer.ready(t0 + ms(9500)),
+            "a frame at manifest+9.5 s is before the second window"
+        );
+        pacer.wrote(t0 + ms(7200), false);
+        // A frame due at +9.9 s (gap 2.7 s) is held: the second ACK can start at ~+10.64 s.
+        assert!(
+            !pacer.ready(t0 + MANIFEST_ACK_HOLD2_START),
+            "the second hold window starts at manifest+9.9 s"
+        );
+        assert!(
+            !pacer.ready(t0 + MANIFEST_ACK_HOLD2_END - ms(1)),
+            "one millisecond before the second window closes must still wait"
+        );
+        assert!(
+            pacer.ready(t0 + MANIFEST_ACK_HOLD2_END),
+            "the held frame goes out at manifest+11.9 s (gap since +7.2 s is 4.7 s)"
+        );
+        pacer.wrote(t0 + MANIFEST_ACK_HOLD2_END, false);
+        assert!(!pacer.ready(t0 + MANIFEST_ACK_HOLD2_END + ms(2699)));
+        assert!(pacer.ready(t0 + MANIFEST_ACK_HOLD2_END + TX_MIN_GAP));
+
+        // A frame due just before the second window (e.g. at +9.8 s) is allowed: it ends by
+        // +10.35 s, before the earliest second ACK (+10.64 s).
+        let mut early = TxPacer::new(TX_MIN_GAP);
+        early.wrote(t0, true);
+        early.wrote(t0 + ms(7100), false);
+        assert!(early.ready(t0 + ms(9800)));
+
+        // Non-manifest frames never arm either window (a short text at +5.4 s or +10.0 s).
+        let mut plain = TxPacer::new(TX_MIN_GAP);
+        plain.wrote(t0, false);
+        assert!(plain.ready(t0 + ms(5400)));
+        assert!(plain.ready(t0 + ms(10000)));
+        assert!(plain.ready(t0 + ms(11900)));
+
+        // Ordering guards: both windows sit inside the 20 s page waiter budget, and the second
+        // window must end after the measured worst-case ACK#2 air end (manifest + 11.83 s).
+        assert!(MANIFEST_ACK_HOLD2_START > MANIFEST_ACK_HOLD_END);
+        assert!(MANIFEST_ACK_HOLD2_END >= ms(11830));
+        assert!(MANIFEST_ACK_HOLD2_END < ms(12500));
+    }
+
+    /// The manifest peek: only a sealed `Data` frame with `PAYLOAD_IS_MANIFEST` is a manifest;
+    /// chunks (`Resource`), ACKs, plaintext frames and short buffers are not.
+    #[test]
+    fn is_manifest_frame_peeks_at_the_sealed_body_flags() {
+        let mut manifest = vec![0u8; 198];
+        manifest[0] = (1 << 5) | openmesh_core::wire::FrameType::Data as u8;
+        manifest[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        manifest[HEADER_LEN] = openmesh_core::engine::PAYLOAD_IS_MANIFEST;
+        assert!(is_manifest_frame(&manifest));
+
+        // Identity hint + manifest: both payload flags set.
+        manifest[HEADER_LEN] = openmesh_core::engine::PAYLOAD_IS_MANIFEST
+            | openmesh_core::engine::PAYLOAD_IDENTITY_INCLUDED;
+        assert!(is_manifest_frame(&manifest));
+
+        // A chunk is a Resource frame and must never arm the window.
+        let mut chunk = manifest.clone();
+        chunk[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk[HEADER_LEN] = 0;
+        assert!(!is_manifest_frame(&chunk));
+
+        // A plaintext Data frame (no ENCRYPTED flag) is never a manifest, even if the byte at the
+        // payload-flag offset happens to have bit 2 set.
+        let mut plain = manifest.clone();
+        plain[1] = 0;
+        assert!(!is_manifest_frame(&plain));
+
+        // A Data frame with other payload flags only.
+        let mut ack = manifest.clone();
+        ack[HEADER_LEN] = openmesh_core::engine::PAYLOAD_IS_ACK;
+        assert!(!is_manifest_frame(&ack));
+
+        // Too short to hold the header + payload flags.
+        assert!(!is_manifest_frame(&manifest[..HEADER_LEN]));
+    }
+
     // --- PTY fake-radio integration tests (unix only, no hardware) -------------------------
 
     /// A fake OpenMesh radio on the master side of a PTY pair.
@@ -1337,6 +1760,367 @@ mod tests {
         assert_eq!(handle.stats.state(), RadioState::Stopped);
     }
 
+    /// F15 regression: a burst of frames queued by the engine (resource manifest + first chunk
+    /// batch) must leave the bridge one [`TX_MIN_GAP`] apart, so the receiver's relay/ACK burst
+    /// finishes before the next frame reaches the air; only the first frame after idle is
+    /// immediate. The radio here is a PTY fake, so this checks the bridge-side pacing only.
+    #[cfg(unix)]
+    #[test]
+    fn companion_tx_frames_are_spaced_by_tx_min_gap() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (radio_port, slave) = serialport::TTYPort::pair().expect("create pty pair");
+        let link_path = point_symlink_at(&dir, &slave.name().expect("slave pty path"));
+        drop(slave);
+
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<Inbound>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn(pty_config(&link_path), 9, inbound_tx, shutdown_rx)
+            .expect("spawn serial transport");
+        let mut radio = FakeRadio::new(radio_port);
+        // Sample the fake radio quickly so arrival timestamps are not blurred by READ_TIMEOUT.
+        radio
+            .port
+            .set_timeout(Duration::from_millis(5))
+            .expect("radio timeout");
+
+        radio
+            .wait_for(Duration::from_secs(5), |msg| {
+                matches!(msg, CompanionMsg::Hello { proto: 1, .. })
+            })
+            .expect("bridge sent companion Hello");
+        radio.write_msg(&hello_ack());
+        assert!(
+            wait_for_radio_state(&handle, RadioState::Connected, Duration::from_secs(2)),
+            "link did not become Connected after HelloAck"
+        );
+        // Give the worker a moment to leave the handshake loop and enter companion mode.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Three frames queued in one burst: the shape of a long-text/page resource (manifest plus
+        // the first paced chunk batch) that the core emits in a single `Processed`.
+        let frames: Vec<Vec<u8>> = vec![vec![0x11u8; 200], vec![0x22u8; 210], vec![0x33u8; 120]];
+        let queued_at = Instant::now();
+        for bytes in &frames {
+            handle.send(&TransportFrame {
+                bytes: bytes.clone(),
+                mode: openmesh_core::SendMode::Flood,
+                link: None,
+                exclude: None,
+            });
+        }
+
+        let mut arrivals: Vec<(Vec<u8>, Instant)> = Vec::new();
+        let drain_deadline = queued_at + Duration::from_secs(15);
+        while arrivals.len() < frames.len() && Instant::now() < drain_deadline {
+            for msg in radio.pump() {
+                if let CompanionMsg::Tx { frame } = msg {
+                    arrivals.push((frame, Instant::now()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            arrivals.len(),
+            frames.len(),
+            "all three queued frames must be written to the radio"
+        );
+        for (index, (got, _)) in arrivals.iter().enumerate() {
+            assert_eq!(got, &frames[index], "frame {index} arrives in order");
+        }
+
+        // First frame after idle: immediate (one read-timeout cadence at most).
+        let first_delay = arrivals[0].1.saturating_duration_since(queued_at);
+        assert!(
+            first_delay < Duration::from_secs(1),
+            "first frame after idle must be immediate, took {first_delay:?}"
+        );
+        // Later frames: at least TX_MIN_GAP after the previous write. The lower bound allows for
+        // PTY/scheduling jitter in the arrival timestamps; the upper bound catches a stalled loop.
+        for (index, pair) in arrivals.windows(2).enumerate() {
+            let gap = pair[1].1.saturating_duration_since(pair[0].1);
+            assert!(
+                gap >= TX_MIN_GAP - Duration::from_millis(150),
+                "frame {} arrived {gap:?} after frame {index}: closer than TX_MIN_GAP {TX_MIN_GAP:?}",
+                index + 1
+            );
+            assert!(
+                gap <= TX_MIN_GAP + Duration::from_secs(1),
+                "frame {} arrived {gap:?} after frame {index}: pacing stalled",
+                index + 1
+            );
+        }
+        // The third frame is ~2 gaps after the first (not one).
+        let span = arrivals[2].1.saturating_duration_since(arrivals[0].1);
+        assert!(
+            span >= TX_MIN_GAP + TX_MIN_GAP - Duration::from_millis(250),
+            "first-to-third span {span:?} must cover two gaps"
+        );
+
+        shutdown_tx.send(true).expect("request shutdown");
+        wait_for_worker_exit(&handle);
+    }
+
+    /// F15 follow-up regression: a manifest followed by its first chunk batch must keep the
+    /// receiver's post-manifest ACK window clear — manifest immediate, chunk0 at +2.7 s, chunk1
+    /// held to manifest+6.8 s instead of +5.4 s, so the phone's 5 s delayed window ACK can air
+    /// without colliding with chunk1 (the s3 long-text/page first-batch failure). PTY fake radio,
+    /// so this checks the bridge-side pacing only.
+    #[cfg(unix)]
+    #[test]
+    fn companion_tx_holds_chunk_batch_out_of_the_post_manifest_ack_window() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (radio_port, slave) = serialport::TTYPort::pair().expect("create pty pair");
+        let link_path = point_symlink_at(&dir, &slave.name().expect("slave pty path"));
+        drop(slave);
+
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<Inbound>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn(pty_config(&link_path), 9, inbound_tx, shutdown_rx)
+            .expect("spawn serial transport");
+        let mut radio = FakeRadio::new(radio_port);
+        // Sample the fake radio quickly so arrival timestamps are not blurred by READ_TIMEOUT.
+        radio
+            .port
+            .set_timeout(Duration::from_millis(5))
+            .expect("radio timeout");
+
+        radio
+            .wait_for(Duration::from_secs(5), |msg| {
+                matches!(msg, CompanionMsg::Hello { proto: 1, .. })
+            })
+            .expect("bridge sent companion Hello");
+        radio.write_msg(&hello_ack());
+        assert!(
+            wait_for_radio_state(&handle, RadioState::Connected, Duration::from_secs(2)),
+            "link did not become Connected after HelloAck"
+        );
+        // Give the worker a moment to leave the handshake loop and enter companion mode.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // A sealed Data manifest (OMP header + payload_flags with PAYLOAD_IS_MANIFEST) followed by
+        // the two Resource chunks of the first batch, queued in one burst like the core's
+        // `start_resource_with_key` emits them.
+        let mut manifest = vec![0x41u8; 198];
+        manifest[0] = (1 << 5) | openmesh_core::wire::FrameType::Data as u8;
+        manifest[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        manifest[HEADER_LEN] = openmesh_core::engine::PAYLOAD_IS_MANIFEST;
+        let mut chunk0 = vec![0x42u8; 213];
+        chunk0[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk0[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        chunk0[HEADER_LEN] = 0;
+        let mut chunk1 = vec![0x43u8; 207];
+        chunk1[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk1[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        chunk1[HEADER_LEN] = 0;
+        let frames = vec![manifest, chunk0, chunk1];
+
+        let queued_at = Instant::now();
+        for bytes in &frames {
+            handle.send(&TransportFrame {
+                bytes: bytes.clone(),
+                mode: openmesh_core::SendMode::Flood,
+                link: None,
+                exclude: None,
+            });
+        }
+
+        let mut arrivals: Vec<(Vec<u8>, Instant)> = Vec::new();
+        let drain_deadline = queued_at + Duration::from_secs(12);
+        while arrivals.len() < frames.len() && Instant::now() < drain_deadline {
+            for msg in radio.pump() {
+                if let CompanionMsg::Tx { frame } = msg {
+                    arrivals.push((frame, Instant::now()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            arrivals.len(),
+            frames.len(),
+            "manifest and both chunks must be written to the radio"
+        );
+        for (index, (got, _)) in arrivals.iter().enumerate() {
+            assert_eq!(got, &frames[index], "frame {index} arrives in order");
+        }
+
+        // First frame (the manifest) after idle: immediate.
+        let first_delay = arrivals[0].1.saturating_duration_since(queued_at);
+        assert!(
+            first_delay < Duration::from_secs(1),
+            "manifest after idle must be immediate, took {first_delay:?}"
+        );
+        // chunk0: the normal 2.7 s gap after the manifest.
+        let chunk0_gap = arrivals[1].1.saturating_duration_since(arrivals[0].1);
+        assert!(
+            chunk0_gap >= TX_MIN_GAP - Duration::from_millis(150),
+            "chunk0 came {chunk0_gap:?} after the manifest, closer than TX_MIN_GAP"
+        );
+        assert!(
+            chunk0_gap <= TX_MIN_GAP + Duration::from_secs(1),
+            "chunk0 pacing stalled: {chunk0_gap:?}"
+        );
+        // chunk1: held until manifest+6.8 s, i.e. ~4.1 s after chunk0 rather than ~2.7 s, and
+        // definitely not in the receiver's ACK window that opens at manifest+5.0 s.
+        let chunk1_gap = arrivals[2].1.saturating_duration_since(arrivals[1].1);
+        assert!(
+            chunk1_gap >= MANIFEST_ACK_HOLD_END - TX_MIN_GAP - Duration::from_millis(150),
+            "chunk1 came {chunk1_gap:?} after chunk0: it was not held out of the ACK window"
+        );
+        assert!(
+            chunk1_gap <= MANIFEST_ACK_HOLD_END - TX_MIN_GAP + Duration::from_secs(1),
+            "chunk1 pacing stalled: {chunk1_gap:?}"
+        );
+        let span = arrivals[2].1.saturating_duration_since(queued_at);
+        assert!(
+            span >= MANIFEST_ACK_HOLD_END - Duration::from_millis(200),
+            "chunk1 arrived at manifest+{span:?}, before the ACK window closed"
+        );
+        assert!(
+            span <= MANIFEST_ACK_HOLD_END + Duration::from_secs(2),
+            "manifest batch pacing stalled: {span:?}"
+        );
+
+        shutdown_tx.send(true).expect("request shutdown");
+        wait_for_worker_exit(&handle);
+    }
+
+    /// F15 follow-up regression: the receiver's delayed window ACK repeats 5 s after the previous
+    /// one, so a frame that would be written inside the second ACK window (manifest + [9.9, 11.9] s
+    /// — e.g. the paced chunk batch of the page root) is held until that window closes. PTY fake
+    /// radio, so this checks the bridge-side pacing only.
+    #[cfg(unix)]
+    #[test]
+    fn companion_tx_holds_second_receiver_ack_window() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (radio_port, slave) = serialport::TTYPort::pair().expect("create pty pair");
+        let link_path = point_symlink_at(&dir, &slave.name().expect("slave pty path"));
+        drop(slave);
+
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<Inbound>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn(pty_config(&link_path), 9, inbound_tx, shutdown_rx)
+            .expect("spawn serial transport");
+        let mut radio = FakeRadio::new(radio_port);
+        // Sample the fake radio quickly so arrival timestamps are not blurred by READ_TIMEOUT.
+        radio
+            .port
+            .set_timeout(Duration::from_millis(5))
+            .expect("radio timeout");
+
+        radio
+            .wait_for(Duration::from_secs(5), |msg| {
+                matches!(msg, CompanionMsg::Hello { proto: 1, .. })
+            })
+            .expect("bridge sent companion Hello");
+        radio.write_msg(&hello_ack());
+        assert!(
+            wait_for_radio_state(&handle, RadioState::Connected, Duration::from_secs(2)),
+            "link did not become Connected after HelloAck"
+        );
+        // Give the worker a moment to leave the handshake loop and enter companion mode.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let mut manifest = vec![0x41u8; 198];
+        manifest[0] = (1 << 5) | openmesh_core::wire::FrameType::Data as u8;
+        manifest[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        manifest[HEADER_LEN] = openmesh_core::engine::PAYLOAD_IS_MANIFEST;
+        let mut chunk0 = vec![0x42u8; 213];
+        chunk0[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk0[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        chunk0[HEADER_LEN] = 0;
+        let mut chunk1 = vec![0x43u8; 207];
+        chunk1[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk1[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        chunk1[HEADER_LEN] = 0;
+
+        let queued_at = Instant::now();
+        for bytes in [&manifest, &chunk0, &chunk1] {
+            handle.send(&TransportFrame {
+                bytes: bytes.clone(),
+                mode: openmesh_core::SendMode::Flood,
+                link: None,
+                exclude: None,
+            });
+        }
+        let mut arrivals: Vec<(Vec<u8>, Instant)> = Vec::new();
+        let first_batch_deadline = queued_at + Duration::from_secs(10);
+        while arrivals.len() < 3 && Instant::now() < first_batch_deadline {
+            for msg in radio.pump() {
+                if let CompanionMsg::Tx { frame } = msg {
+                    arrivals.push((frame, Instant::now()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(arrivals.len(), 3, "manifest + first batch must be written");
+        for (index, expected) in [&manifest, &chunk0, &chunk1].iter().enumerate() {
+            assert_eq!(
+                &arrivals[index].0, *expected,
+                "frame {index} arrives in order"
+            );
+        }
+        let chunk0_gap = arrivals[1].1.saturating_duration_since(arrivals[0].1);
+        assert!(
+            chunk0_gap >= TX_MIN_GAP - Duration::from_millis(150),
+            "chunk0 came {chunk0_gap:?} after the manifest, closer than TX_MIN_GAP"
+        );
+        let chunk1_gap = arrivals[2].1.saturating_duration_since(arrivals[1].1);
+        assert!(
+            chunk1_gap >= MANIFEST_ACK_HOLD_END - TX_MIN_GAP - Duration::from_millis(150),
+            "chunk1 came {chunk1_gap:?} after chunk0: it was not held out of the ACK window"
+        );
+
+        // The paced-batch shape: the next chunk arrives 10.0 s after the manifest, i.e. inside the
+        // second receiver-ACK window [9.9, 11.9] s, and must wait for the window to close.
+        let target = queued_at + MANIFEST_ACK_HOLD2_START + Duration::from_millis(100);
+        if let Some(wait) = target.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let mut chunk2 = vec![0x44u8; 213];
+        chunk2[0] = (1 << 5) | openmesh_core::wire::FrameType::Resource as u8;
+        chunk2[1] = openmesh_core::wire::Flags::ENCRYPTED;
+        chunk2[HEADER_LEN] = 0;
+        let sent_at = Instant::now();
+        handle.send(&TransportFrame {
+            bytes: chunk2.clone(),
+            mode: openmesh_core::SendMode::Flood,
+            link: None,
+            exclude: None,
+        });
+        let mut held: Option<Instant> = None;
+        let drain_deadline = queued_at + Duration::from_secs(16);
+        while held.is_none() && Instant::now() < drain_deadline {
+            for msg in radio.pump() {
+                if let CompanionMsg::Tx { frame } = msg {
+                    assert_eq!(
+                        frame, chunk2,
+                        "only the held chunk should still be outstanding"
+                    );
+                    held = Some(Instant::now());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let held = held.expect("the chunk sent inside the second ACK window must be written later");
+        let since_queue = held.saturating_duration_since(queued_at);
+        assert!(
+            since_queue >= MANIFEST_ACK_HOLD2_END - Duration::from_millis(250),
+            "chunk2 arrived at queued+{since_queue:?}, before the second ACK window closed"
+        );
+        assert!(
+            since_queue <= MANIFEST_ACK_HOLD2_END + Duration::from_secs(2),
+            "second-window hold stalled: {since_queue:?}"
+        );
+        let waited = held.saturating_duration_since(sent_at);
+        assert!(
+            waited >= Duration::from_millis(1500),
+            "chunk2 should have waited for the second window, not gone out immediately (waited {waited:?})"
+        );
+
+        shutdown_tx.send(true).expect("request shutdown");
+        wait_for_worker_exit(&handle);
+    }
+
     #[cfg(unix)]
     #[test]
     fn serial_transport_reconnects_after_disconnect() {
@@ -1415,8 +2199,16 @@ mod tests {
 
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<Inbound>(8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = spawn(pty_config(&link_path), 9, inbound_tx, shutdown_rx)
-            .expect("spawn serial transport");
+        // This test is about write backpressure, not the F15 pacing gate: with the production
+        // TX_MIN_GAP, filling the PTY would take minutes. Zero gap restores the unpaced drain.
+        let handle = spawn_with_tx_gap(
+            pty_config(&link_path),
+            9,
+            inbound_tx,
+            shutdown_rx,
+            Duration::ZERO,
+        )
+        .expect("spawn serial transport");
         let mut radio = FakeRadio::new(radio_port);
 
         radio
