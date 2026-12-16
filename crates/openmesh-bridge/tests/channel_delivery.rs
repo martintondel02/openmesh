@@ -28,14 +28,22 @@ struct TestBridge {
 
 async fn start_bridge(hub: Arc<MeshHub>) -> TestBridge {
     let dir = TempDir::new().expect("temp dir");
+    let bridge = start_bridge_in(hub, &dir, None).await;
+    TestBridge { bridge, _dir: dir }
+}
+
+/// Start a bridge on a caller-owned data directory so a test can stop it and restart it on the
+/// same database (identity, node table, contacts, channels).
+async fn start_bridge_in(hub: Arc<MeshHub>, dir: &TempDir, name: Option<&str>) -> Bridge {
     let data_dir = dir.path().to_path_buf();
-    let bridge = Bridge::start(BridgeOptions {
+    Bridge::start(BridgeOptions {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         token: Some(TEST_TOKEN.to_string()),
         token_file: data_dir.join("bridge-token"),
         db_path: data_dir.join("openmesh.redb"),
         data_dir: data_dir.clone(),
         identity_seed_path: data_dir.join("identity.key"),
+        name: name.map(str::to_string),
         sim: true,
         sim_config: MeshConfig {
             loss_pct: 0,
@@ -46,8 +54,7 @@ async fn start_bridge(hub: Arc<MeshHub>) -> TestBridge {
         ..BridgeOptions::default()
     })
     .await
-    .expect("bridge starts");
-    TestBridge { bridge, _dir: dir }
+    .expect("bridge starts")
 }
 
 struct HttpResponse {
@@ -221,6 +228,122 @@ async fn received_channel_message_is_marked_signature_valid_and_stays_single_fra
 
     a.bridge.shutdown().await;
     b.bridge.shutdown().await;
+}
+
+/// F18: a bridge restart must not forget peer identities it already persisted. The engine's peer
+/// book is in-memory while `/api/nodes` is served from the persisted node table, so before the
+/// fix a restart left `mesh.known_nodes` at 0 while `/api/nodes` still listed the peer — and the
+/// peer's channel messages were rejected as "unknown signer" until it re-announced or was added
+/// as a contact. Seeding the peer book from the node table at startup keeps the peer verifiable
+/// without a re-announce, without a Probe and without a contact.
+#[tokio::test]
+async fn restarted_bridge_accepts_a_channel_message_from_a_persisted_peer() {
+    let hub = MeshHub::isolated(MeshConfig {
+        loss_pct: 0,
+        latency_ms: 5,
+        seed: 43,
+    });
+    let dir_a = TempDir::new().expect("temp dir a");
+    let dir_b = TempDir::new().expect("temp dir b");
+    let a = start_bridge_in(hub.clone(), &dir_a, Some("bridge-a")).await;
+    let b = start_bridge_in(hub.clone(), &dir_b, Some("bridge-b")).await;
+    connect_peers(&a, &b).await;
+    let public = openmesh_core::public_channel();
+
+    // B announced during discovery, so A's persisted node table has B's identity and name.
+    let nodes_before = get_json(a.addr, "/api/nodes").await;
+    let persisted = nodes_before
+        .as_array()
+        .expect("/api/nodes array")
+        .iter()
+        .find(|node| node["node_id"] == b.node_id)
+        .cloned()
+        .expect("A persists B in its node table");
+    assert_eq!(
+        persisted["name"], "bridge-b",
+        "stored display name: {persisted}"
+    );
+    assert!(
+        persisted["public_key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty()),
+        "persisted row carries the public identity: {persisted}"
+    );
+    assert_eq!(persisted["is_contact"], false);
+
+    // A first message works while A still has B in its live peer book.
+    let first_text = "before the restart";
+    let sent = request(
+        b.addr,
+        "POST",
+        &format!("/api/channels/{}/messages", public.id_hex),
+        Some(&json!({ "text": first_text })),
+    )
+    .await;
+    assert_eq!(sent.status, 200, "send failed: {:?}", sent.json());
+    wait_for_channel_message(a.addr, public.id_hex, first_text).await;
+
+    // Restart A on the same data directory; B keeps running and does not re-announce.
+    a.shutdown().await;
+    let restarted = start_bridge_in(hub.clone(), &dir_a, Some("bridge-a")).await;
+
+    // `/api/nodes` and `mesh.known_nodes` must agree right after startup, before any message:
+    // the persisted peer is seeded into the engine's peer book, and is not a contact.
+    let status = get_json(restarted.addr, "/api/status").await;
+    let known = status["mesh"]["known_nodes"].as_u64().unwrap_or(u64::MAX);
+    let nodes = get_json(restarted.addr, "/api/nodes").await;
+    let nodes = nodes.as_array().expect("/api/nodes array");
+    assert_eq!(
+        known,
+        nodes.len() as u64,
+        "mesh.known_nodes must match the /api/nodes rows: status={status}, nodes={nodes:?}"
+    );
+    assert_eq!(
+        nodes.len(),
+        1,
+        "only B is persisted (A never stores itself): {nodes:?}"
+    );
+    let seeded = &nodes[0];
+    assert_eq!(seeded["node_id"], b.node_id);
+    assert_eq!(
+        seeded["name"], "bridge-b",
+        "the stored display name survives the restart, not the hex placeholder: {seeded}"
+    );
+    assert_eq!(
+        seeded["is_contact"], false,
+        "seeding must not create a contact"
+    );
+    let contacts = get_json(restarted.addr, "/api/contacts").await;
+    assert!(
+        contacts["contacts"]
+            .as_array()
+            .is_some_and(|c| c.is_empty()),
+        "no contact was added: {contacts}"
+    );
+
+    // B sends another channel message without re-announcing. The restarted bridge must verify
+    // it against the seeded identity and attribute it to the stored name (not the hex id that
+    // `add_contact` would have produced).
+    let text = "after the restart, no re-announce";
+    let sent = request(
+        b.addr,
+        "POST",
+        &format!("/api/channels/{}/messages", public.id_hex),
+        Some(&json!({ "text": text })),
+    )
+    .await;
+    assert_eq!(sent.status, 200, "send failed: {:?}", sent.json());
+    let received = wait_for_channel_message(restarted.addr, public.id_hex, text).await;
+    assert_eq!(received["from"], b.node_id);
+    assert_eq!(
+        received["from_name"], "bridge-b",
+        "from_name must be the stored name, not the hex placeholder: {received}"
+    );
+    assert_eq!(received["signature_valid"], true);
+    assert_canonical_sender_key(&received);
+
+    restarted.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test]

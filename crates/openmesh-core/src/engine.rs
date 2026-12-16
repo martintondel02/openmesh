@@ -166,6 +166,19 @@ pub const INCOMING_RESOURCE_IDLE_MS: u64 = RESOURCE_TRANSFER_TIMEOUT_MS;
 /// it to announce with a direct `Probe` (PROTOCOL.md §6.2 allows an announce in reply to an
 /// explicit probe). The request is rate-limited per peer so retries do not become a probe storm.
 pub const IDENTITY_PROBE_INTERVAL_MS: u64 = 30_000;
+/// Spacing between the probes of a first-contact burst (F16).
+///
+/// A first-contact Probe can be lost when it collides with the sender's own channel-text repeat
+/// burst (the copies are 0.9–1.5 s apart, so the burst occupies the air for ~2.4–3 s). While the
+/// peer stays unknown the engine probes again on this interval — the engine timer drives the
+/// retry even without a new frame from the peer — instead of leaving the peer unverifiable for
+/// [`IDENTITY_PROBE_INTERVAL_MS`].
+pub const IDENTITY_PROBE_RETRY_MS: u64 = 4_000;
+/// Maximum probes in one first-contact burst; after the burst the 30 s interval applies again.
+///
+/// This keeps the retry bounded: at most this many probes per unknown peer per ~30 s, and a new
+/// burst only starts from a fresh unknown-signer frame once 30 s have passed since the last probe.
+pub const IDENTITY_PROBE_MAX_ATTEMPTS: u8 = 4;
 /// Maximum number of completed channel long texts retained while waiting for the sender identity.
 pub const MAX_PENDING_CHANNEL_GROUPS: usize = 16;
 
@@ -652,8 +665,8 @@ pub struct Engine {
     resource_pace_interval_ms: u64,
     /// Scheduled duplicate transmissions of recent short channel text messages.
     channel_repeats: Vec<PendingChannelRepeat>,
-    /// Last time an identity probe was sent to an unknown channel sender, per peer.
-    identity_probe_at: HashMap<NodeId, u64>,
+    /// Identity-probe retry state for unknown channel senders, keyed by peer (F16).
+    identity_probes: HashMap<NodeId, IdentityProbe>,
     /// Completed channel long texts waiting for the sender's identity before they can be
     /// signature-verified and surfaced, keyed by `(sender, msg_id)`.
     pending_channel_groups: HashMap<(NodeId, u32), PendingChannelGroup>,
@@ -664,6 +677,15 @@ pub struct Engine {
 struct PendingChannelRepeat {
     frame: Frame,
     due_ms: u64,
+}
+
+/// Identity-probe retry state for one unknown channel sender (see [`IDENTITY_PROBE_RETRY_MS`]).
+#[derive(Clone, Debug)]
+struct IdentityProbe {
+    /// Time the most recent probe was emitted (`now_ms` of the engine).
+    last_sent_ms: u64,
+    /// Probes sent in the current burst, capped at [`IDENTITY_PROBE_MAX_ATTEMPTS`].
+    attempts: u8,
 }
 
 /// A completed channel long-text resource whose `GroupMessage` could not be verified yet because
@@ -923,7 +945,7 @@ impl Engine {
             orig_count: 0,
             resource_pace_interval_ms: RESOURCE_PACE_INTERVAL_MS,
             channel_repeats: Vec::new(),
-            identity_probe_at: HashMap::new(),
+            identity_probes: HashMap::new(),
             pending_channel_groups: HashMap::new(),
         }
     }
@@ -1879,18 +1901,54 @@ impl Engine {
     }
 
     /// Ask an unknown unilateral peer to announce itself so we can resolve its Ed25519/X25519
-    /// keys. Rate-limited per peer; only unicast node ids are probed.
+    /// keys. Only unicast node ids are probed.
+    ///
+    /// A first-contact probe is often lost — it can collide with the sender's own channel-text
+    /// repeat burst on the half-duplex link — so while the peer stays unknown this is retried on
+    /// a short bounded schedule instead of once per 30 s (F16): the first
+    /// [`IDENTITY_PROBE_MAX_ATTEMPTS`] probes are spaced [`IDENTITY_PROBE_RETRY_MS`] apart (the
+    /// engine timer also drives the retries, see [`Engine::tick`]), then
+    /// [`IDENTITY_PROBE_INTERVAL_MS`] applies again. A fresh unknown-signer frame after that
+    /// interval starts a new burst.
     fn request_identity(&mut self, node: NodeId, now_ms: u64, out: &mut Processed) {
-        if self.peer_identity(node).is_some() || !node.is_unicast() {
+        if self.peer_identity(node).is_some() {
+            self.identity_probes.remove(&node);
             return;
         }
-        if let Some(last) = self.identity_probe_at.get(&node) {
-            if now_ms.saturating_sub(*last) < IDENTITY_PROBE_INTERVAL_MS {
-                return;
-            }
+        if !node.is_unicast() {
+            return;
         }
-        self.identity_probe_at.insert(node, now_ms);
-        tracing::debug!(peer = %node, "probing unknown peer for identity");
+        let next_attempt = match self.identity_probes.get(&node) {
+            None => Some(1),
+            Some(probe) if probe.attempts < IDENTITY_PROBE_MAX_ATTEMPTS => {
+                (now_ms.saturating_sub(probe.last_sent_ms) >= IDENTITY_PROBE_RETRY_MS)
+                    .then(|| probe.attempts.saturating_add(1))
+            }
+            Some(probe) => (now_ms.saturating_sub(probe.last_sent_ms)
+                >= IDENTITY_PROBE_INTERVAL_MS)
+                .then_some(1),
+        };
+        if let Some(attempts) = next_attempt {
+            self.send_identity_probe(node, now_ms, out, attempts);
+        }
+    }
+
+    /// Emit one identity `Probe` to `node` and remember the attempt.
+    fn send_identity_probe(
+        &mut self,
+        node: NodeId,
+        now_ms: u64,
+        out: &mut Processed,
+        attempts: u8,
+    ) {
+        self.identity_probes.insert(
+            node,
+            IdentityProbe {
+                last_sent_ms: now_ms,
+                attempts,
+            },
+        );
+        tracing::debug!(peer = %node, attempts, "probing unknown peer for identity");
         let frame = Frame {
             typ: FrameType::Probe,
             flags: Flags::empty(),
@@ -1901,6 +1959,38 @@ impl Engine {
             body: Vec::new(),
         };
         self.emit_frame(out, frame, SendMode::Direct(node));
+    }
+
+    /// Retry identity probes whose peer is still unknown (F16).
+    ///
+    /// The first probe is often lost to the sender's own channel-text repeat burst; the timer
+    /// retries it [`IDENTITY_PROBE_RETRY_MS`] apart without waiting for another frame from the
+    /// peer, up to [`IDENTITY_PROBE_MAX_ATTEMPTS`] probes per burst. After the burst only a fresh
+    /// unknown-signer frame (or a timer-driven call from the deferred long-text path) can start a
+    /// new burst, and only once [`IDENTITY_PROBE_INTERVAL_MS`] has passed since the last probe.
+    fn tick_identity_probes(&mut self, now_ms: u64, out: &mut Processed) {
+        let due: Vec<(NodeId, u8)> = self
+            .identity_probes
+            .iter()
+            .filter_map(|(node, probe)| {
+                (self.peer_identity(*node).is_none()
+                    && probe.attempts < IDENTITY_PROBE_MAX_ATTEMPTS
+                    && now_ms.saturating_sub(probe.last_sent_ms) >= IDENTITY_PROBE_RETRY_MS)
+                    .then_some((*node, probe.attempts.saturating_add(1)))
+            })
+            .collect();
+        for (node, attempts) in due {
+            self.send_identity_probe(node, now_ms, out, attempts);
+        }
+        let known: Vec<NodeId> = self
+            .identity_probes
+            .keys()
+            .copied()
+            .filter(|node| self.peers.contains_key(node))
+            .collect();
+        for node in known {
+            self.identity_probes.remove(&node);
+        }
     }
 
     /// Resume work that was waiting for `peer`'s public identity.
@@ -2004,6 +2094,83 @@ impl Engine {
         entry.info.is_contact = true;
     }
 
+    /// Seed the peer book with an identity persisted by the embedder, without making the node a
+    /// contact.
+    ///
+    /// The bridge's node table outlives the engine's in-memory peer book: after a restart
+    /// `/api/nodes` still lists a previously announced peer while `mesh.known_nodes` is 0, and
+    /// that peer's channel messages are rejected as coming from an unknown signer until it
+    /// re-announces (F18). The bridge calls this for every persisted node at startup so a peer
+    /// that announced once stays verifiable across restarts — no re-announce, no contact, no
+    /// identity Probe needed.
+    ///
+    /// `name` is the stored display name; it is ignored when empty or when it is just the hex
+    /// node id. A peer already in the book (announced or hinted since startup, or added as a
+    /// contact just before) keeps its live entry, except that a hex/empty display name is filled
+    /// from `name` (or the contact label). `is_contact` only reflects the existing contact list —
+    /// this entry point never edits it, so an ordinary peer stays a non-contact. `announce_seen`
+    /// stays false, so the next announce still refreshes class, capabilities, hops and RSSI.
+    ///
+    /// Returns `false` (and changes nothing) for an identity that is not self-consistent.
+    pub fn seed_peer(
+        &mut self,
+        ident: PublicIdentity,
+        name: Option<&str>,
+        last_seen_ms: u64,
+    ) -> bool {
+        if !ident.is_self_consistent() {
+            return false;
+        }
+        let node = ident.node_id;
+        let hex = node.to_hex();
+        let stored_name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != hex)
+            .map(str::to_string);
+        let contact_label = self
+            .contacts
+            .get(&node)
+            .cloned()
+            .flatten()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty() && *name != hex);
+        let contact = self.contacts.contains_key(&node);
+        let display_name = stored_name.or(contact_label);
+        if let Some(entry) = self.peers.get_mut(&node) {
+            // A live announce name wins; only a placeholder (hex/empty) is filled in.
+            if entry.info.name.is_empty() || entry.info.name == hex {
+                if let Some(name) = display_name {
+                    entry.info.name = name;
+                }
+            }
+            entry.info.last_seen_ms = entry.info.last_seen_ms.max(last_seen_ms);
+            entry.info.is_contact |= contact;
+            return true;
+        }
+        self.peers.insert(
+            node,
+            PeerEntry {
+                info: NodeInfo {
+                    node_id: node,
+                    ident,
+                    name: display_name.unwrap_or(hex),
+                    class: NodeClass::Client,
+                    caps: 0,
+                    hops: 0,
+                    last_seen_ms,
+                    rssi: None,
+                    snr: None,
+                    last_position: None,
+                    battery_pct: None,
+                    is_contact: contact,
+                },
+                last_announce_ms: 0,
+                announce_seen: false,
+            },
+        );
+        true
+    }
+
     /// Remove a contact (the peer entry is kept until it expires).
     pub fn remove_contact(&mut self, node: NodeId) {
         self.contacts.remove(&node);
@@ -2080,7 +2247,7 @@ impl Engine {
         self.orig_window_start_ms = 0;
         self.orig_count = 0;
         self.channel_repeats.clear();
-        self.identity_probe_at.clear();
+        self.identity_probes.clear();
         self.pending_channel_groups.clear();
     }
 
@@ -2151,6 +2318,8 @@ impl Engine {
         self.tick_outgoing_resources(now_ms, &mut out);
         self.prune_incoming(now_ms);
         self.tick_incoming_resources(now_ms, &mut out);
+        // F16: first-contact probes are retried on a bounded timer while the peer stays unknown.
+        self.tick_identity_probes(now_ms, &mut out);
 
         self.store.prune(now_ms);
         self.dedup.prune(now_ms);
@@ -2844,7 +3013,7 @@ impl Engine {
         };
         // Channel frames cannot carry the 72-byte identity hint, so a receiver that missed the
         // sender's announce probes it for an announce instead of dropping its group messages and
-        // resource ACKs. The probe is rate-limited per sender.
+        // resource ACKs. The probe is retried on a short bounded schedule (F16).
         if self.peer_identity(frame.src).is_none() {
             self.request_identity(frame.src, now_ms, out);
         }
@@ -4072,9 +4241,21 @@ impl Engine {
         self.ack_recipients
             .retain(|_, (_, at)| now_ms.saturating_sub(*at) < SEEN_MSG_TTL_MS);
         self.trim_ack_recipients();
-        self.identity_probe_at
-            .retain(|_, at| now_ms.saturating_sub(*at) < PEER_EXPIRY_MS);
-        trim_times(&mut self.identity_probe_at, SEEN_MSG_CAPACITY);
+        self.identity_probes.retain(|_, probe| {
+            now_ms.saturating_sub(probe.last_sent_ms) < IDENTITY_PROBE_INTERVAL_MS
+        });
+        if self.identity_probes.len() > SEEN_MSG_CAPACITY {
+            let excess = self.identity_probes.len() - SEEN_MSG_CAPACITY;
+            let mut oldest: Vec<(u64, NodeId)> = self
+                .identity_probes
+                .iter()
+                .map(|(node, probe)| (probe.last_sent_ms, *node))
+                .collect();
+            oldest.sort_unstable_by_key(|(sent, _)| *sent);
+            for (_, node) in oldest.into_iter().take(excess) {
+                self.identity_probes.remove(&node);
+            }
+        }
         self.pending_channel_groups
             .retain(|_, group| now_ms.saturating_sub(group.completed_ms) < RESOURCE_KEEP_MS);
         self.store_offer_at
@@ -4468,7 +4649,8 @@ mod tests {
         assert_eq!(probe.dst, sender.node_id());
         assert_eq!(receiver.pending_channel_groups.len(), 1);
 
-        // A retried manifest inside the probe interval must not add probe traffic.
+        // A retried manifest inside the 4 s first-contact retry interval must not add probe
+        // traffic (F16 retries are bounded; see the probe-retry tests below).
         let retry_before = sender.tick(3_000);
         let duplicate = retry_before
             .outbound
@@ -4537,6 +4719,307 @@ mod tests {
                 .any(|event| matches!(event, Event::ResourceSent { .. }))
         );
         assert!(sender.outgoing.is_empty());
+    }
+
+    #[test]
+    fn seeded_peer_verifies_channel_messages_without_becoming_a_contact() {
+        // F18: the bridge seeds the peer book from its persisted node table at startup. A peer
+        // that announced before a bridge restart must stay verifiable: its channel messages are
+        // accepted without a re-announce, a Probe or a contact, and the stored display name is
+        // kept (no hex placeholder). The seed is not a contact and does not become one.
+        let mut sender = engine(151);
+        let mut receiver = engine(152);
+        let psk = [55u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+
+        assert!(receiver.seed_peer(sender.public_identity(), Some("phone"), 1_000));
+        let info = receiver
+            .node_info(sender.node_id())
+            .expect("seeded peer is known");
+        assert_eq!(
+            info.name, "phone",
+            "the stored name is kept, not the hex id"
+        );
+        assert!(info.ident == sender.public_identity());
+        assert!(!info.is_contact, "a seeded peer is not a contact");
+        assert!(
+            receiver.contacts.is_empty(),
+            "the contact list is untouched"
+        );
+        assert_eq!(receiver.stats().known_nodes, 1);
+        assert!(receiver.peer_identity(sender.node_id()).is_some());
+
+        // A channel message from the seeded peer verifies without any probe traffic.
+        let text = "hello after the bridge restart";
+        let sent = sender
+            .send_text(Target::Channel(channel), text, 2_000)
+            .expect("send channel text");
+        let mut accepted = false;
+        let mut probes = 0;
+        let mut errors = 0;
+        for out in sent.outbound {
+            let processed = receiver.on_frame(out.frame, None, 2_000);
+            probes += processed
+                .outbound
+                .iter()
+                .filter(|out| out.frame.typ == FrameType::Probe)
+                .count();
+            errors += processed
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Error(_)))
+                .count();
+            accepted |= processed.events.iter().any(|event| {
+                matches!(event, Event::GroupMessage(group)
+                    if group.message.text.as_deref() == Some(text))
+            });
+        }
+        assert!(accepted, "the seeded peer's message must be accepted");
+        assert_eq!(probes, 0, "a seeded peer needs no identity probe");
+        assert_eq!(errors, 0);
+        assert_eq!(receiver.stats().dropped_frames, 0);
+    }
+
+    #[test]
+    fn seed_peer_keeps_contact_state_and_fills_hex_contact_placeholders() {
+        // `add_contact` creates the peer entry with a hex placeholder name. Seeding from the
+        // persisted node table fills the stored announce name while keeping the contact flag; a
+        // peer that is not a contact stays one. Invalid (not self-consistent) identities are
+        // ignored.
+        let sender = engine(161);
+        let other = engine(162);
+        let mut receiver = engine(163);
+        receiver.add_contact(sender.public_identity(), Some("My Phone".into()));
+        assert_eq!(
+            receiver.node_info(sender.node_id()).unwrap().name,
+            sender.node_id().to_hex(),
+            "add_contact still starts from the hex placeholder"
+        );
+        assert!(receiver.seed_peer(sender.public_identity(), Some("qa-phone4"), 1_000));
+        let info = receiver.node_info(sender.node_id()).unwrap();
+        assert_eq!(
+            info.name, "qa-phone4",
+            "the stored announce name replaces the hex placeholder"
+        );
+        assert!(info.is_contact, "contact flag is preserved");
+        assert_eq!(
+            receiver
+                .contacts
+                .get(&sender.node_id())
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some("My Phone")
+        );
+
+        // A non-contact peer stays a non-contact; an empty name falls back to the hex id.
+        assert!(receiver.seed_peer(other.public_identity(), Some(""), 2_000));
+        let other_info = receiver.node_info(other.node_id()).unwrap();
+        assert_eq!(other_info.name, other.node_id().to_hex());
+        assert!(!other_info.is_contact);
+        assert!(!receiver.contacts.contains_key(&other.node_id()));
+
+        // A peer whose claimed address does not derive from its keys is rejected.
+        let bogus = PublicIdentity {
+            node_id: NodeId([0x99; 8]),
+            ..other.public_identity()
+        };
+        assert!(!receiver.seed_peer(bogus, Some("bogus"), 3_000));
+        assert!(receiver.node_info(NodeId([0x99; 8])).is_none());
+    }
+
+    #[test]
+    fn lost_identity_probe_is_retried_and_the_next_message_is_accepted() {
+        // F16: the receiver missed the sender's announce, and its first Probe is lost (on the
+        // half-duplex link it can collide with the sender's own channel-text repeat burst). The
+        // engine must retry the probe on its timer — not only when a new frame from the peer
+        // arrives — and once the sender answers it, the next message must verify without
+        // another probe.
+        let mut sender = engine(171);
+        let mut receiver = engine(172);
+        let psk = [66u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+
+        let first = sender
+            .send_text(Target::Channel(channel), "first contact (probe lost)", 0)
+            .expect("first channel text");
+        let first_frame = first
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Data && out.frame.dst == channel)
+            .expect("channel frame")
+            .frame;
+        let first_seen = receiver.on_frame(first_frame, None, 0);
+        let probes: Vec<Frame> = first_seen
+            .outbound
+            .iter()
+            .filter(|out| out.frame.typ == FrameType::Probe)
+            .map(|out| out.frame.clone())
+            .collect();
+        assert_eq!(probes.len(), 1, "one probe per unknown sender");
+        assert_eq!(probes[0].dst, sender.node_id());
+        assert!(
+            first_seen
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Error(_))),
+            "the unverifiable message is reported as dropped"
+        );
+        assert_eq!(receiver.stats().dropped_frames, 1);
+        // The probe is lost: it never reaches the sender, so the peer stays unknown.
+        assert!(receiver.peer_identity(sender.node_id()).is_none());
+
+        // A tick inside the retry interval must not probe yet; the timer retries at +4 s.
+        assert!(
+            receiver
+                .tick(3_000)
+                .outbound
+                .iter()
+                .all(|out| out.frame.typ != FrameType::Probe)
+        );
+        let retry = receiver.tick(IDENTITY_PROBE_RETRY_MS);
+        let retried: Vec<Frame> = retry
+            .outbound
+            .iter()
+            .filter(|out| out.frame.typ == FrameType::Probe)
+            .map(|out| out.frame.clone())
+            .collect();
+        assert_eq!(
+            retried.len(),
+            1,
+            "the timer retries a lost first-contact probe without a new frame from the peer"
+        );
+        assert_eq!(retried[0].dst, sender.node_id());
+
+        // The second probe reaches the sender, which answers with an announce (PROTOCOL §6.2).
+        let reply = sender.on_frame(retried[0].clone(), None, 4_100);
+        let announce = reply
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Announce)
+            .expect("probe reply announce")
+            .frame;
+        let learned = receiver.on_frame(announce, None, 4_200);
+        assert!(learned.events.iter().any(|event| {
+            matches!(event, Event::NodeSeen(info) if info.node_id == sender.node_id())
+        }));
+        assert!(receiver.peer_identity(sender.node_id()).is_some());
+
+        // The next message is accepted without another probe or error.
+        let text = "second message accepted";
+        let second = sender
+            .send_text(Target::Channel(channel), text, 5_000)
+            .expect("second channel text");
+        let mut accepted = false;
+        let mut probes = 0;
+        let mut errors = 0;
+        for out in second.outbound {
+            let processed = receiver.on_frame(out.frame, None, 5_000);
+            probes += processed
+                .outbound
+                .iter()
+                .filter(|out| out.frame.typ == FrameType::Probe)
+                .count();
+            errors += processed
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Error(_)))
+                .count();
+            accepted |= processed.events.iter().any(|event| {
+                matches!(event, Event::GroupMessage(group)
+                    if group.message.text.as_deref() == Some(text))
+            });
+        }
+        assert!(
+            accepted,
+            "the next message from the now-known sender is accepted"
+        );
+        assert_eq!(probes, 0, "no probe after the identity is known");
+        assert_eq!(errors, 0);
+        assert_eq!(
+            receiver.stats().dropped_frames,
+            1,
+            "only the first message was dropped"
+        );
+    }
+
+    #[test]
+    fn identity_probe_burst_is_bounded_and_a_new_burst_waits_for_the_interval() {
+        // F16 bound: at most IDENTITY_PROBE_MAX_ATTEMPTS probes per burst, retried by the timer;
+        // after the burst the tick is silent, and a fresh unknown-signer frame starts a new burst
+        // only once IDENTITY_PROBE_INTERVAL_MS has passed since the last probe.
+        fn probe_count(processed: &Processed) -> usize {
+            processed
+                .outbound
+                .iter()
+                .filter(|out| out.frame.typ == FrameType::Probe)
+                .count()
+        }
+        fn feed_unknown_channel_text(
+            sender: &mut Engine,
+            receiver: &mut Engine,
+            channel: NodeId,
+            now: u64,
+        ) -> usize {
+            let sent = sender
+                .send_text(Target::Channel(channel), "message", now)
+                .expect("channel text");
+            let mut probes = 0;
+            for out in sent.outbound {
+                probes += probe_count(&receiver.on_frame(out.frame, None, now));
+            }
+            probes
+        }
+
+        let mut sender = engine(181);
+        let mut receiver = engine(182);
+        let psk = [67u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+
+        // First unknown frame probes once; a second frame 1 s later is inside the retry interval
+        // and must not probe.
+        assert_eq!(
+            feed_unknown_channel_text(&mut sender, &mut receiver, channel, 0),
+            1
+        );
+        assert_eq!(
+            feed_unknown_channel_text(&mut sender, &mut receiver, channel, 1_000),
+            0,
+            "no probe inside the retry interval"
+        );
+        // The timer drives the rest of the burst: 4 probes total, 4 s apart.
+        let mut timer_probes = 0;
+        for now in [4_000, 8_000, 12_000] {
+            timer_probes += probe_count(&receiver.tick(now));
+        }
+        assert_eq!(
+            timer_probes, 3,
+            "the timer completes a burst of IDENTITY_PROBE_MAX_ATTEMPTS probes"
+        );
+        // Burst exhausted: the tick stays silent, and a fresh unknown-signer frame is not answered
+        // with a probe until 30 s have passed since the last one.
+        for now in [16_000, 20_000, 24_000, 30_000] {
+            assert_eq!(probe_count(&receiver.tick(now)), 0, "tick at {now} ms");
+        }
+        assert_eq!(
+            feed_unknown_channel_text(&mut sender, &mut receiver, channel, 20_000),
+            0,
+            "a frame inside the 30 s interval must not restart the burst"
+        );
+        // 30 s after the last probe (12 s) a fresh unknown frame starts a new burst.
+        assert_eq!(
+            feed_unknown_channel_text(&mut sender, &mut receiver, channel, 42_000),
+            1,
+            "a new burst starts once the 30 s interval has passed"
+        );
+        assert_eq!(
+            probe_count(&receiver.tick(46_000)),
+            1,
+            "new burst retries on the timer"
+        );
     }
 
     #[test]

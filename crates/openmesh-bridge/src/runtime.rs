@@ -3702,6 +3702,36 @@ pub fn restore_engine_state(engine: &mut Engine, store: &Store) -> Result<()> {
             engine.add_contact(ident, contact.name.clone());
         }
     }
+    // F18: the engine's peer book is in-memory, but `/api/nodes` is served from the persisted
+    // node table. Without seeding it, a restart left every previously announced peer
+    // unverifiable (`mesh.known_nodes` 0 while `/api/nodes` listed it): the peer's channel
+    // messages were rejected as "unknown signer" until it re-announced or was added as a
+    // contact. Seed the book from the stored identities so a peer that announced once stays
+    // verifiable across restarts. `seed_peer` keeps `is_contact` false and the stored display
+    // name (contacts added just above get the stored name instead of the hex placeholder).
+    let mut seeded = 0usize;
+    for node in store.list_nodes()? {
+        let Some(ident) = identity_from_b64(&node.public_key) else {
+            tracing::warn!(
+                node = %node.node_id,
+                "stored node has no valid public key; not seeding the peer book"
+            );
+            continue;
+        };
+        if ident.node_id.to_hex() != node.node_id || !ident.is_self_consistent() {
+            tracing::warn!(
+                node = %node.node_id,
+                "stored node identity does not match its node id; not seeding the peer book"
+            );
+            continue;
+        }
+        if engine.seed_peer(ident, Some(node.name.as_str()), node.last_seen_ms) {
+            seeded += 1;
+        }
+    }
+    if seeded > 0 {
+        tracing::debug!(seeded, "seeded the peer book from persisted nodes");
+    }
     for channel in store.list_channels()? {
         if let Some(psk) = channel.psk_bytes() {
             let id = engine.add_channel(&channel.name, &psk);
@@ -4042,6 +4072,11 @@ pub fn build_snapshot(input: SnapshotInput<'_>) -> Snapshot {
                     if existing.class == "client" && stored.class != "client" {
                         existing.class = stored.class.clone();
                     }
+                    // A seeded/hinted peer has not announced since startup; keep the persisted
+                    // hop count until its next announce refreshes it.
+                    if existing.hops == 0 {
+                        existing.hops = stored.hops;
+                    }
                     if existing.position.is_none() {
                         existing.position = stored.position;
                     }
@@ -4305,6 +4340,93 @@ mod restart_continuity_tests {
             next.outbound.iter().all(|out| out.frame.seq > seq),
             "restarted frames must use sequence numbers above the restored floor"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_seed_tests {
+    use super::*;
+    use openmesh_core::EngineConfig;
+    use tempfile::TempDir;
+
+    /// F18: `restore_engine_state` must seed the engine's peer book from the persisted node
+    /// table, so a peer that announced before the restart stays verifiable: no contact, no
+    /// re-announce, no identity Probe. The stored display name is kept (not the hex placeholder),
+    /// and the seeded identity verifies a channel message from that peer.
+    #[test]
+    fn restore_engine_state_seeds_the_peer_book_from_persisted_nodes() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("restart.redb");
+        let bridge_seed = [13u8; 32];
+        let phone_seed = [14u8; 32];
+        let psk = [5u8; 32];
+        let mut phone = openmesh_core::engine_from_seed(&phone_seed, EngineConfig::client("phone"));
+        let channel = phone.add_channel("Public Mesh", &psk);
+
+        // The phone announces once; a bridge instance persists the resulting node row. That
+        // bridge instance is then thrown away — the restart is a fresh engine with the same
+        // identity seed and the same store, exactly like `Bridge::start`.
+        {
+            let store = Store::open(&path).expect("store");
+            let mut before =
+                openmesh_core::engine_from_seed(&bridge_seed, EngineConfig::client("bridge"));
+            let announced = phone.announce(1_000).expect("phone announce");
+            let mut seen = None;
+            for out in announced.outbound {
+                let processed = before.on_frame(out.frame, None, 1_000);
+                for event in processed.events {
+                    if let Event::NodeSeen(info) = event {
+                        seen = Some(info);
+                    }
+                }
+            }
+            let info = seen.expect("bridge saw the phone announce");
+            store
+                .put_node(&NodeJson::from_core(&info))
+                .expect("persist node row");
+        }
+
+        // Restart on the same store. No contact was ever added.
+        let store = Store::open(&path).expect("reopen store");
+        let mut restored =
+            openmesh_core::engine_from_seed(&bridge_seed, EngineConfig::client("bridge"));
+        restore_engine_state(&mut restored, &store).expect("restore");
+        let info = restored
+            .node_info(phone.node_id())
+            .expect("persisted peer is seeded into the peer book");
+        assert_eq!(info.ident, phone.public_identity());
+        assert_eq!(info.name, "phone", "stored display name, not the hex id");
+        assert!(!info.is_contact, "seeding is not a contact add");
+        assert_eq!(restored.stats().known_nodes, 1);
+        assert_eq!(
+            store.list_nodes().expect("list nodes").len(),
+            1,
+            "/api/nodes and mesh.known_nodes now agree"
+        );
+
+        // The seeded peer's channel message verifies without a re-announce.
+        assert_eq!(restored.add_channel("Public Mesh", &psk), channel);
+        let text = "after the bridge restart";
+        let sent = phone
+            .send_text(Target::Channel(channel), text, 2_000)
+            .expect("send channel text");
+        let mut accepted = false;
+        let mut probes = 0;
+        for out in sent.outbound {
+            let processed = restored.on_frame(out.frame, None, 2_000);
+            probes += processed
+                .outbound
+                .iter()
+                .filter(|out| out.frame.typ == openmesh_core::FrameType::Probe)
+                .count();
+            accepted |= processed.events.iter().any(|event| {
+                matches!(event, Event::GroupMessage(group)
+                    if group.message.text.as_deref() == Some(text))
+            });
+        }
+        assert!(accepted, "the seeded peer's channel message must verify");
+        assert_eq!(probes, 0, "a seeded peer needs no identity probe");
+        assert_eq!(restored.stats().dropped_frames, 0);
     }
 }
 
