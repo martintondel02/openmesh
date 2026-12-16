@@ -408,9 +408,9 @@ future fields). Senders MUST ensure `chunk_count = ceil(total_len / chunk_bytes)
 ### 9.3 ARQ
 
 * Window: 24 chunks in flight by default (must stay ≤ 32: the ack carries one `u32` bitmap).
-* Receiver sends `Ack{kind: resource_window}` every `RESOURCE_ACK_EVERY` (default 8) new chunks,
+* Receiver sends `Ack{kind: resource_window}` every `RESOURCE_ACK_EVERY` (default 2) new chunks,
   immediately after detecting a hole, and after `RESOURCE_ACK_DELAY_MS` (default 5000 ms) of quiet
-  time (end of burst), with `next_expected` + 32-bit bitmap.
+  time since the last received new chunk (end of burst), with `next_expected` + 32-bit bitmap.
 * Sender retransmits missing chunks after `RESOURCE_RTO_MS` (default 3 s) with exponential
   backoff capped at `RESOURCE_MAX_RETRY_BACKOFF_MS` (60 s). Give-up is **time-based**: an outgoing
   resource is abandoned only after `RESOURCE_RETRY_BUDGET_MS` (15 min) without acknowledged chunk

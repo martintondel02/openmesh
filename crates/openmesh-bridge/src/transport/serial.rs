@@ -90,6 +90,14 @@ pub const TX_MIN_GAP: Duration = Duration::from_millis(2700);
 /// The pacer therefore holds any frame whose write would fall in this window until the window
 /// closes ([`MANIFEST_ACK_HOLD_END`]). The window starts at 5.0 s rather than 5.2 s: a frame
 /// written at 5.1 s would still be on the air when the receiver's ACK starts at ~5.6 s.
+///
+/// Receiver-policy note: both hold windows (this one and [`MANIFEST_ACK_HOLD2_START`]) are tuned
+/// for that delayed window ACK, i.e. for receivers built before the core ACK-policy change
+/// (`RESOURCE_ACK_EVERY = 2` plus a delayed ack measured from the last chunk instead of the last
+/// ack) — including the phone APKs currently in the field. A receiver built with the new policy
+/// acks a two-chunk batch right after its second chunk and no longer sends the manifest+5 s ack,
+/// so for such peers this window only delays the held frame; the holds stay as a safety net for
+/// older receivers until the phone APK ships the new core.
 pub const MANIFEST_ACK_HOLD_START: Duration = Duration::from_millis(5000);
 /// End of the receiver's post-manifest window-ACK quiet window (see [`MANIFEST_ACK_HOLD_START`]).
 ///

@@ -144,10 +144,17 @@ pub const MAX_RESOURCE_BYTES: u32 = 256 * 1024;
 pub const STORE_PEER_REACHABLE_MS: u64 = 300_000;
 /// Minimum interval between duplicate delivery acks for the same message id.
 pub const RE_ACK_MIN_INTERVAL_MS: u64 = 2_000;
-/// A receiver acknowledges a partial window after this much quiet time ("end of burst").
+/// A receiver acknowledges a partial window after this much quiet time ("end of burst"):
+/// no new chunk for this long while chunks are still unacknowledged. Measured from the last
+/// chunk that arrived, not from the last ack — a paced sender's next frame resets the window.
 pub const RESOURCE_ACK_DELAY_MS: u64 = 5_000;
 /// Receiver sends a window ack after this many new chunks.
-pub const RESOURCE_ACK_EVERY: u16 = 8;
+///
+/// Two matches the paced batch size (`RESOURCE_TX_BATCH`): the receiver acks each batch right
+/// after its second chunk arrives — in the gap the sender's pacing leaves after the frame — so no
+/// wall-clock delayed ack has to land between a sender's frames (F15). For a 2-chunk resource the
+/// final chunk completes the transfer, so the ack count is unchanged.
+pub const RESOURCE_ACK_EVERY: u16 = 2;
 /// Maximum lifetime of an outgoing resource before it is abandoned.
 pub const RESOURCE_TRANSFER_TIMEOUT_MS: u64 = 2 * RESOURCE_KEEP_MS;
 /// Maximum number of partial incoming resources retained at once.
@@ -4152,7 +4159,7 @@ impl Engine {
             .iter()
             .filter(|(_, resource)| {
                 resource.dirty
-                    && now_ms.saturating_sub(resource.last_ack_ms) >= RESOURCE_ACK_DELAY_MS
+                    && now_ms.saturating_sub(resource.last_activity_ms) >= RESOURCE_ACK_DELAY_MS
             })
             .map(|(id, _)| *id)
             .collect();
@@ -5586,23 +5593,188 @@ mod tests {
                 0,
             )
             .expect("send");
-        for out in start.outbound {
-            let _ = phone.on_frame(out.frame, None, 0);
-        }
-        // The receiver's quiet-timer tick emits a window ACK for the two chunks it has.
-        let ack_out = phone.tick(6_000);
         let mut delivered_ack = false;
-        for out in ack_out.outbound {
-            let processed = sender.on_frame(out.frame, None, 6_000);
-            delivered_ack |= processed
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::ResourceProgress { .. }));
+        let mut phone_acks = 0;
+        for out in start.outbound {
+            let processed = phone.on_frame(out.frame, None, 0);
+            for ack in processed.outbound {
+                // The phone's relay copies of the sender's frames are normal managed flooding;
+                // only the window ack is delivered back to the sender here.
+                if ack.frame.typ != FrameType::Ack {
+                    continue;
+                }
+                phone_acks += 1;
+                let applied = sender.on_frame(ack.frame, None, 3_000);
+                delivered_ack |= applied
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::ResourceProgress { .. }));
+            }
         }
+        // `RESOURCE_ACK_EVERY = 2`: the second new chunk of the initial batch triggers the window
+        // ack immediately (in the gap after the sender's frame), not on a later timer tick. The
+        // timer at +5 s of quiet sees a clean window and adds nothing.
+        assert_eq!(phone_acks, 1, "one window ack for the two-chunk batch");
         assert!(delivered_ack);
+        let quiet_tick = phone.tick(RESOURCE_ACK_DELAY_MS);
+        assert!(
+            quiet_tick
+                .outbound
+                .iter()
+                .all(|out| out.frame.typ != FrameType::Ack),
+            "the acked window must not be re-acked by the quiet timer"
+        );
         assert_eq!(sender.stats().window_acks_rx, 1);
         assert!(sender.stats().acks_rx >= 1);
         assert!(sender.stats().rx_frames >= 1);
+    }
+
+    fn ack_frames(processed: &Processed) -> Vec<Frame> {
+        processed
+            .outbound
+            .iter()
+            .filter(|out| out.frame.typ == FrameType::Ack)
+            .map(|out| out.frame.clone())
+            .collect()
+    }
+
+    #[test]
+    fn receiver_acks_each_two_chunk_batch_after_the_second_chunk_with_no_timer_ack() {
+        // F15 receiver-side policy (`RESOURCE_ACK_EVERY = 2`, quiet-time timer): the receiver acks
+        // the initial two-chunk batch right after chunk1 arrives — in the gap the sender's pacing
+        // leaves after the frame — instead of firing a wall-clock delayed ack at manifest + 5 s
+        // (which collided with the sender's chunk1 on hardware). No ack is emitted between the
+        // chunks or by the quiet timer while chunks keep arriving within 5 s of each other.
+        let mut sender = engine(191);
+        let mut receiver = engine(192);
+        sender.add_contact(receiver.public_identity(), Some("receiver".into()));
+        receiver.add_contact(sender.public_identity(), Some("sender".into()));
+        sender.set_resource_pace_interval_ms(12_220);
+        let data = vec![9u8; 600]; // 4 chunks: manifest + 2 initial chunks, 2 paced chunks
+        let start = sender
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                0x1919_0001,
+                0x1919_0002,
+                ResourceKind::Attachment,
+                "image/webp",
+                &data,
+                0,
+            )
+            .expect("send");
+        let mut frames = start.outbound.into_iter().map(|out| out.frame);
+        let manifest = frames.next().expect("manifest");
+        let chunk0 = frames.next().expect("chunk0");
+        let chunk1 = frames.next().expect("chunk1");
+        assert!(
+            frames.next().is_none(),
+            "initial batch is manifest + two chunks"
+        );
+
+        // Bench-shaped timing: manifest at 0, chunk0 at +2.7 s, chunk1 at +6.8 s (the bridge hold).
+        let seen = receiver.on_frame(manifest, None, 0);
+        assert!(
+            ack_frames(&seen).is_empty(),
+            "no ack for the manifest alone"
+        );
+        let seen = receiver.on_frame(chunk0, None, 2_700);
+        assert!(
+            ack_frames(&seen).is_empty(),
+            "one chunk is below RESOURCE_ACK_EVERY"
+        );
+        // The old policy fired a delayed ack here (5 s after the manifest): it is gone.
+        assert!(
+            ack_frames(&receiver.tick(5_000)).is_empty(),
+            "no wall-clock ack at manifest+5 s while chunks are still arriving"
+        );
+        let seen = receiver.on_frame(chunk1, None, 6_800);
+        let acks = ack_frames(&seen);
+        assert_eq!(acks.len(), 1, "the second chunk triggers one window ack");
+        let ack = sender.on_frame(acks[0].clone(), None, 7_500);
+        assert!(
+            ack.events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceProgress { .. })),
+            "the sender applies the two-chunk ack"
+        );
+        // Quiet timer: clean window after the ack, and no ack while chunk2 has just arrived.
+        assert!(ack_frames(&receiver.tick(9_000)).is_empty());
+
+        // Paced batch 2 (chunk2, chunk3) released at the 12.22 s boundary (the tick also runs
+        // the sender's own periodic announce; only the resource frames are delivered here).
+        let batch: Vec<Frame> = sender
+            .tick(12_220)
+            .outbound
+            .into_iter()
+            .map(|out| out.frame)
+            .filter(|frame| frame.typ == FrameType::Resource)
+            .collect();
+        assert_eq!(batch.len(), 2, "paced batch is two chunks");
+        let (chunk2, chunk3) = (batch[0].clone(), batch[1].clone());
+        let seen = receiver.on_frame(chunk2, None, 13_000);
+        assert!(
+            ack_frames(&seen).is_empty(),
+            "chunk2 alone is below the ack every"
+        );
+        assert!(
+            ack_frames(&receiver.tick(16_000)).is_empty(),
+            "the quiet timer counts from the last chunk, not from the last ack"
+        );
+        let seen = receiver.on_frame(chunk3, None, 15_700);
+        assert!(
+            seen.events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceReceived { .. })),
+            "the fourth chunk completes the resource"
+        );
+        let acks = ack_frames(&seen);
+        assert_eq!(
+            acks.len(),
+            2,
+            "completion sends the window ack and the resource-complete ack"
+        );
+    }
+
+    #[test]
+    fn quiet_timer_acks_a_lone_chunk_five_seconds_after_it_arrived() {
+        // The delayed-ack timer is an "end of burst" safety net: it measures quiet time since the
+        // last chunk that arrived, not since the manifest or the previous ack. A lone first chunk
+        // (its partner lost) is acked 5 s after that chunk — and 5 s after the manifest is not
+        // enough when the chunk arrived later.
+        let mut sender = engine(193);
+        let mut receiver = engine(194);
+        sender.add_contact(receiver.public_identity(), Some("receiver".into()));
+        receiver.add_contact(sender.public_identity(), Some("sender".into()));
+        let data = vec![5u8; 600]; // 4 chunks
+        let start = sender
+            .send_resource(
+                Target::Direct(receiver.node_id()),
+                0x1939_0001,
+                0x1939_0002,
+                ResourceKind::Attachment,
+                "image/webp",
+                &data,
+                0,
+            )
+            .expect("send");
+        let mut frames = start.outbound.into_iter().map(|out| out.frame);
+        let manifest = frames.next().expect("manifest");
+        let chunk0 = frames.next().expect("chunk0");
+        assert!(ack_frames(&receiver.on_frame(manifest, None, 0)).is_empty());
+        // Only chunk0 arrives (at +1 s); chunk1 is lost, so one chunk is unacknowledged.
+        let seen = receiver.on_frame(chunk0, None, 1_000);
+        assert!(ack_frames(&seen).is_empty());
+        assert!(
+            ack_frames(&receiver.tick(5_000)).is_empty(),
+            "5 s after the manifest is not 5 s of quiet: the chunk arrived at +1 s"
+        );
+        assert!(ack_frames(&receiver.tick(5_999)).is_empty());
+        let acked = receiver.tick(6_000);
+        assert_eq!(
+            ack_frames(&acked).len(),
+            1,
+            "the end-of-burst timer acks 5 s after the last chunk"
+        );
     }
 
     fn outbound_msg_ref(out: &Outbound) -> Option<u32> {
