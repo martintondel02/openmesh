@@ -66,6 +66,11 @@ int main(int argc, char** argv) {
     RUN_TEST(test_engine_direct_message_and_ack);
     RUN_TEST(test_engine_relay_decrements_ttl);
     RUN_TEST(test_engine_relay_hold_queues_burst_copies);
+    RUN_TEST(test_radio_health_reports_a_single_error_once);
+    RUN_TEST(test_radio_health_dead_receive_path_escalates_and_recovers);
+    RUN_TEST(test_radio_health_recovery_that_fails_again_is_a_failed_recovery);
+    RUN_TEST(test_radio_health_device_reset_needs_a_healthy_start_and_is_rate_limited);
+    RUN_TEST(test_radio_health_is_wrap_safe);
     RUN_TEST(test_engine_manifest_counts_as_resource_for_companion_relay_deferral);
     RUN_TEST(test_relay_priority_for_companion_traffic);
     RUN_TEST(test_engine_channel_position);

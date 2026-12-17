@@ -19,6 +19,7 @@
 #include "openmesh/om_identity.h"
 #include "openmesh/om_indicators.h"
 #include "openmesh/om_power.h"
+#include "openmesh/om_radio_health.h"
 #include "openmesh/om_region.h"
 #include "openmesh/om_sha256.h"
 
@@ -50,6 +51,8 @@ constexpr uint32_t kBatteryIntervalMs = 30000;
 constexpr uint32_t kStoreSaveIntervalMs = 300000;
 
 hal::Radio g_radio;
+// F19: receive-path failure escalation and radio_error Event pacing (om_radio_health.h).
+om::RadioHealth g_radio_health;
 hal::HalStorage g_storage;
 hal::UsbTransport g_usb;
 hal::BleTransport g_ble;
@@ -634,6 +637,46 @@ void pollRadio() {
 #if OM_F17_ENABLED
     hal::diagStage(hal::kDiagRadioRxDone);
 #endif
+    const uint32_t now_ms = (uint32_t)millis();
+    // F19: a receive error is reported once per fault (then at most every 30 s); a run of errors
+    // is a dead receive path and is recovered at once, escalating to a deeper re-init and — only
+    // after the radio proved healthy since boot, and rarely — a device reset.
+    switch (g_radio_health.noteReceive(len >= 0, now_ms)) {
+        case om::RadioHealth::Report::RadioError:
+            sendEvent("radio_error", "receive");
+            g_indicators.play(IndicatorEvent::Error, now_ms);
+            break;
+        case om::RadioHealth::Report::RadioRecovered:
+            sendEvent("radio_recovered", "receive");
+            break;
+        case om::RadioHealth::Report::Silent:
+            break;
+    }
+    switch (g_radio_health.action(now_ms)) {
+        case om::RadioHealth::Action::RecoverRadio: {
+            const bool ok = g_radio.hardRecover(now_ms);
+            g_radio_health.noteRecoverFinished(ok, (uint32_t)millis());
+            if (!ok) sendEvent("radio_error", "reinit_failed");
+            break;
+        }
+        case om::RadioHealth::Action::DeepRecoverRadio: {
+            const bool ok = g_radio.deepRecover();
+            g_radio_health.noteRecoverFinished(ok, (uint32_t)millis());
+            if (!ok) sendEvent("radio_error", "reinit_failed_deep");
+            break;
+        }
+        case om::RadioHealth::Action::ResetDevice:
+            // Last resort for a radio that worked after this boot and then died: restart the MCU
+            // (bounded: at most once per kResetIntervalMs, never for a radio dead from boot).
+            sendEvent("radio_error", "device_reset");
+            Serial.println("[om] radio health: resetting the device");
+            Serial.flush();
+            delay(200);
+            hal::systemReset();
+            break;
+        case om::RadioHealth::Action::None:
+            break;
+    }
     if (len > 0) {
         g_engine.onBytes(buffer, (size_t)len, Link::Lora, rssi, snr, millis());
         if (!g_lora_rx_seen) {
@@ -641,9 +684,6 @@ void pollRadio() {
             g_lora_rx_seen = true;
             g_indicators.play(IndicatorEvent::LinkUp, (uint32_t)millis());
         }
-    } else if (len < 0) {
-        sendEvent("radio_error", "receive");
-        g_indicators.play(IndicatorEvent::Error, (uint32_t)millis());
     }
 }
 

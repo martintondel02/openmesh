@@ -262,6 +262,26 @@ bool Radio::hardRecover(uint32_t now_ms) {
     return true;
 }
 
+bool Radio::deepRecover() {
+    if (!have_config_ || board_ == nullptr || cfg_profile_ == nullptr || cfg_region_ == nullptr) {
+        return false;
+    }
+    ++reinit_count_;
+    // The shallow recovery only resets the transceiver. This one also replaces everything the
+    // MCU side keeps from the first bring-up: the driver objects and the SPI bus.
+    delete static_cast<RadioLibRadio*>(radio_);
+    delete static_cast<Module*>(module_);
+    radio_ = nullptr;
+    module_ = nullptr;
+    ok_ = false;
+#if defined(ARDUINO_ARCH_NRF52)
+    SPI.end();
+#endif
+    // begin() configures the pins, opens the SPI bus, re-creates the driver objects, applies the
+    // cached configuration and arms the receiver.
+    return begin(*board_, *cfg_profile_, *cfg_region_, cfg_power_dbm_, cfg_frequency_khz_);
+}
+
 void Radio::pollHealth(uint32_t now_ms) {
     if (!ok_ || radio_ == nullptr) return;
     const uint32_t now = now_ms;
@@ -331,6 +351,7 @@ void Radio::pollHealth(uint32_t) {}
 const char* Radio::takeRadioEvent() { return nullptr; }
 bool Radio::armReceiver() { return false; }
 bool Radio::hardRecover(uint32_t) { return false; }
+bool Radio::deepRecover() { return false; }
 bool Radio::readChipStatus(uint8_t[2]) { return false; }
 void Radio::noteActivity(uint32_t) {}
 void Radio::markUnhealthy(uint32_t) {}

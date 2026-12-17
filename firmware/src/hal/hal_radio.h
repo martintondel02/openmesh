@@ -44,14 +44,19 @@ public:
     bool ok() const { return ok_; }
     int16_t lastRssi() const { return last_rssi_; }
     int16_t lastSnr() const { return last_snr_; }
+    // Re-runs begin() from the cached configuration (toggles the transceiver NRST) and re-arms.
+    // Used by the health poll and, at once, by the receive-path escalation (om_radio_health.h).
+    bool hardRecover(uint32_t now_ms);
+    // Deeper recovery (F19) for a transceiver that did not come back after hardRecover(): drops
+    // the RadioLib driver objects (their pin map, SPI handles) and the MCU-side SPI bus and sets
+    // everything up again from the board's pin map with a fresh begin(), then arms RX.
+    bool deepRecover();
 
 private:
     bool applyConfig(const LoraProfile& profile, const Region& region, int8_t tx_power_dbm,
                      uint32_t frequency_override_khz);
     // Starts continuous RX and records activity. False when RadioLib rejected the command.
     bool armReceiver();
-    // Re-runs begin() from the cached configuration (toggles the transceiver NRST) and re-arms.
-    bool hardRecover(uint32_t now_ms);
     // Reads the LR1110 GET_STATUS register pair (read-only, allowed in any chip mode).
     // Returns false if the SPI transaction failed (transceiver unresponsive).
     bool readChipStatus(uint8_t out[2]);

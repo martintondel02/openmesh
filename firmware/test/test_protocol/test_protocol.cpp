@@ -24,6 +24,7 @@
 #include "openmesh/om_messages.h"
 #include "openmesh/om_pages.h"
 #include "openmesh/om_power.h"
+#include "openmesh/om_radio_health.h"
 #include "openmesh/om_region.h"
 #include "openmesh/om_sha256.h"
 #include "openmesh/om_store.h"
@@ -3814,4 +3815,142 @@ void test_board_page_cache_budget() {
     TEST_ASSERT_TRUE(board::pageCacheBytesForFlash(1024u * 1024u) >= kPageSlotBytes);
     TEST_ASSERT_TRUE(kPageCacheCompiledIn);
     TEST_ASSERT_TRUE(OM_PAGE_CACHE_BYTES >= 8192);  // host/native build capacity
+}
+
+// --- Radio health (F19) ----------------------------------------------------------------------
+
+static bool report_is(om::RadioHealth::Report got, om::RadioHealth::Report want) {
+    return got == want;
+}
+
+using om::RadioHealth;
+
+void test_radio_health_reports_a_single_error_once() {
+    RadioHealth health;
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 1000), RadioHealth::Report::Silent));
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 2000), RadioHealth::Report::RadioError));
+    TEST_ASSERT_TRUE(health.down());
+    // Sparse errors (one per second, each starting a new streak) never look like a dead path and
+    // are reported at most every 30 s.
+    for (uint32_t t = 3000; t < 32000; t += 1000) {
+        TEST_ASSERT_TRUE(report_is(health.noteReceive(false, t), RadioHealth::Report::Silent));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(t)));
+    }
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 33000), RadioHealth::Report::RadioError));
+    // A good poll ends the fault without a "recovered" Event (no recovery happened).
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 34000), RadioHealth::Report::Silent));
+    TEST_ASSERT_FALSE(health.down());
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 35000), RadioHealth::Report::RadioError));
+}
+
+void test_radio_health_dead_receive_path_escalates_and_recovers() {
+    RadioHealth health;
+    // A receive error on every poll (~20 ms apart) is a dead receive path.
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 10'000), RadioHealth::Report::RadioError));
+    for (uint32_t i = 1; i < RadioHealth::kRxErrorStreak - 1; ++i) {
+        TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 10'000 + 20 * i), RadioHealth::Report::Silent));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(10'000 + 20 * i)));
+    }
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 10'080), RadioHealth::Report::Silent));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(health.action(10'080)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(10'081)));
+    // The re-init does not help: step up to the deeper recovery, twice, then give up into Off.
+    health.noteRecoverFinished(false, 10'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(10'500)));
+    health.noteRecoverFinished(false, 12'000);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(12'000)));
+    health.noteRecoverFinished(false, 13'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(13'500)));
+    TEST_ASSERT_TRUE(health.off());
+    TEST_ASSERT_EQUAL_UINT8(RadioHealth::kRecoveriesBeforeReset, health.failedRecoveries());
+    // No device reset: the radio never proved healthy since boot. Errors keep coming, reported
+    // once per kErrorReportIntervalMs (the first report was at 10_000).
+    for (uint32_t t = 13'520; t < 40'000; t += 20) {
+        TEST_ASSERT_TRUE(report_is(health.noteReceive(false, t), RadioHealth::Report::Silent));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(t)));
+    }
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 40'000), RadioHealth::Report::RadioError));
+    // Off: a recovery attempt every kOffRetryMs; this one holds.
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(health.action(73'500)));
+    health.noteRecoverFinished(true, 74'000);
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 74'020), RadioHealth::Report::Silent));
+    TEST_ASSERT_TRUE(health.down());
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 75'900), RadioHealth::Report::Silent));
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 76'010), RadioHealth::Report::RadioRecovered));
+    TEST_ASSERT_FALSE(health.down());
+    TEST_ASSERT_EQUAL_UINT8(0, health.failedRecoveries());
+}
+
+void test_radio_health_recovery_that_fails_again_is_a_failed_recovery() {
+    RadioHealth health;
+    for (uint32_t t = 10'000; t <= 10'080; t += 20) health.noteReceive(false, t);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(health.action(10'080)));
+    health.noteRecoverFinished(true, 10'400);
+    // On the air again, but it fails inside the quiet window: the recovery did not hold (the
+    // fault was reported a second ago; no new Event is due).
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 10'420), RadioHealth::Report::Silent));
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 11'000), RadioHealth::Report::Silent));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(11'000)));
+    TEST_ASSERT_EQUAL_UINT8(1, health.failedRecoveries());
+    // A failure after the quiet window is a new fault of a healthy radio.
+    health.noteRecoverFinished(true, 11'500);
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 13'600), RadioHealth::Report::RadioRecovered));
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, 20'000), RadioHealth::Report::RadioError));
+    for (uint32_t t = 20'020; t <= 20'080; t += 20) health.noteReceive(false, t);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(health.action(20'080)));
+    TEST_ASSERT_EQUAL_UINT8(0, health.failedRecoveries());
+}
+
+void test_radio_health_device_reset_needs_a_healthy_start_and_is_rate_limited() {
+    // Healthy for over a minute, then dead: after the recoveries fail, reset the device once.
+    RadioHealth health;
+    for (uint32_t t = 0; t <= 70'000; t += 1000) health.noteReceive(true, t);
+    for (uint32_t t = 70'000; t <= 70'080; t += 20) health.noteReceive(false, t);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(health.action(70'080)));
+    health.noteRecoverFinished(false, 70'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(70'500)));
+    health.noteRecoverFinished(false, 71'000);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(71'000)));
+    health.noteRecoverFinished(false, 71'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::ResetDevice), static_cast<int>(health.action(71'500)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(71'501)));
+    TEST_ASSERT_TRUE(health.off());
+
+    // The reset fixed it (the run restarts, but the rate limit holds within one run): healthy
+    // again for over a minute, then dead inside the reset interval -> Off, no second reset.
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(true, 72'000), RadioHealth::Report::RadioRecovered));
+    for (uint32_t t = 73'000; t <= 140'000; t += 1000) health.noteReceive(true, t);
+    for (uint32_t t = 140'000; t <= 140'080; t += 20) health.noteReceive(false, t);
+    health.action(140'080);
+    health.noteRecoverFinished(false, 140'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(140'500)));
+    health.noteRecoverFinished(false, 141'000);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(health.action(141'000)));
+    health.noteRecoverFinished(false, 141'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(health.action(141'500)));
+    TEST_ASSERT_TRUE(health.off());
+
+    // A radio that is healthy for less than a minute is never reset for (no reset loops).
+    RadioHealth fresh;
+    for (uint32_t t = 0; t <= 30'000; t += 1000) fresh.noteReceive(true, t);
+    for (uint32_t t = 30'000; t <= 30'080; t += 20) fresh.noteReceive(false, t);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio), static_cast<int>(fresh.action(30'080)));
+    fresh.noteRecoverFinished(false, 30'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(fresh.action(30'500)));
+    fresh.noteRecoverFinished(false, 31'000);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::DeepRecoverRadio), static_cast<int>(fresh.action(31'000)));
+    fresh.noteRecoverFinished(false, 31'500);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::None), static_cast<int>(fresh.action(31'500)));
+    TEST_ASSERT_TRUE(fresh.off());
+    TEST_ASSERT_EQUAL_UINT8(RadioHealth::kRecoveriesBeforeReset, fresh.failedRecoveries());
+}
+
+void test_radio_health_is_wrap_safe() {
+    RadioHealth health;
+    const uint32_t near_wrap = 0xFFFFFFF0u;
+    TEST_ASSERT_TRUE(report_is(health.noteReceive(false, near_wrap), RadioHealth::Report::RadioError));
+    for (uint32_t i = 1; i < RadioHealth::kRxErrorStreak; ++i) health.noteReceive(false, near_wrap + 20 * i);
+    // The streak spans the 32-bit millis() wrap.
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(RadioHealth::Action::RecoverRadio),
+                           static_cast<int>(health.action(near_wrap + 100)));
 }
