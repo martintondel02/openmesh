@@ -50,7 +50,7 @@ magic(2) = b"OM" | type(u8) | len(u16 LE) | payload(len) | crc16/payload-crc
 | 9 | radio → app | `Stats` | `{entries: [[key, u64], ...]}` |
 | 10 | app → radio | `Ping` | `{nonce: u32}` |
 | 11 | radio → app | `Pong` | `{nonce: u32}` |
-| 12 | radio → app | `Event` | `{kind: str, detail: str}` (`boot`, `radio_error`, `radio_recovered`, `announce_tx`, `store_push`, `store_deliver`, `low_battery`, `gps_fix`). `radio_recovered` means the firmware re-armed a disarmed receiver (`detail: "rearm"`) or reset/re-initialised the transceiver (`detail: "reinit"`) without rebooting the MCU; `radio_error` with `detail: "reinit_failed"` means recovery failed and the radio stays unavailable. |
+| 12 | radio → app | `Event` | `{kind: str, detail: str}` (`boot`, `radio_error`, `radio_recovered`, `announce_tx`, `store_push`, `store_deliver`, `low_battery`, `gps_fix`). `radio_recovered` means the firmware re-armed a disarmed receiver (`detail: "rearm"`), reset/re-initialised the transceiver (`detail: "reinit"`), or brought a failing receive path back (`detail: "receive"`) without rebooting the MCU; `radio_error` with `detail: "reinit_failed"` / `"reinit_failed_deep"` means a recovery failed and the radio stays unavailable, `"device_reset"` that the firmware resets the MCU to recover a radio that had been working. A failing receive path (`detail: "receive"`) is reported once per fault and then at most every 30 s, so a dead radio does not flood the app with Events. |
 | 13 | app → radio | `Reset` | `{}` — reboot the radio after an OTA write |
 
 ## 3. Handshake
@@ -115,6 +115,18 @@ and [boards.md §2.5](../hardware/boards.md).
   filtering mode in `HelloAck.caps`.
 * Standalone mode: if no app is connected for `STANDALONE_GRACE_MS` (60 s), the radio enables its
   own relay/store/announce loop with its own identity.
+* **Relay hold.** A received sealed resource manifest opens a sender's burst (its manifest and
+  first chunk batch follow back-to-back on air). The radio MUST NOT transmit its own relay copy of
+  that burst while the burst is arriving: with a companion app attached and active the copy is
+  deferred like the chunk copies (the app's core relays); otherwise it is queued for
+  `RELAY_HOLD_MS` after the sender's latest frame (PROTOCOL.md §11) and transmitted unchanged
+  afterwards. `PRIORITY` frames, announces and short texts are relayed at once.
+* **App TX pacing.** The engine hands a resource manifest and the first chunk batch to the app in
+  one batch. An app SHOULD NOT hand all of those frames to the radio back-to-back: it SHOULD
+  leave the receiver's relay time free between two `Tx` frames (the bridge uses 2.7 s between
+  OMP frames on its serial link; the reference Android app applies the same spacing), otherwise
+  a receiver that relays the manifest transmits over the app's next chunks and never gets them.
+  This is transport timing only (PROTOCOL.md §10): the frames are unchanged.
 
 ## 6. Security notes
 
