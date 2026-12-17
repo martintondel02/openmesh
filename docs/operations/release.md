@@ -10,10 +10,10 @@ runs a git write command, never tags, pushes or publishes, and never talks to th
 > release decisions for the human owner. An agent may draft the version bump, but the human reviews
 > every diff and runs the commands in this document.
 >
-> **Current state:** **v1.1.0** is the latest tagged release. It shipped opt-in OpenWeb
-> mirroring, web/CLI explicit page fetching, message links, the Android mesh page pipeline and the
-> documentation overhaul. The version surfaces, counts, CHANGELOG and ROADMAP are finalised at tag
-> time.
+> **Current state:** **v1.1.1** (2026-12-17) is the latest tagged release — the hardware-QA
+> hardening release (nRF52 BLE-disconnect reset, long-text/page transfers between phone and bridge,
+> first-contact delivery, radio self-recovery, Android radio preference) on top of v1.1.0's OpenWeb
+> completion. The version surfaces, counts, CHANGELOG and ROADMAP are finalised at tag time.
 
 ---
 
