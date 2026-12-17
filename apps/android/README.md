@@ -413,8 +413,9 @@ The radio screen is state-driven rather than a single "connected" flag:
 * Phases: **scanning → connecting → handshaking → ready**, each with plain-language text, a
   step rail, an elapsed counter and a Cancel action; the spinner is never the only indicator
   (screen readers get a state description).
-* BLE scans for ~5 s and connects to the strongest OpenMesh radio, showing how many it found and
-  which device it is connecting to (name, address, signal).
+* BLE scans for ~5 s and connects to the OpenMesh radio the app last completed a handshake with when
+  it is in range, otherwise to the strongest one, showing how many it found and which device it is
+  connecting to (name, address, signal).
 * Failures are typed and persistent: Bluetooth off, permissions, no radio found, scan/GATT failure,
   missing companion service, handshake timeout, link lost, USB device/permission/port. Each shows
   one or two beginner hints (and Help → Troubleshooting) plus Try again / USB / BLE.

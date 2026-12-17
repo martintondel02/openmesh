@@ -14,15 +14,13 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 
 ![OpenMesh web client — encrypted group chat over LoRa](docs/assets/screenshots/chats.jpg)
 
-> **Status:** shipped through **v1.1.0** — engineering-complete, with **owner field QA, a signed
-> Android release and an external security review still pending**. Not yet "recommended for real
-> use". **v1.1.0** adds opt-in OpenWeb mirroring, explicit page fetching in the web/CLI, message
+> **Status:** shipped through **v1.1.1** — engineering-complete and checked on a real bench
+> (two boards and one phone), with **owner field QA, a signed Android release and an external
+> security review still pending**. Not yet "recommended for real use". **v1.1.1** fixes the nRF52
+> board reset on every BLE disconnect and long-text and page transfers between a phone and a
+> bridge, verified on real hardware ([QA report](docs/research/hw-test-2026-12-16.md)). The
+> previous release added opt-in OpenWeb mirroring, explicit page fetching in the web/CLI, message
 > links and the Android mesh page pipeline. Roadmap and owner gates: [docs/ROADMAP.md](docs/ROADMAP.md).
->
-> **On `main` since v1.1.0:** the fixes from the [2026-12-16/17 hardware QA](docs/research/hw-test-2026-12-16.md)
-> — nRF52 boards no longer reset on a BLE disconnect or bridge handshake, long texts and pages
-> transfer correctly between a phone and a bridge in both directions, the phone app keeps to its own
-> radio — not yet in a tagged release; see the [CHANGELOG](CHANGELOG.md).
 >
 > **Start here:** [What it can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) ·
 > [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
@@ -62,6 +60,12 @@ an AI-native control plane. Relays and backbones only ever see ciphertext and ro
   blocks, bridge/device/repeater caches, and CLI validate/pack/publish/serve/catalog.
 - 🤖 **AI-native operations** — a 33-tool MCP server over stdio or opt-in HTTP, signed webhook
   gateways, an activity log attributing every write, and OpenAPI 3.1 for everything else.
+
+**New in v1.1.1:** the fixes from a [real-hardware QA round](docs/research/hw-test-2026-12-16.md)
+— nRF52 boards no longer reset when a phone disconnects over BLE or a bridge connects, long texts
+and pages now transfer correctly between a phone and a bridge in both directions, a new sender's
+first message is delivered, the firmware recovers a radio chip that stops answering, and the
+Android app keeps to the radio it last used and shows radio faults on screen.
 
 **New in v1.1.0:** opt-in OpenWeb URL mirroring, **Fetch
 over radio** in the web reader, `openmesh-cli pages fetch`, message `om://` links in the web
@@ -162,10 +166,10 @@ The v1.1.0 release carries ready-to-flash images for the four reference boards �
 full walkthrough (bootloader entry per board, browser vs CLI, first boot, recovery and integrity)
 is the **[flashing guide](docs/guides/flashing.md)**.
 
-> **Known issue in the v1.1.0 images of the three nRF52 boards (RAK4631 solar, T1000-E, Solar
-> Node P1):** the board resets every time a phone disconnects over BLE or a bridge starts talking
-> to it. Fixed on `main` (8 KiB stack for the firmware's main loop, [CHANGELOG](CHANGELOG.md));
-> until the next release, [build the firmware from source](docs/guides/flashing.md#6-build-from-source).
+> **Update from v1.1.0:** the earlier nRF52 board images (RAK4631 solar, T1000-E, Solar Node P1)
+> reset every time a phone disconnects over BLE or a bridge starts talking to the board. This is
+> fixed in the images of this release (8 KiB stack for the firmware's main loop,
+> [CHANGELOG](CHANGELOG.md)); flash again to update.
 
 ```sh
 # browser flasher (Chromium/Edge for WebSerial on the ESP32 board)
@@ -187,14 +191,14 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 | Area | Status | Where the detail lives |
 | --- | --- | --- |
 | **Install & flashing** | ✅ v1.1.0 — installer, four board images, browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
-| **Messaging & channels** | ✅ direct + group messages, ACKs/retries, Public Mesh, invites, composite keys | [User guide §5](docs/guides/user-guide.md#5-messaging-and-channels) · [help](content/help/messaging.md) |
+| **Messaging & channels** | ✅ direct + group messages, ACKs/retries, Public Mesh, invites, composite keys; ✅ v1.1.1: long texts and pages between phone and bridge verified on real hardware | [User guide §5](docs/guides/user-guide.md#5-messaging-and-channels) · [help](content/help/messaging.md) · [QA report](docs/research/hw-test-2026-12-16.md) |
 | **Media & tiny voice** | ✅ image tiers, Codec2 1.3/3.2 kbps + Opus, airtime preview, cancel/retry | [Media tiers](docs/design/media-tiers.md) · [FEATURES §3](docs/FEATURES.md#3-media-and-tiny-voice) |
 | **Position & map** | ✅ sharing, live node map, telemetry, offline basemap fallback | [Map help](content/help/map-and-position.md) · [FEATURES §4](docs/FEATURES.md#4-position-and-map) |
 | **Store-and-forward** | ✅ repeaters hold encrypted envelopes (72 h default), bounded queue | [Messaging help](content/help/messaging.md) · [PROTOCOL](docs/architecture/PROTOCOL.md) |
 | **Backbone** | ✅ OBB/1 + multiple links; 🟡 OBB/2 opt-in, default `v1`, unreviewed | [Backbone guide](docs/operations/backbone-deployment.md) · [FEATURES §6](docs/FEATURES.md#6-backbone-obb1-and-opt-in-obb2) |
 | **OpenWeb pages** | ✅ pages/catalog/deltas/image blocks/repeater cache; ✅ in v1.1.0: web/CLI flow-C, message links, catalog MCP; 🟡 mirroring off by default | [Pages guide](docs/guides/pages.md) · [FEATURES §7](docs/FEATURES.md#7-openweb-pages-catalog-deltas-and-images) |
 | **AI & MCP** | ✅ 33 tools over stdio (17 read + 16 write); 🟡 HTTP transport and gateways opt-in, read-only default | [MCP reference](docs/agents/mcp.md) · [FEATURES §8](docs/FEATURES.md#8-ai-agents-and-mcp) |
-| **Android** | ✅ standalone debug/unsigned APK; 🟡 in v1.1.0: mesh page pipeline (fetch/cache/catalog, with gaps); 🔒 verified signed release owner-gated | [apps/android/README.md](apps/android/README.md) · [FEATURES §9](docs/FEATURES.md#9-android) |
+| **Android** | ✅ standalone debug/unsigned APK; ✅ v1.1.1: keeps to the last-used radio, paced sends, radio fault card; 🟡 in v1.1.0: mesh page pipeline (fetch/cache/catalog, with gaps); 🔒 verified signed release owner-gated | [apps/android/README.md](apps/android/README.md) · [FEATURES §9](docs/FEATURES.md#9-android) |
 | **Desktop & PWA** | ✅ web/PWA bundle; Tauri 2 shell source-only (needs WebView deps) | [FEATURES §10](docs/FEATURES.md#10-desktop-and-pwa) |
 | **Identity & backup** | ✅ OMBK1 export/restore; 🧪 format/crypto not externally reviewed | [Backup contract](docs/design/identity-backup.md) · [FEATURES §11](docs/FEATURES.md#11-identity-and-backup) |
 | **Security & regulatory** | ✅ encryption + legal maxima; 🧪 no audit, no forward secrecy; 🔒 field QA/review | [Security model](docs/architecture/ARCHITECTURE.md#6-security-model) · [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits) |
@@ -203,10 +207,10 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 
 **Android (sideload):** install the debug APK from the release with
 `adb install openmesh-v1.1.0-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
-v1.1.0 adds the Android mesh page pipeline (explicit flow-C fetch,
-on-device cache, Public Mesh catalog hints, Rust-core verification). Builds from `main` additionally
-prefer the radio the phone last used over the strongest nearby signal, space the frames they hand to
-the radio, and show a persistent "Radio problem" card while the radio reports a fault. The app still
+v1.1.0 added the Android mesh page pipeline (explicit flow-C fetch,
+on-device cache, Public Mesh catalog hints, Rust-core verification). v1.1.1 makes the app prefer
+the radio it last used over the strongest nearby signal, space the frames it hands to the radio,
+and show a persistent "Radio problem" card while the radio reports a fault. The app still
 lacks a bridge REST client, page image fetching, passive page serving and device QA. A signed release APK is
 owner-gated on the Android keystore. Details: [apps/android/README.md](apps/android/README.md) ·
 [FEATURES §9](docs/FEATURES.md#9-android).

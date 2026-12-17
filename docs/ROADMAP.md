@@ -51,23 +51,28 @@ two implementations · ship small honest increments · no fabricated benchmarks.
 | [v1.0.1](https://github.com/martintondel02/openmesh/releases/tag/v1.0.1) | 2026-12-15 | **Flash-artifact patch (incomplete release)** | Intended to publish per-board flash images; the CI packaging step failed before producing them, so v1.0.1 has no firmware assets — use v1.0.2 |
 | [v1.0.2](https://github.com/martintondel02/openmesh/releases/tag/v1.0.2) | 2026-12-15 | **Working flash artifacts + flashing guide** | Fixes the packaging step; publishes `openmesh-<board>.uf2`, the merged Heltec image, DFU zips and `.sha256` sidecars; web flasher/CLI follow the latest release; adds the end-to-end flashing guide |
 | [v1.1.0](https://github.com/martintondel02/openmesh/releases/tag/v1.1.0) | 2026-12-15 | **OpenWeb completion + docs overhaul** | Opt-in off-by-default OpenWeb mirroring (ADR-0019), Android mesh page pipeline (flow-C fetch, verified cache, catalog hints), web/CLI flow-C, message→`om://` links, catalog MCP tool (33 tools), FEATURES overview + user guide + field-QA plan + security-review packet |
+| [v1.1.1](https://github.com/martintondel02/openmesh/releases/tag/v1.1.1) | 2026-12-17 | **Hardware-QA hardening** | Fixes verified on a RAK4631 + T1000-E + Android bench: nRF52 boards no longer reset on BLE disconnect or bridge start (8 KiB loop stack), long texts and pages transfer between phone and bridge in both directions (relay hold, back-to-back relay copies, app TX pacing), first-contact messages delivered, bridge peer-identity and probe-retry fixes, radio self-recovery with paced radio errors, Android last-used-radio preference and "Radio problem" card |
 
-**Today:** v1.1.0 is the current tagged release, shipped from `main`. It completes the OpenWeb
-arc on top of the **v1.0 engineering-complete** release (composite `(sender, msg_id)` keys end to
-end, opt-in OBB/2 behind a default-off flag, Android/firmware ADR-0017 data safety,
+**Today:** v1.1.1 is the current tagged release, shipped from `main`. It is a hardware-QA
+hardening release: the fixes from the 2026-12-16/17 bench sessions ([report](research/hw-test-2026-12-16.md))
+with no wire change — nRF52 boards no longer reset on a BLE disconnect or a bridge start, long
+texts and pages transfer correctly between a phone and a bridge in both directions, a new sender's
+first message is delivered, the firmware recovers a radio chip that stops answering, and the Android
+app keeps to its own radio and shows radio faults. It builds on **v1.1.0**, which completed the
+OpenWeb arc on top of the **v1.0 engineering-complete** release (composite `(sender, msg_id)` keys
+end to end, opt-in OBB/2 behind a default-off flag, Android/firmware ADR-0017 data safety,
 passphrase-encrypted identity backup/restore, Vite 8, release automation) and the v0.8–v0.9 Pages
-stack. v1.1.0 adds **OpenWeb mirroring** (ADR-0019 accepted 2026-12-15; opt-in, off by default
-until external review), the **Android mesh page pipeline** (flow-C fetch, verified on-device
-cache, catalog hints), web/CLI-initiated flow-C pulls, message → `om://` links, the catalog MCP
-tool (33 tools total), and a user-facing documentation overhaul: [FEATURES](FEATURES.md),
+stack: **OpenWeb mirroring** (ADR-0019 accepted 2026-12-15; opt-in, off by default until external
+review), the **Android mesh page pipeline** (flow-C fetch, verified on-device cache, catalog hints),
+web/CLI-initiated flow-C pulls, message → `om://` links, the catalog MCP tool (33 tools total), and
+a user-facing documentation overhaul: [FEATURES](FEATURES.md),
 [user guide](guides/user-guide.md), [flashing guide](guides/flashing.md),
 [field-QA plan](operations/field-qa.md) and
 [security-review packet](operations/security-review-packet.md). The tree carries **691 Rust tests**, **626 web tests**, **301 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change.
 **Hardware QA on the bench (2026-12-16/17, not a field report):** RAK4631 solar + Seeed T1000-E +
 one Android phone — short and long text both ways, OpenWeb page fetch, BLE disconnect/reconnect
-cycles, bridge restarts and a 30-minute soak are verified on the current `main` firmware and APK
-([report](research/hw-test-2026-12-16.md) §17–§21); the fixes it produced are on `main` and go into
-the next release. Still open from it: the radio self-recovery has not met a real lock-up, two long
+cycles, bridge restarts and a 30-minute soak are verified on the v1.1.1 firmware and APK
+([report](research/hw-test-2026-12-16.md) §17–§21). Still open from it: the radio self-recovery has not met a real lock-up, two long
 messages started at the same instant can defeat each other's retries, the phone app has no "forget
 radio" action, phone↔phone and a long soak with the phone are untested.
 
