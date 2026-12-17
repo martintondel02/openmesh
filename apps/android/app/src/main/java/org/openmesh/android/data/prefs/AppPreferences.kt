@@ -45,6 +45,10 @@ data class LocalPrefs(
     val overrideReason: String? = null,
     val defaultImageTier: String = "medium",
     val defaultVoiceTier: String = "tiny",
+    /** BLE address of the radio the app last completed a handshake with (preferred over RSSI). */
+    val lastRadioAddress: String? = null,
+    /** Name of that radio when it was last connected (log/diagnostics only). */
+    val lastRadioName: String? = null,
 )
 
 /** DataStore-backed app preferences and identity ciphertext (never the raw seed). */
@@ -73,6 +77,8 @@ class AppPreferences(private val context: Context) {
         val overrideReason = stringPreferencesKey("override_reason")
         val defaultImageTier = stringPreferencesKey("default_image_tier")
         val defaultVoiceTier = stringPreferencesKey("default_voice_tier")
+        val lastRadioAddress = stringPreferencesKey("last_radio_address")
+        val lastRadioName = stringPreferencesKey("last_radio_name")
     }
 
     val prefs: Flow<LocalPrefs> = context.dataStore.data.map { p ->
@@ -100,6 +106,8 @@ class AppPreferences(private val context: Context) {
             overrideReason = p[Keys.overrideReason],
             defaultImageTier = p[Keys.defaultImageTier] ?: "medium",
             defaultVoiceTier = p[Keys.defaultVoiceTier] ?: "tiny",
+            lastRadioAddress = p[Keys.lastRadioAddress],
+            lastRadioName = p[Keys.lastRadioName],
         )
     }
 
@@ -118,6 +126,12 @@ class AppPreferences(private val context: Context) {
     suspend fun setAutoConnect(value: Boolean) = edit { it[Keys.autoConnect] = value }
     suspend fun setNotifications(value: Boolean) = edit { it[Keys.notifications] = value }
     suspend fun setDemoMode(value: Boolean) = edit { it[Keys.demoMode] = value }
+
+    /** Remember the radio the app just completed a handshake with, so the next scan prefers it. */
+    suspend fun setRememberedRadio(address: String, name: String?) = edit { prefs ->
+        prefs[Keys.lastRadioAddress] = address
+        if (name != null) prefs[Keys.lastRadioName] = name else prefs.remove(Keys.lastRadioName)
+    }
 
     suspend fun setIdentityCiphertext(value: String) = edit { it[Keys.identityCiphertext] = value }
 

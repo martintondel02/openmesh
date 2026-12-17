@@ -57,6 +57,8 @@ import kotlin.coroutines.resume
 class BleTransport(
     private val context: Context,
     private val deviceNamePrefix: String = "OpenMesh",
+    /** BLE address of the radio the app last completed a handshake with; preferred over RSSI. */
+    private val rememberedAddress: String? = null,
 ) : CompanionTransport {
 
     override val label: String = "BLE"
@@ -126,16 +128,22 @@ class BleTransport(
                 throw failure(LinkError.NO_RADIO_FOUND, "No OpenMesh radio found. Check it is powered on and nearby.")
             }
         }
-        // Strongest RSSI wins if more than one radio is advertising.
-        val best = scan.devices.maxByOrNull { it.rssi } ?: scan.devices.first()
+        // Prefer the radio the app last completed a handshake with over the strongest signal (a
+        // repeater next to the person's own radio otherwise wins on RSSI); see [pickRadio].
+        val pick = pickRadio(
+            scan.devices.map { RadioCandidate(it.device.address, displayName(it), it.rssi) },
+            rememberedAddress,
+        ) ?: throw failure(LinkError.NO_RADIO_FOUND, "No OpenMesh radio found. Check it is powered on and nearby.")
+        val best = scan.devices.first { it.device.address.equals(pick.candidate.address, ignoreCase = true) }
         // Prefer the fresh scan-record name: BluetoothDevice.name can be a stale cached product
         // name (e.g. "Seeed SenseCAP T1000-E") while the radio advertises "OpenMesh T1000-E".
-        val name = best.scanRecord?.deviceName?.takeIf { it.isNotBlank() }
-            ?: best.device.name?.takeIf { it.isNotBlank() }
-            ?: "OpenMesh radio"
+        val name = pick.candidate.name ?: "OpenMesh radio"
         val address = best.device.address
         val rssi = best.rssi
-        MeshLog.i("ble scan: ${scan.devices.size} radio(s); best=$name $address rssi=$rssi")
+        MeshLog.i(
+            "ble scan: ${scan.devices.size} radio(s); best=$name $address rssi=$rssi " +
+                "reason=${pick.reason.name.lowercase()} remembered=${rememberedAddress != null}",
+        )
         setProgress(
             RadioPhase.CONNECTING,
             "Connecting to $name…",
@@ -257,6 +265,11 @@ class BleTransport(
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
     }
+
+    /** Device name for a scan result: the fresh scan record first, then the cached name. */
+    private fun displayName(result: ScanResult): String? =
+        result.scanRecord?.deviceName?.takeIf { it.isNotBlank() }
+            ?: result.device.name?.takeIf { it.isNotBlank() }
 
     private data class ScanOutcome(val devices: List<ScanResult>, val failed: Boolean)
 

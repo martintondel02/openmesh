@@ -459,8 +459,11 @@ class MeshRepository(
                 if (!client.session.value.connected) return null
                 return client
             }
+
             override fun isUsable(): Boolean = target() != null
+
             override fun dropReason(): String = if (companion == null) "no companion" else "link down"
+
             override suspend fun send(frame: ByteArray) {
                 val client = target() ?: throw IllegalStateException("radio link is not usable")
                 client.sendFrame(frame)
@@ -475,6 +478,7 @@ class MeshRepository(
             persistEngineState()
         },
     )
+
     /** Wall-clock of the last resource frame/ACK activity (inbound or outbound), for TX safety. */
     @Volatile private var lastResourceActivityMs: Long = 0L
 
@@ -2172,7 +2176,12 @@ class MeshRepository(
         disconnectCompanion()
         val newTransport: CompanionTransport = when (kind) {
             CompanionKind.USB -> UsbSerialTransport(appContext)
-            CompanionKind.BLE -> BleTransport(appContext)
+            CompanionKind.BLE -> BleTransport(
+                appContext,
+                // Prefer the radio the app last completed a handshake with over the strongest signal
+                // (a repeater next to the person's own radio used to win on RSSI).
+                rememberedAddress = latestPrefs.lastRadioAddress,
+            )
             CompanionKind.NONE -> return
         }
         val client = FramedCompanionClient(newTransport)
@@ -2271,6 +2280,14 @@ class MeshRepository(
                 // Fresh pacing session: nothing queued from the previous link survives, and the
                 // first frame after the handshake (the announce ~1 s later) is written immediately.
                 pacedWriter.restart()
+                if (kind == CompanionKind.BLE) {
+                    val link = newTransport.progress.value
+                    val address = link.deviceAddress
+                    if (address != null) {
+                        MeshLog.i("radio remembered: address=$address reason=handshake_complete")
+                        scope.launch { prefs.setRememberedRadio(address, link.deviceName) }
+                    }
+                }
                 MeshLog.i(
                     "radio ready: fw=${hello?.firmwareVersion} node=${hello?.nodeIdHex} " +
                         "profile=${hello?.profile}/${hello?.region}",
