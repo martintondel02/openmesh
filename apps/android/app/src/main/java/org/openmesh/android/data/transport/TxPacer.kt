@@ -48,6 +48,9 @@ object OmpHeader {
     const val PAYLOAD_IDENTITY_INCLUDED: Int = 0x01
     const val PAYLOAD_IS_ACK: Int = 0x02
     const val PAYLOAD_IS_MANIFEST: Int = 0x04
+    /** TTL a node gives the frames it originates (PROTOCOL.md §12); a relay copy carries one less. */
+    const val DEFAULT_TTL: Int = 5
+    const val ANNOUNCE_TTL: Int = 8
 }
 
 object TxPacing {
@@ -87,6 +90,7 @@ object TxPacing {
 class TxPacer(private val gapMs: Long = TxPacing.TX_MIN_GAP_MS) {
 
     private var lastWriteMs: Long? = null
+    private var lastWasRelay = false
 
     /** Manifest write times, oldest first. Each anchors the receiver window-ACK quiet windows. */
     private val manifestsMs = ArrayDeque<Long>()
@@ -94,8 +98,15 @@ class TxPacer(private val gapMs: Long = TxPacing.TX_MIN_GAP_MS) {
     /** A fresh session (after a (re)connect or a long idle period): the next frame is immediate. */
     fun reset() {
         lastWriteMs = null
+        lastWasRelay = false
         manifestsMs.clear()
     }
+
+    /**
+     * True when the previous write was a relay copy: the next relay copy then continues the run
+     * without the gap (see [PacedFrameWriter]); the manifest quiet windows still apply to it.
+     */
+    fun continuesRelayRun(): Boolean = lastWasRelay
 
     /** True once at least [gapMs] has passed since the previous write completed. */
     fun gapOpen(nowMs: Long): Boolean {
@@ -153,8 +164,9 @@ class TxPacer(private val gapMs: Long = TxPacing.TX_MIN_GAP_MS) {
      * Record that a frame write completed at [nowMs]; the next frame is gated from this instant.
      * [manifest] marks a resource manifest write, which arms the receiver's ACK quiet windows.
      */
-    fun wrote(nowMs: Long, manifest: Boolean) {
+    fun wrote(nowMs: Long, manifest: Boolean, relay: Boolean = false) {
         lastWriteMs = nowMs
+        lastWasRelay = relay
         if (!manifest) return
         // Drop manifests whose windows have already closed, then remember this one.
         manifestsMs.removeAll { (nowMs - it).coerceAtLeast(0L) >= TxPacing.MANIFEST_MEMORY_MS }
@@ -182,6 +194,18 @@ fun isManifestFrame(bytes: ByteArray): Boolean {
  * PRIORITY, or a sealed Data frame whose payload flags say ACK. ACKs are small, direct and
  * time-critical: the writer lets them past the manifest quiet windows (never past the gap).
  */
+/**
+ * A relay copy of another node's frame: managed flooding decrements the TTL, and a node never
+ * originates a frame with a TTL below the defaults (5, or 8 for announces), so a lower TTL marks
+ * a relay copy. Scheduling only; no wire-format meaning.
+ */
+fun isRelayFrame(bytes: ByteArray): Boolean {
+    if (bytes.size < 2) return false
+    val type = bytes[0].toInt() and 0x1F
+    val ttl = (bytes[1].toInt() shr 4) and 0x0F
+    return if (type == OmpHeader.TYPE_ANNOUNCE) ttl < OmpHeader.ANNOUNCE_TTL else ttl < OmpHeader.DEFAULT_TTL
+}
+
 fun isAckFrame(bytes: ByteArray): Boolean {
     if (bytes.size <= 1) return false
     if ((bytes[0].toInt() and 0x1F) == OmpHeader.TYPE_ACK) return true

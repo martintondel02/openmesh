@@ -71,7 +71,9 @@ class PacedFrameWriterTest {
     private fun frame(type: Int, flags: Int = OmpHeader.FLAG_ENCRYPTED, payloadFlags: Int = 0, mark: Int = 0): ByteArray =
         ByteArray(198).also { bytes ->
             bytes[0] = ((1 shl 5) or type).toByte()
-            bytes[1] = flags.toByte()
+            // Originated frames carry the default TTL (8 for announces): a lower one marks a relay copy.
+            val ttl = if (type == OmpHeader.TYPE_ANNOUNCE) OmpHeader.ANNOUNCE_TTL else OmpHeader.DEFAULT_TTL
+            bytes[1] = ((ttl shl 4) or flags).toByte()
             bytes[OmpHeader.HEADER_LEN] = payloadFlags.toByte()
             bytes[MARK] = mark.toByte()
         }
@@ -325,5 +327,34 @@ class PacedFrameWriterTest {
         assertEquals(1, logged("radio tx queue full: dropped oldest ACK frame size=198 pending=2"))
         advanceUntilIdle()
         assertEquals(listOf(2, 3), sink.marks())
+    }
+    /**
+     * Relay copies of a received burst are released together; the second and third follow the
+     * first without the gap (the gap is for frames that make a receiver answer), while a frame the
+     * node originates itself still waits for the gap after the run.
+     */
+    @Test
+    fun relay_copies_go_out_back_to_back() = runTest {
+        val sink = FakeSink { now() }
+        val writer = startWriter(sink)
+        fun relay(mark: Int): ByteArray = frame(OmpHeader.TYPE_RESOURCE, mark = mark).also {
+            it[1] = ((4 shl 4) or OmpHeader.FLAG_ENCRYPTED).toByte()
+        }
+        writer.submit(frame(OmpHeader.TYPE_ANNOUNCE, flags = 0, mark = 9))
+        advanceUntilIdle()
+        writer.submit(relay(1))
+        writer.submit(relay(2))
+        writer.submit(relay(3))
+        writer.submit(text(4))
+        advanceUntilIdle()
+        assertEquals(listOf(0L, TxPacing.TX_MIN_GAP_MS), sink.times().take(2))
+        val relayTimes = sink.times().drop(1).take(3)
+        assertTrue("relay copies back-to-back: ${relayTimes}", relayTimes.zipWithNext().all { (a, b) -> b - a < TxPacing.TX_MIN_GAP_MS })
+        assertEquals(
+            "the originated frame waits for the gap after the run",
+            relayTimes.last() + TxPacing.TX_MIN_GAP_MS,
+            sink.times().last(),
+        )
+        assertEquals(listOf(9, 1, 2, 3, 4), sink.marks())
     }
 }

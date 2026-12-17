@@ -239,4 +239,36 @@ class TxPacerTest {
         assertFalse(isAckFrame(ByteArray(0)))
         assertFalse(isAckFrame(ByteArray(1)))
     }
+    @Test
+    fun relay_frame_peeks_the_ttl_below_the_origin_defaults() {
+        // Originated frames carry TTL 5 (announces 8); a relay copy one less.
+        fun frame(type: Int, ttl: Int): ByteArray = ByteArray(40).also {
+            it[0] = type.toByte()
+            it[1] = ((ttl shl 4) or OmpHeader.FLAG_ENCRYPTED).toByte()
+        }
+        assertFalse(isRelayFrame(frame(OmpHeader.TYPE_RESOURCE, 5)))
+        assertTrue(isRelayFrame(frame(OmpHeader.TYPE_RESOURCE, 4)))
+        assertFalse(isRelayFrame(frame(OmpHeader.TYPE_ANNOUNCE, 8)))
+        assertTrue(isRelayFrame(frame(OmpHeader.TYPE_ANNOUNCE, 7)))
+        assertFalse(isRelayFrame(ByteArray(1)))
+    }
+
+    @Test
+    fun relay_run_continues_without_the_gap_but_not_the_windows() {
+        val pacer = TxPacer()
+        pacer.wrote(1_000, manifest = false, relay = false)
+        assertFalse("the first relay copy waits like any frame", pacer.continuesRelayRun())
+        pacer.wrote(4_000, manifest = false, relay = true)
+        assertTrue(pacer.continuesRelayRun())
+        pacer.wrote(4_100, manifest = false, relay = false)
+        assertFalse("the run ended with a non-relay write", pacer.continuesRelayRun())
+        val windows = TxPacer()
+        windows.wrote(1_000, manifest = true, relay = true)
+        windows.wrote(6_100, manifest = false, relay = true)
+        assertTrue(windows.continuesRelayRun())
+        assertTrue(windows.inManifestAckWindow(6_200))
+        assertFalse(windows.inManifestAckWindow(8_000))
+        windows.reset()
+        assertFalse(windows.continuesRelayRun())
+    }
 }

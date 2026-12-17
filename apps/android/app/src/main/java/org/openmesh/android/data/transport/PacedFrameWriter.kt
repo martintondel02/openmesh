@@ -25,6 +25,7 @@ import org.openmesh.android.util.MeshLog
  *  - While the link is not usable frames are dropped with a warning, never queued: stale frames are
  *    useless after a BLE reconnect and the engine's retry logic regenerates them. Frames that were
  *    still pending when the link went down are dropped the same way.
+ *  - Relay copies ([isRelayFrame]) released together go out back-to-back instead of one gap apart.
  *  - [restart] on a READY handshake gives a fresh pacer: the first frame after (re)connect is
  *    immediate (the app announces ~1 s after connect and must not be delayed).
  *  - The pending queue is bounded ([MAX_PENDING_FRAMES]); on overflow the oldest non-ACK frame is
@@ -53,7 +54,14 @@ class PacedFrameWriter(
         suspend fun send(frame: ByteArray)
     }
 
-    private class Pending(val frame: ByteArray, val peer: String?, val ack: Boolean, val manifest: Boolean) {
+    private class Pending(
+        val frame: ByteArray,
+        val peer: String?,
+        val ack: Boolean,
+        val manifest: Boolean,
+        /** A relay copy of another node's frame ([isRelayFrame]). */
+        val relay: Boolean,
+    ) {
         val size: Int get() = frame.size
     }
 
@@ -87,7 +95,7 @@ class PacedFrameWriter(
             MeshLog.w("radio tx dropped (${sink.dropReason()}) frame=${frame.size}")
             return false
         }
-        val entry = Pending(frame, peer, isAckFrame(frame), isManifestFrame(frame))
+        val entry = Pending(frame, peer, isAckFrame(frame), isManifestFrame(frame), isRelayFrame(frame))
         synchronized(lock) { enqueueBounded(entry) }
         wake.trySend(Unit)
         return true
@@ -165,8 +173,14 @@ class PacedFrameWriter(
             return Turn(null, WAIT_FOR_SUBMIT)
         }
         val now = nowMs()
+        // A relay copy continues a run of relay copies without waiting for the gap: the engine
+        // releases a burst's held copies together into the sender's quiet gap, and spacing them
+        // one gap apart lets them drift onto the sender's next frames. The quiet windows still hold.
         val next: Pending? = pending.firstOrNull { it.ack && pacer.gapOpen(now) }
-            ?: pending.firstOrNull { !it.ack }?.takeIf { pacer.ready(now) }
+            ?: pending.firstOrNull { !it.ack }?.takeIf {
+                (pacer.gapOpen(now) || (it.relay && pacer.continuesRelayRun())) &&
+                    !pacer.inManifestAckWindow(now)
+            }
         if (next != null) {
             pending.remove(next)
             lastHoldLogKey = null
@@ -216,7 +230,7 @@ class PacedFrameWriter(
         // Write time = the instant the send returned (also after a failure: the radio may have
         // received part of it and the engine already consumed the sequence number).
         val doneMs = nowMs()
-        pacer.wrote(doneMs, entry.manifest)
+        pacer.wrote(doneMs, entry.manifest, entry.relay)
         if (failure != null) MeshLog.w("radio tx failed: ${failure.message}", failure)
         onWritten()
     }
