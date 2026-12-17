@@ -130,7 +130,6 @@ bool Engine::begin(const Identity& identity, const EngineConfig& config, RngFn r
     store_slot_valid_ = false;
     companion_active_until_ms_ = 0;
     resource_active_until_ms_ = 0;
-    relay_hold_armed_ms_ = 0;
     relay_hold_until_ms_ = 0;
     companion_link_active_ = false;
     wall_valid_ = false;
@@ -663,7 +662,6 @@ void Engine::deliverChannel(const Frame& frame, Link link, int16_t rssi, int16_t
 void Engine::armRelayHold(const NodeId& src, uint32_t now_ms) {
     if (src == identity_.nodeId()) return;
     relay_hold_src_ = src;
-    relay_hold_armed_ms_ = now_ms;
     relay_hold_until_ms_ = now_ms + kRelayHoldMs;
 }
 
@@ -671,15 +669,6 @@ bool Engine::relayHoldActive(const NodeId& src, uint32_t now_ms, uint32_t* not_b
     if (relay_hold_until_ms_ == 0 || !(relay_hold_src_ == src) ||
         static_cast<int32_t>(now_ms - relay_hold_until_ms_) >= 0) {
         return false;
-    }
-    // Every held frame extends the hold by kRelayHoldMs, but never past the bound since the
-    // sender's manifest: a burst still arriving stays covered, a non-stop sender does not keep
-    // its relays held for longer than kRelayHoldMaxMs.
-    const uint32_t bound = relay_hold_armed_ms_ + kRelayHoldMaxMs;
-    uint32_t extended = now_ms + kRelayHoldMs;
-    if (static_cast<int32_t>(extended - bound) > 0) extended = bound;
-    if (static_cast<int32_t>(extended - relay_hold_until_ms_) > 0) {
-        relay_hold_until_ms_ = extended;
     }
     *not_before_ms = relay_hold_until_ms_;
     return true;

@@ -251,16 +251,15 @@ public:
     // Relay hold (F15/F20). A sealed resource manifest marks the start of a sender's burst: its
     // manifest and first chunk batch follow each other back-to-back on air, and a relay copy
     // transmitted at once goes out over the sender's next chunks (the receiver then misses them).
-    // For kRelayHoldMs after the sender's last frame, relay copies of its frames are queued with a
-    // release time instead (see `relayHoldActive`), and a companion-attached node defers them like
+    // For kRelayHoldMs after that manifest, relay copies of its frames are queued with a release
+    // time instead (see `relayHoldActive`), and a companion-attached node defers them like
     // chunk copies (the companion core relays). Announces, short texts and priority frames relay
     // at once. Wrap-safe in 32-bit millis().
-    // Longer than a paced sender's next frame (2.7 s gap + ~0.6 s of airtime after the manifest
-    // reaches us): a shorter hold released on the loop let the relay copy go out on top of the
-    // sender's first chunk (2026-12-17 two-board soak).
+    // A fixed delay from the manifest: long enough that the sender's first paced chunk (2.7-3.3 s
+    // after the manifest) and second one (6.8-7.4 s, held out of the receiver-ACK windows) are not
+    // transmitted over, and not sliding with later frames, which released the copy on top of the
+    // second chunk (2026-12-17 two-board runs). A sender's back-to-back batch is under 2.5 s of air.
     static constexpr uint32_t kRelayHoldMs = 3500;
-    // Upper bound of one sender's hold since its last manifest, however long its burst continues.
-    static constexpr uint32_t kRelayHoldMaxMs = 8000;
     // Whether an outbox entry may be transmitted now (held relay copies are not due before
     // `not_before_ms`).
     static bool relayCopyDue(const OutFrame& out, uint32_t now_ms);
@@ -370,8 +369,7 @@ private:
     // Starts or restarts the relay hold for `src` (a sealed resource manifest was received).
     void armRelayHold(const NodeId& src, uint32_t now_ms);
     // While `src`'s relay hold is active, returns true and sets `not_before_ms` to the earliest
-    // time the relay copy may be transmitted; each held frame extends the hold, bounded by
-    // kRelayHoldMaxMs since the manifest.
+    // time the relay copy may be transmitted (kRelayHoldMs after the sender's manifest).
     bool relayHoldActive(const NodeId& src, uint32_t now_ms, uint32_t* not_before_ms);
     bool companionActive(uint64_t now_ms) const { return now_ms < companion_active_until_ms_; }
     bool resourceActive(uint64_t now_ms) const { return now_ms < resource_active_until_ms_; }
@@ -417,7 +415,6 @@ private:
     uint64_t companion_active_until_ms_ = 0;
     uint64_t resource_active_until_ms_ = 0;
     // Relay hold (see `armRelayHold`): 0 = no hold; millis()-based, wrap-safe.
-    uint32_t relay_hold_armed_ms_ = 0;
     uint32_t relay_hold_until_ms_ = 0;
     NodeId relay_hold_src_{};  // sender whose burst is being received
     bool companion_link_active_ = false;

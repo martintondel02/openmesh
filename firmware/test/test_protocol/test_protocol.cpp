@@ -1937,11 +1937,11 @@ void test_engine_relay_hold_queues_burst_copies() {
     TEST_ASSERT_TRUE(Engine::relayCopyDue(held, 2100 + Engine::kRelayHoldMs));
     TEST_ASSERT_TRUE(Engine::relayCopyDue(OutFrame{}, 0));
 
-    // The next frames of the burst are held too, and each extends the hold.
+    // The next frames of the burst are held too, to the same fixed release time.
     Frame chunk = sealedManifestFrom(*sender, 101, FrameType::Resource, 0);
     relay->engine->onFrame(chunk, Link::Lora, -70, 4, 2600);
     TEST_ASSERT_EQUAL_UINT32(2, (unsigned)relay->engine->outbox().size());
-    TEST_ASSERT_EQUAL_UINT32(2600 + Engine::kRelayHoldMs,
+    TEST_ASSERT_EQUAL_UINT32(2100 + Engine::kRelayHoldMs,
                              relay->engine->outbox().at(1).not_before_ms);
     TEST_ASSERT_EQUAL_UINT32(2, relay->engine->stats().relay_held);
 
@@ -1960,32 +1960,21 @@ void test_engine_relay_hold_queues_burst_copies() {
 
     // The hold never grows past its bound since the manifest: a frame arriving inside the
     // bound is held to the bound, one arriving after it relays at once.
-    // The hold never grows past its bound since the manifest: a burst still arriving at the
-    // bound is held to the bound, and a frame arriving after it relays at once.
+    // The hold is a fixed delay from the manifest (received at 2100): a frame arriving inside it
+    // waits for that same release time, and one arriving after it relays at once.
     relay->engine->outbox().clear();
-    const uint32_t bound = 2100 + Engine::kRelayHoldMaxMs;
-    uint32_t seq = 103;
-    for (uint32_t at = 3900; at < bound - 100; at += 1900, ++seq) {
-        relay->engine->onFrame(sealedManifestFrom(*sender, seq, FrameType::Resource, 0), Link::Lora,
-                               -70, 4, at);
-    }
-    relay->engine->onFrame(sealedManifestFrom(*sender, seq, FrameType::Resource, 0), Link::Lora,
-                           -70, 4, bound - 100);
-    // Each copy carries the release time that applied when it arrived; the last one is held to
-    // the bound, and the earlier ones would have been released before it.
-    TEST_ASSERT_EQUAL_UINT32(3900 + Engine::kRelayHoldMs, relay->engine->outbox().at(0).not_before_ms);
-    TEST_ASSERT_EQUAL_UINT32(bound,
-                             relay->engine->outbox().at(relay->engine->outbox().size() - 1)
-                                 .not_before_ms);
+    relay->engine->onFrame(sealedManifestFrom(*sender, 103, FrameType::Resource, 0), Link::Lora,
+                           -70, 4, 2100 + Engine::kRelayHoldMs - 100);
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned)relay->engine->outbox().size());
+    TEST_ASSERT_EQUAL_UINT32(2100 + Engine::kRelayHoldMs,
+                             relay->engine->outbox().at(0).not_before_ms);
     relay->engine->outbox().clear();
-    relay->engine->onFrame(sealedManifestFrom(*sender, seq + 1, FrameType::Resource, 0), Link::Lora,
-                           -70, 4, bound + 1);
+    relay->engine->onFrame(sealedManifestFrom(*sender, 104, FrameType::Resource, 0), Link::Lora,
+                           -70, 4, 2100 + Engine::kRelayHoldMs);
     TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(0).not_before_ms);
     TEST_ASSERT_EQUAL_UINT32(0, relay->engine->stats().budget_drops);
-    // manifest + chunk + three loop frames + the frame held to the bound.
-    TEST_ASSERT_EQUAL_UINT32(7, relay->engine->stats().relay_held);
-    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(0).not_before_ms);
-    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->stats().relay_deferred);
+    // manifest + chunk + the frame held to the fixed release time.
+    TEST_ASSERT_EQUAL_UINT32(3, relay->engine->stats().relay_held);
 }
 
 // With a companion core attached, the manifest copy is deferred like chunk copies (the

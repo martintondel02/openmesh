@@ -610,9 +610,9 @@ on receive frame F on link L:
   its first chunk batch to the radio together (§10), so they follow each other back-to-back on
   the half-duplex channel. A relay that rebroadcast the manifest at once transmitted over the
   sender's next chunks and then missed them (measured on the RAK4631/T1000-E bench, 2026-12-17).
-  While a node is receiving one sender's resource burst it therefore holds that sender's relay
-  copies for `RELAY_HOLD_MS` after the sender's latest frame, bounded to `RELAY_HOLD_MAX_MS` since
-  the manifest, and then transmits them unchanged and in order; a node whose companion app relays
+  When a node receives a sealed resource manifest it therefore holds that sender's relay copies
+  for `RELAY_HOLD_MS` from that manifest — a fixed delay that clears a paced sender's next frames
+  and a back-to-back batch alike — and then transmits them unchanged and in order; a node whose companion app relays
   on its behalf (§13) MAY defer those copies to the app instead. `PRIORITY` frames (ACKs), announces
   and short texts are never held. The frames themselves, their TTL and dedup are unchanged.
 
@@ -632,8 +632,7 @@ on receive frame F on link L:
 | `RESOURCE_RTO_MS` | 3 000 | ×2 backoff |
 | `MAX_RESOURCE_RETRIES` | 32 | 6 when a companion radio is attached (bounded retry budget) |
 | `RESOURCE_KEEP_MS` | 600 000 | after completion |
-| `RELAY_HOLD_MS` | 3 500 | relay copies of a resource burst wait this long after the sender's latest frame — longer than a paced sender's next frame (§11) |
-| `RELAY_HOLD_MAX_MS` | 8 000 | upper bound of one burst's relay hold since its manifest (§11) |
+| `RELAY_HOLD_MS` | 3 500 | relay copies of a sender's frames wait this long after its resource manifest: past a paced sender's first chunk, before its second (§11) |
 | `PENDING_CHANNEL_TEXT_TTL_MS` | 30 000 | a short channel text may be kept this long for its sender's identity (§7.3) |
 | `STORE_OFFER_INTERVAL_MS` | 300 000 | per peer |
 | `STORE_TTL_MS` | 259 200 000 | 72 h |
