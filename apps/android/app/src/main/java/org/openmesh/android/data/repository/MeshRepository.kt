@@ -2298,6 +2298,8 @@ class MeshRepository(
                     val address = link.deviceAddress
                     if (address != null) {
                         MeshLog.i("radio remembered: address=$address reason=handshake_complete")
+                        // The connect path reads the snapshot, so keep it current here too.
+                        latestPrefs = latestPrefs.copy(lastRadioAddress = address, lastRadioName = link.deviceName)
                         scope.launch { prefs.setRememberedRadio(address, link.deviceName) }
                     }
                 }
