@@ -37,6 +37,10 @@ pub struct TransportFrame {
     /// Peer this frame arrived from: point-to-point transports must not echo it back
     /// (backbone mode delivers to every peer except the origin).
     pub exclude: Option<openmesh_core::NodeId>,
+    /// A relay copy of another node's frame. The serial pacer lets a relay copy follow the
+    /// previous relay copy without the TX gap: the engine releases a burst's held copies together
+    /// into the sender's quiet gap, and the gap exists for frames that make a receiver answer.
+    pub relay: bool,
 }
 
 /// Inbound data handed from a transport to the protocol engine.

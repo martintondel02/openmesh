@@ -167,6 +167,7 @@ mod tests {
         assert!(handle.label.starts_with("UDP LAN"));
         // A frame with a different preferred link is dropped by this transport, not queued.
         handle.send(&TransportFrame {
+            relay: false,
             bytes: frame_bytes(NodeId::new([1; 8]), NodeId::new([2; 8]), 1),
             mode: openmesh_core::SendMode::Flood,
             link: Some(99),

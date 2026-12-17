@@ -694,6 +694,7 @@ impl CoreRuntime {
                 exclude
             };
             let frame = TransportFrame {
+                relay: outbound.frame.src != self.node(),
                 bytes,
                 mode: outbound.mode,
                 link: outbound.link,

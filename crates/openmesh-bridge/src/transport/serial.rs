@@ -632,6 +632,9 @@ fn is_manifest_frame(bytes: &[u8]) -> bool {
 struct TxPacer {
     gap: Duration,
     last_write: Option<Instant>,
+    /// Whether the last written frame was a relay copy: the next relay copy then continues the
+    /// run without waiting for the gap (see [`TxPacer::ready_for`]).
+    last_was_relay: bool,
     /// Manifest write times (oldest first). Each anchors a receiver window-ACK quiet window.
     manifests: Vec<Instant>,
 }
@@ -641,6 +644,7 @@ impl TxPacer {
         Self {
             gap,
             last_write: None,
+            last_was_relay: false,
             manifests: Vec::new(),
         }
     }
@@ -650,15 +654,20 @@ impl TxPacer {
     /// session (or an idle link whose previous write is older than `gap`) is ready; immediately
     /// after a write it is not.
     fn ready(&self, now: Instant) -> bool {
-        self.last_write
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.gap)
+        self.ready_for(now, false)
+    }
+    /// [`Self::ready`] for a frame that may be a relay copy. The gap exists for frames that make
+    /// a receiver answer (it leaves the reply/ACK burst room); relay copies released together
+    /// after a sender's burst (the engine's relay hold) go out back-to-back instead, so they
+    /// cannot drift onto the sender's next frames one gap at a time. The quiet windows still
+    /// apply to them.
+    fn ready_for(&self, now: Instant, relay: bool) -> bool {
+        (relay && self.last_was_relay
+            || self
+                .last_write
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.gap))
             && !self.in_manifest_ack_window(now)
     }
-
-    /// True when `now` falls inside a receiver post-manifest window-ACK quiet window: the phone
-    /// sends its delayed window ACK ~5 s after a manifest reaches it (and repeats it 5 s later
-    /// while chunks remain unacknowledged), and each ACK's transmission owns the air for
-    /// 0.40–0.57 s, so a frame written now would collide with it.
     fn in_manifest_ack_window(&self, now: Instant) -> bool {
         self.manifests.iter().any(|written| {
             let since = now.saturating_duration_since(*written);
@@ -669,9 +678,12 @@ impl TxPacer {
     }
 
     /// Record that a frame write completed at `now`; gates the next frame from this instant.
-    /// `manifest` marks a resource manifest, which arms the receiver's ACK quiet windows.
     fn wrote(&mut self, now: Instant, manifest: bool) {
+        self.wrote_frame(now, manifest, false);
+    }
+    fn wrote_frame(&mut self, now: Instant, manifest: bool, relay: bool) {
         self.last_write = Some(now);
+        self.last_was_relay = relay;
         if manifest {
             // Drop manifests whose windows have already closed, then remember this one. More than
             // a couple of manifests inside one 11.9 s span is not expected; the cap only bounds
@@ -890,7 +902,10 @@ impl SerialWorker {
                         break;
                     }
                 }
-                if !pacer.ready(Instant::now()) {
+                let Some(frame) = pending.as_ref() else {
+                    break;
+                };
+                if !pacer.ready_for(Instant::now(), frame.relay) {
                     break;
                 }
                 let Some(frame) = pending.take() else {
@@ -925,7 +940,7 @@ impl SerialWorker {
                         // burst starts when the frame finishes on air. A manifest also arms the
                         // receiver's delayed window-ACK quiet window (see
                         // [`MANIFEST_ACK_HOLD_START`]), which holds the next chunk batch's frames.
-                        pacer.wrote(Instant::now(), manifest);
+                        pacer.wrote_frame(Instant::now(), manifest, frame.relay);
                     }
                     Err(err) => tracing::warn!(error = %err, "failed to encode companion Tx"),
                 }
@@ -1535,6 +1550,35 @@ mod tests {
     /// The manifest peek: only a sealed `Data` frame with `PAYLOAD_IS_MANIFEST` is a manifest;
     /// chunks (`Resource`), ACKs, plaintext frames and short buffers are not.
     #[test]
+    fn relay_copies_continue_a_relay_run_without_waiting_for_the_gap() {
+        let t0 = Instant::now();
+        let mut pacer = TxPacer::new(TX_MIN_GAP);
+        // The first relay copy waits like any frame once the gap has closed.
+        pacer.wrote_frame(t0, false, false);
+        assert!(!pacer.ready_for(t0 + Duration::from_millis(1_000), true));
+        assert!(pacer.ready_for(t0 + TX_MIN_GAP, true));
+        // A relay copy that follows a relay copy goes out at once: the engine releases a
+        // burst's held copies together and they must not drift onto the sender's next frames.
+        pacer.wrote_frame(t0 + TX_MIN_GAP, false, true);
+        assert!(pacer.ready_for(t0 + TX_MIN_GAP + Duration::from_millis(1), true));
+        assert!(
+            !pacer.ready(t0 + TX_MIN_GAP + Duration::from_millis(1)),
+            "a non-relay frame still waits"
+        );
+        pacer.wrote_frame(t0 + TX_MIN_GAP + Duration::from_millis(1), false, false);
+        assert!(
+            !pacer.ready_for(t0 + TX_MIN_GAP + Duration::from_millis(2), true),
+            "the run ended"
+        );
+        // The manifest quiet windows still hold relay copies.
+        let mut windows = TxPacer::new(TX_MIN_GAP);
+        windows.wrote_frame(t0, true, true);
+        windows.wrote_frame(t0 + Duration::from_millis(5_100), false, true);
+        assert!(!windows.ready_for(t0 + Duration::from_millis(5_200), true));
+        assert!(windows.ready_for(t0 + MANIFEST_ACK_HOLD_END, true));
+    }
+
+    #[test]
     fn is_manifest_frame_peeks_at_the_sealed_body_flags() {
         let mut manifest = vec![0u8; 198];
         manifest[0] = (1 << 5) | openmesh_core::wire::FrameType::Data as u8;
@@ -1735,6 +1779,7 @@ mod tests {
 
         let frame = vec![0x42u8; 40];
         handle.send(&TransportFrame {
+            relay: false,
             bytes: frame.clone(),
             mode: openmesh_core::SendMode::Flood,
             link: None,
@@ -1835,6 +1880,7 @@ mod tests {
         let queued_at = Instant::now();
         for bytes in &frames {
             handle.send(&TransportFrame {
+                relay: false,
                 bytes: bytes.clone(),
                 mode: openmesh_core::SendMode::Flood,
                 link: None,
@@ -1950,6 +1996,7 @@ mod tests {
         let queued_at = Instant::now();
         for bytes in &frames {
             handle.send(&TransportFrame {
+                relay: false,
                 bytes: bytes.clone(),
                 mode: openmesh_core::SendMode::Flood,
                 link: None,
@@ -2069,6 +2116,7 @@ mod tests {
         let queued_at = Instant::now();
         for bytes in [&manifest, &chunk0, &chunk1] {
             handle.send(&TransportFrame {
+                relay: false,
                 bytes: bytes.clone(),
                 mode: openmesh_core::SendMode::Flood,
                 link: None,
@@ -2115,6 +2163,7 @@ mod tests {
         chunk2[HEADER_LEN] = 0;
         let sent_at = Instant::now();
         handle.send(&TransportFrame {
+            relay: false,
             bytes: chunk2.clone(),
             mode: openmesh_core::SendMode::Flood,
             link: None,
@@ -2256,6 +2305,7 @@ mod tests {
         // "transmit" (not read) for longer than the write timeout + retry delay.
         for _ in 0..OUTBOUND_QUEUE {
             handle.send(&TransportFrame {
+                relay: false,
                 bytes: vec![0x5A; MTU],
                 mode: openmesh_core::SendMode::Flood,
                 link: None,

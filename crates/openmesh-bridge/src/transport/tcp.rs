@@ -187,6 +187,7 @@ mod tests {
 
     fn frame(bytes: Vec<u8>) -> TransportFrame {
         TransportFrame {
+            relay: false,
             bytes,
             mode: SendMode::Flood,
             link: Some(TEST_LINK),
