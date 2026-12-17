@@ -38,6 +38,14 @@ different port. Start it, check the terminal, and look at the logs (§6).
 * CLI: `openmesh-cli stats` shows radio state, airtime and queue; `openmesh-cli airtime` estimates
   a frame on your profile.
 * Demo/sim users: `--demo` and `--sim` have no physical radio; "no radio" is expected there.
+* On the phone, the Radio screen shows a **Radio problem** card while the radio reports an error
+  (for example when its radio chip stops answering after interference). Messages may pause until
+  it recovers. The firmware restarts the chip on its own and the card clears when the radio is
+  back; if the card stays, switch the radio off and on, then reconnect.
+* The phone app reconnects to the radio it last completed a handshake with, even if another
+  OpenMesh radio nearby has a stronger signal (a repeater next to your own radio used to win
+  that way). To move the phone to a different radio, switch the remembered radio off and scan
+  again.
 
 ### 3. Nodes visible?
 
