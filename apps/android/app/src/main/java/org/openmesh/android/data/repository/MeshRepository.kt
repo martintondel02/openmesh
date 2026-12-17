@@ -1,6 +1,7 @@
 package org.openmesh.android.data.repository
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
@@ -94,6 +95,7 @@ import org.openmesh.android.data.transport.CompanionTransport
 import org.openmesh.android.data.transport.FramedCompanionClient
 import org.openmesh.android.data.transport.LinkError
 import org.openmesh.android.data.transport.LinkProgress
+import org.openmesh.android.data.transport.PacedFrameWriter
 import org.openmesh.android.data.transport.RadioErrorHints
 import org.openmesh.android.data.transport.RadioHealth
 import org.openmesh.android.data.transport.RadioHealthPolicy
@@ -433,8 +435,8 @@ class MeshRepository(
     /** True once DataStore/Room state has been loaded (MainActivity waits for this). */
     val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
 
-    private var transport: CompanionTransport? = null
-    private var companion: FramedCompanionClient? = null
+    @Volatile private var transport: CompanionTransport? = null
+    @Volatile private var companion: FramedCompanionClient? = null
     private var companionKind = CompanionKind.NONE
     private var companionJob: Job? = null
     private var companionAttempt = 0
@@ -442,6 +444,37 @@ class MeshRepository(
     @Volatile private var userDisconnect = false
     @Volatile private var latestPrefs = org.openmesh.android.data.prefs.LocalPrefs()
 
+    /**
+     * Hands the engine's outbound frames to the companion radio one at a time under the bridge's
+     * TX pacing rules ([TxPacer]): ≥ 2.7 s between writes, manifest quiet windows, ACKs first.
+     * Frames are never queued across a link loss; [PacedFrameWriter.restart] gives a fresh pacer on
+     * every READY handshake.
+     */
+    private val pacedWriter = PacedFrameWriter(
+        sink = object : PacedFrameWriter.Sink {
+            /** The client to hand a frame to right now; null when the link is not usable. */
+            private fun target(): FramedCompanionClient? {
+                val client = companion ?: return null
+                // Transport link down (BLE dropped, cable pulled) → the radio cannot take frames.
+                if (!client.session.value.connected) return null
+                return client
+            }
+            override fun isUsable(): Boolean = target() != null
+            override fun dropReason(): String = if (companion == null) "no companion" else "link down"
+            override suspend fun send(frame: ByteArray) {
+                val client = target() ?: throw IllegalStateException("radio link is not usable")
+                client.sendFrame(frame)
+            }
+        },
+        // Monotonic clock: pacing must not jump when the wall clock is adjusted.
+        nowMs = { SystemClock.elapsedRealtime() },
+        onWritten = {
+            // Every originated frame consumes a sequence number; keep the cheap floor fresh
+            // (throttled to ~1/s) and the full state on its slower periodic schedule.
+            persistSequenceFloor()
+            persistEngineState()
+        },
+    )
     /** Wall-clock of the last resource frame/ACK activity (inbound or outbound), for TX safety. */
     @Volatile private var lastResourceActivityMs: Long = 0L
 
@@ -725,20 +758,12 @@ class MeshRepository(
         _selfIdentity.value = engine.publicIdentityB64()
         _engineStatus.value = engine.status.value
         engineJobs += scope.launch { engine.events.collect { handleCoreEvent(it) } }
+        pacedWriter.start(scope)
         engineJobs += scope.launch {
             engine.outbound.collect { out ->
-                val c = companion
-                if (c == null) {
-                    MeshLog.w("radio tx dropped (no companion) frame=${out.frame.size}")
-                    return@collect
-                }
-                MeshLog.i("radio tx frame size=${out.frame.size} peer=${out.directPeerHex ?: "broadcast"}")
-                runCatching { c.sendFrame(out.frame) }
-                    .onFailure { MeshLog.w("radio tx failed: ${it.message}", it) }
-                // Every originated frame consumes a sequence number; keep the cheap floor fresh
-                // (throttled to ~1/s) and the full state on its slower periodic schedule.
-                persistSequenceFloor()
-                persistEngineState()
+                // Paced write (≥ 2.7 s between frames, manifest quiet windows, ACKs first); frames
+                // that arrive while the link is unusable are dropped inside, never queued.
+                pacedWriter.submit(out.frame, out.directPeerHex)
             }
         }
         engineJobs += scope.launch { engine.status.collect { _engineStatus.value = it } }
@@ -2243,6 +2268,9 @@ class MeshRepository(
                         deviceName = it.deviceName ?: "OpenMesh radio",
                     )
                 }
+                // Fresh pacing session: nothing queued from the previous link survives, and the
+                // first frame after the handshake (the announce ~1 s later) is written immediately.
+                pacedWriter.restart()
                 MeshLog.i(
                     "radio ready: fw=${hello?.firmwareVersion} node=${hello?.nodeIdHex} " +
                         "profile=${hello?.profile}/${hello?.region}",
