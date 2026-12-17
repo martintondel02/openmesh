@@ -106,6 +106,12 @@ struct Args {
     #[arg(long, value_name = "PORT")]
     serial: Option<String>,
 
+    /// Bench diagnostic: minimum gap in ms between OMP frames written to the --serial radio
+    /// (default 2700). 0 disables pacing so the radio gets a whole resource batch
+    /// back-to-back, like a companion app on an old build; never use it in production.
+    #[arg(long, value_name = "MS", requires = "serial")]
+    serial_tx_gap: Option<u64>,
+
     /// Directory of the built web client to serve at `/`.
     #[arg(long, global = true, value_name = "DIR")]
     serve_web: Option<PathBuf>,
@@ -383,6 +389,7 @@ fn base_options(args: &Args) -> BridgeOptions {
         udp_port,
         tcp_listen: args.tcp_listen,
         serial_port: args.serial.clone(),
+        serial_tx_min_gap_ms: args.serial_tx_gap,
         serve_web: args.serve_web.clone(),
         api_only: args.api_only,
         backbone_enabled: false,

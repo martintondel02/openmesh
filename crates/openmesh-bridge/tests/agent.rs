@@ -44,6 +44,7 @@ async fn start_bridge(dir: &Path) -> Bridge {
         udp_port: None,
         tcp_listen: None,
         serial_port: None,
+        serial_tx_min_gap_ms: None,
         serve_web: None,
         api_only: false,
         backbone_enabled: false,

@@ -85,6 +85,10 @@ pub struct BridgeOptions {
     pub tcp_listen: Option<SocketAddr>,
     /// Serial port path; only honoured when built with `--features real-serial`.
     pub serial_port: Option<String>,
+    /// Bench diagnostic override of the serial radio's OMP frame gap in milliseconds
+    /// (`transport::serial::TX_MIN_GAP` when `None`; `0` = unpaced, like an old companion
+    /// app build). Only honoured together with `serial_port`.
+    pub serial_tx_min_gap_ms: Option<u64>,
     /// Directory containing the built web client (served at `/`).
     pub serve_web: Option<PathBuf>,
     /// Diagnostics mode: serve the API without running the protocol engine.
@@ -123,6 +127,7 @@ impl Default for BridgeOptions {
             udp_port: None,
             tcp_listen: None,
             serial_port: None,
+            serial_tx_min_gap_ms: None,
             serve_web: None,
             api_only: false,
             backbone_enabled: false,
@@ -304,12 +309,17 @@ impl Bridge {
         if let Some(port) = options.serial_port.clone() {
             #[cfg(feature = "real-serial")]
             {
+                let tx_min_gap = options
+                    .serial_tx_min_gap_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(transport::serial::TX_MIN_GAP);
                 match transport::serial::spawn(
                     transport::serial::SerialConfig {
                         port,
                         baud: 115_200,
                         region: config.region.clone(),
                         profile: config.profile.clone(),
+                        tx_min_gap,
                     },
                     link_id,
                     inbound_tx.clone(),

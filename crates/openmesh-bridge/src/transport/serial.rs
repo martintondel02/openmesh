@@ -245,6 +245,11 @@ pub struct SerialConfig {
     pub region: String,
     /// LoRa profile configured for the bridge, compared against the radio's `HelloAck`.
     pub profile: String,
+    /// Minimum spacing between OMP frames written to the radio ([`TX_MIN_GAP`] in production).
+    /// The bridge CLI's `--serial-tx-gap` overrides it for bench diagnostics only: `0` makes the
+    /// bridge hand a whole resource batch to the radio back-to-back, the way a companion app on an
+    /// old build does, which reproduces the F15/F20 relay collision on a receiver under test.
+    pub tx_min_gap: Duration,
 }
 
 impl Default for SerialConfig {
@@ -254,6 +259,7 @@ impl Default for SerialConfig {
             baud: 115_200,
             region: "EU868".to_string(),
             profile: "MEDIUM_FAST".to_string(),
+            tx_min_gap: TX_MIN_GAP,
         }
     }
 }
@@ -897,6 +903,23 @@ impl SerialWorker {
                         // A write failure is radio backpressure, not link loss: drop the frame
                         // (OMP tolerates loss) and keep the session up.
                         let _ = self.write_frame(&mut *port, &bytes);
+                        // Header metadata only (no body), for the bench TX timeline: the matching
+                        // line for frames coming from the radio is "radio frame received".
+                        match openmesh_core::wire::Frame::decode(&frame.bytes) {
+                            Ok(decoded) => tracing::debug!(
+                                bytes = frame.bytes.len(),
+                                kind = ?decoded.typ,
+                                src = %decoded.src,
+                                dst = %decoded.dst,
+                                seq = decoded.seq,
+                                ttl = decoded.ttl,
+                                "radio frame written"
+                            ),
+                            Err(_) => tracing::debug!(
+                                bytes = frame.bytes.len(),
+                                "radio frame written (undecodable header)"
+                            ),
+                        }
                         // F15: gate the next frame from when this write *completed* — the radio
                         // may have blocked on its own transmission, and the receiver's relay+ACK
                         // burst starts when the frame finishes on air. A manifest also arms the
@@ -1065,13 +1088,14 @@ pub fn spawn(
     inbound: mpsc::Sender<Inbound>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<TransportHandle> {
-    spawn_with_tx_gap(config, link, inbound, shutdown, TX_MIN_GAP)
+    let tx_min_gap = config.tx_min_gap;
+    spawn_with_tx_gap(config, link, inbound, shutdown, tx_min_gap)
 }
 
-/// [`spawn`] with an explicit outbound frame gap.
+/// [`spawn`] with an explicit outbound frame gap, overriding `SerialConfig::tx_min_gap`.
 ///
-/// Production passes [`TX_MIN_GAP`]; the write-backpressure test passes zero so it can fill the
-/// PTY buffer quickly (it exercises the backpressure path, not the pacing gate).
+/// Production uses [`TX_MIN_GAP`] through `spawn`; the write-backpressure test passes zero so it
+/// can fill the PTY buffer quickly (it exercises the backpressure path, not the pacing gate).
 fn spawn_with_tx_gap(
     config: SerialConfig,
     link: LinkId,
@@ -1630,6 +1654,7 @@ mod tests {
             baud: 115_200,
             region: "EU868".to_string(),
             profile: "MEDIUM_FAST".to_string(),
+            tx_min_gap: TX_MIN_GAP,
         }
     }
 
