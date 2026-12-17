@@ -419,6 +419,8 @@ next patch version. Do not reuse `v1.0.0` for a different commit.
   owner-edited and deliberately historical.
 * `apps/web/src-tauri` has no checked-in `Cargo.lock`; its `Cargo.toml` and `tauri.conf.json` are
   checked.
+* The README "Install a release" code comment (`openmesh-bridge --version      # expect vX.Y.Z`) is
+  not a script surface; update it by hand with the bump (found at the v1.1.1 cut).
 * The SVG current-release pill has a fixed width; very long versions may need a layout tweak.
 * The checker performs no network, registry, signature or hardware checks.
 

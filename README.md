@@ -42,7 +42,7 @@ boards, repeaters that extend range and hold messages for people who are offline
 daemon, and web/desktop/Android clients with chat, channels, a live map, media, signed mesh pages and
 an AI-native control plane. Relays and backbones only ever see ciphertext and routing metadata.
 
-**What you get today (v1.1.0):**
+**What you get today (v1.1.1):**
 
 - 🔐 **Encrypted text and channels** over a 240-byte-frame protocol, with ACKs, retries,
   store-and-forward repeaters and byte-identical golden vectors between Rust and C++ firmware.
@@ -95,7 +95,7 @@ The full list with evidence is in [FEATURES.md](docs/FEATURES.md#what-openmesh-d
 > **Not there yet:** no external security audit · no cross-session forward secrecy · no dated
 > real-radio field report · no signed-release APK until the owner configures the Android keystore ·
 > OBB/2 is opt-in and off by default pending external review · OpenWeb mirroring is off by default
-> in v1.1.0 and gated on external review ·
+> and gated on external review ·
 > Android still lacks a bridge REST client, page image fetching, passive page serving and device
 > QA · no WASM apps, feeds, forms or declarative actions · no iOS app yet
 > ([planned for v1.2](docs/ROADMAP.md#v12--ios-client-swiftui--uniffi--ble) ·
@@ -134,7 +134,7 @@ pnpm --dir apps/web dev        # http://localhost:5173/?demo=1
 
 ```sh
 curl -fsSL https://github.com/martintondel02/openmesh/releases/latest/download/install.sh | sh
-openmesh-bridge --version      # expect v1.1.0
+openmesh-bridge --version      # expect v1.1.1
 ```
 
 Linux x86_64 and macOS Apple Silicon are supported by the installer; Windows uses the
@@ -162,7 +162,7 @@ normal gcc/clang machine. Rust 1.85+, Node 22+ and pnpm are required; Android ne
 
 ### Flash a radio
 
-The v1.1.0 release carries ready-to-flash images for the four reference boards — no build required. The
+The current release carries ready-to-flash images for the four reference boards — no build required. The
 full walkthrough (bootloader entry per board, browser vs CLI, first boot, recovery and integrity)
 is the **[flashing guide](docs/guides/flashing.md)**.
 
@@ -186,11 +186,11 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 
 ---
 
-## Feature status (v1.1.0)
+## Feature status (v1.1.1)
 
 | Area | Status | Where the detail lives |
 | --- | --- | --- |
-| **Install & flashing** | ✅ v1.1.0 — installer, four board images, browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
+| **Install & flashing** | ✅ v1.1.1 — installer, four board images (nRF52 images with the BLE-disconnect fix), browser + Linux CLI flashers | [Install](docs/INSTALL.md) · [Flashing](docs/guides/flashing.md) · [FEATURES §1](docs/FEATURES.md#1-install-and-flashing) |
 | **Messaging & channels** | ✅ direct + group messages, ACKs/retries, Public Mesh, invites, composite keys; ✅ v1.1.1: long texts and pages between phone and bridge verified on real hardware | [User guide §5](docs/guides/user-guide.md#5-messaging-and-channels) · [help](content/help/messaging.md) · [QA report](docs/research/hw-test-2026-12-16.md) |
 | **Media & tiny voice** | ✅ image tiers, Codec2 1.3/3.2 kbps + Opus, airtime preview, cancel/retry | [Media tiers](docs/design/media-tiers.md) · [FEATURES §3](docs/FEATURES.md#3-media-and-tiny-voice) |
 | **Position & map** | ✅ sharing, live node map, telemetry, offline basemap fallback | [Map help](content/help/map-and-position.md) · [FEATURES §4](docs/FEATURES.md#4-position-and-map) |
@@ -203,11 +203,11 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 | **Identity & backup** | ✅ OMBK1 export/restore; 🧪 format/crypto not externally reviewed | [Backup contract](docs/design/identity-backup.md) · [FEATURES §11](docs/FEATURES.md#11-identity-and-backup) |
 | **Security & regulatory** | ✅ encryption + legal maxima; 🧪 no audit, no forward secrecy; 🔒 field QA/review | [Security model](docs/architecture/ARCHITECTURE.md#6-security-model) · [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits) |
 
-**Verified at this tag:** 691 Rust tests · 626 web tests · 301 Android JVM test methods · 75 firmware host cases (4,463 assertions) · 20 help topics · 33 MCP tools · `check_docs`/`check_help`/`check_versions`/`check_openapi` green · CI, Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
+**Verified at this tag:** 713 Rust tests · 626 web tests · 335 Android JVM test methods · 82 firmware host cases (7,257 assertions) · 20 help topics · 33 MCP tools · `check_docs`/`check_help`/`check_versions`/`check_openapi` green · CI, Android, Firmware, CodeQL and Release workflows green. No protocol/wire change since v0.5.
 
 **Android (sideload):** install the debug APK from the release with
-`adb install openmesh-v1.1.0-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
-v1.1.0 added the Android mesh page pipeline (explicit flow-C fetch,
+`adb install openmesh-v1.1.1-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
+The app includes the mesh page pipeline (explicit flow-C fetch,
 on-device cache, Public Mesh catalog hints, Rust-core verification). v1.1.1 makes the app prefer
 the radio it last used over the strongest nearby signal, space the frames it hands to the radio,
 and show a persistent "Radio problem" card while the radio reports a fault. The app still
@@ -282,7 +282,7 @@ flowchart LR
 
 ## Security and privacy
 
-OpenMesh is **engineering-complete at v1.1.0 and has not been externally audited**. The protocol
+OpenMesh is **engineering-complete at v1.1.1 and has not been externally audited**. The protocol
 provides end-to-end encryption for messages and attachments and signature authentication for group
 messages, but v1 has **no cross-session forward secrecy and no traffic-analysis resistance**. Do not
 use it as your only lifeline. The full limitations are in [FEATURES §12](docs/FEATURES.md#12-security-privacy-and-regulatory-limits).

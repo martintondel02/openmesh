@@ -67,6 +67,21 @@ ALLOWLIST: list[tuple[str, re.Pattern[str], str]] = [
         "historical narrative",
     ),
     (
+        "README.md",
+        re.compile(r"^\*\*New in v\d+\.\d+\.\d+:\*\*"),
+        "release highlights history (the previous release's 'New in' paragraph)",
+    ),
+    (
+        "README.md",
+        re.compile(r"^> \*\*Update from v\d+\.\d+\.\d+:\*\*"),
+        "upgrade note naming the release whose images carried the defect",
+    ),
+    (
+        "README.md",
+        re.compile(r"^\| \*\*(OpenWeb pages|Android)\*\* \| .*\bin v\d+\.\d+\.\d+:"),
+        "feature-status row records the release that shipped each area",
+    ),
+    (
         "docs/assets/roadmap.svg",
         re.compile(r'<text x="(?!1410")\d+" y="210"[^>]*>v\d+\.\d+\.\d+</text>'),
         "historical milestone lane label (the latest lane at x=1410 is checked exactly)",

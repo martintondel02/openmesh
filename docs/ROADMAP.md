@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v1.1.0** · last updated **2026-12-17**
+**Status:** living document · current release **v1.1.1** · last updated **2026-12-17**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -58,7 +58,8 @@ hardening release: the fixes from the 2026-12-16/17 bench sessions ([report](res
 with no wire change — nRF52 boards no longer reset on a BLE disconnect or a bridge start, long
 texts and pages transfer correctly between a phone and a bridge in both directions, a new sender's
 first message is delivered, the firmware recovers a radio chip that stops answering, and the Android
-app keeps to its own radio and shows radio faults. It builds on **v1.1.0**, which completed the
+app keeps to its own radio and shows radio faults. It builds on top of the v1.1.0 release, which
+completed the
 OpenWeb arc on top of the **v1.0 engineering-complete** release (composite `(sender, msg_id)` keys
 end to end, opt-in OBB/2 behind a default-off flag, Android/firmware ADR-0017 data safety,
 passphrase-encrypted identity backup/restore, Vite 8, release automation) and the v0.8–v0.9 Pages
@@ -68,7 +69,7 @@ web/CLI-initiated flow-C pulls, message → `om://` links, the catalog MCP tool 
 a user-facing documentation overhaul: [FEATURES](FEATURES.md),
 [user guide](guides/user-guide.md), [flashing guide](guides/flashing.md),
 [field-QA plan](operations/field-qa.md) and
-[security-review packet](operations/security-review-packet.md). The tree carries **691 Rust tests**, **626 web tests**, **301 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change.
+[security-review packet](operations/security-review-packet.md). The tree carries **713 Rust tests**, **626 web tests**, **335 Android JVM test methods** and **82 firmware host cases (7,257 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change.
 **Hardware QA on the bench (2026-12-16/17, not a field report):** RAK4631 solar + Seeed T1000-E +
 one Android phone — short and long text both ways, OpenWeb page fetch, BLE disconnect/reconnect
 cycles, bridge restarts and a 30-minute soak are verified on the v1.1.1 firmware and APK
@@ -243,14 +244,14 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
   the deterministic `omp-mirror-html/1` sanitizer, a dedicated mirror key, signed provenance,
   refresh/versioning/takedown, REST + CLI + web labels, and an MCP read tool. Android gets the real
   page pipeline over the mesh (flow-C client, page-resource ingest, verified on-device cache,
-  catalog parity) so pages work beyond the bundled fixture. Shipped in v1.1.0: mirroring
+  catalog parity) so pages work beyond the bundled fixture. shipped in v1.1.0: mirroring
   (off by default), Android mesh fetch/cache/catalog, web/CLI flow-C, message → `om://` links,
   `openmesh_pages_catalog` (33 tools). Still open: image/asset deltas, Android bridge REST client,
   page images on Android, passive page serving, and external review of mirroring.
-- Exit criteria at v1.1.0 (shipped items checked; open gaps explicit):
+- Exit criteria (shipped items checked; open gaps explicit):
   - [x] mirroring is opt-in, off by default, signed-provenance and labelled (implemented behind
     `enabled=false`, with REST/CLI/web/MCP surfaces).
-  - [x] Android mesh page pipeline in v1.1.0: explicit flow-C fetch, verified on-device cache and
+  - [x] Android mesh page pipeline (shipped in v1.1.0): explicit flow-C fetch, verified on-device cache and
     catalog hints; web/CLI flow-C, message → `om://` links, catalog MCP tool (33 tools).
   - [x] no OMP/1 wire change and `protocol/vectors/` byte-identical.
   - [ ] external security review of mirroring — **owner/external**; the default stays off until
@@ -264,7 +265,7 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
 the tree. Phase 0 is a go/no-go spike and the effort numbers below are planning estimates, not
 commitments. Decision record: [ADR 0021](adr/0021-ios-client.md) (**Proposed**).
 
-**Why v1.2, and why ahead of Apps & interop.** v1.1.0 completes OpenWeb. The next client-shaped
+**Why v1.2, and why ahead of Apps & interop.** The OpenWeb milestone is complete. The next client-shaped
 deliverable is a native iPhone app: iOS has no app in the tree today, and the only Apple path is
 the web/PWA client in Safari where a bridge is reachable — no Web Bluetooth, no background mesh
 and no notification path without a push service OpenMesh does not run. Android is the working
@@ -706,7 +707,7 @@ decision permits TestFlight; no major App Review rejection; field-QA hardware is
 
 #### v1.3 — Apps & interop
 
-**Planned — not started; after v1.2.** The v1.1.0 release shipped the OpenWeb completion only;
+**Planned — not started; after v1.2.** The previous release shipped the OpenWeb completion only;
 this arc is carried over from the earlier v1.1 draft with the same scope and exit criteria.
 
 - **Apps & interop:** feeds, forms and declarative actions; optional **signed WASM app bundles**
