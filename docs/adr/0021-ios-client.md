@@ -1,9 +1,11 @@
 # ADR 0021 — Native iOS client: SwiftUI + UniFFI Rust engine + BLE companion
 
 * **Status:** **proposed** (2026-12-15). No iOS code, build or TestFlight build exists. The
-  Phase 0 feasibility spike and the owner decisions in §9 must close before this becomes accepted
-  scope; no public App Store release before the AGPL/App Store legal decision. This record is
-  numbered 0021 because ADR-0020 is reserved for the WASM app sandbox ([ADR 0013 §7](0013-openweb-pages.md#7-deferrals-and-owners),
+  Phase 0 feasibility spike and the owner decisions needed to leave it (§9 items 1–5) must close
+  before this becomes accepted scope; no public App Store release before the AGPL/App Store legal
+  decision, and no TestFlight distribution before the owner/legal decision permits it. This
+  record is numbered 0021 because ADR-0020 is reserved for the WASM app sandbox
+  ([ADR 0013 §7](0013-openweb-pages.md#7-deferrals-and-owners),
   [ROADMAP §7](../ROADMAP.md#7-risks-and-open-decisions) item 5).
 * **Date:** 2026-12-15
 * **Decision record:** MADR-style. Extends [ADR 0006](0006-web-first-clients-tauri-native-android.md)
@@ -11,9 +13,10 @@
   (companion radio, app-owned identity); reuses [ADR 0004](0004-rust-core-cpp-firmware-golden-vectors.md)
   (one Rust core, mobile via FFI) and [ADR 0007](0007-media-pipeline.md) (Codec2/Opus). It does
   **not** change OMP/1, `protocol/vectors/`, companion framing, the bridge API, the OMPage
-  contract, the OMBK1 format, Android or firmware. It renumbers the planned **Apps & interop**
-  arc from v1.1 to **v1.3** so the iOS client can be **v1.2**; forward-looking cross-references in
-  ADR-0013 and the pages design guides are updated to match. The plan lives in
+  contract, the OMBK1 format, Android or firmware. It moves the planned **Apps & interop** arc
+  out of the v1.1 section (and the v1.2 sketch in the dependency diagram) to **v1.3** so the iOS
+  client can be **v1.2**; forward-looking cross-references in ADR-0013 and the pages design guides
+  are updated to match. The plan lives in
   [ROADMAP §4.4 v1.2](../ROADMAP.md#v12--ios-client-swiftui--uniffi--ble).
 * **Related:** [ADR 0005](0005-companion-radio-architecture.md),
   [ADR 0006](0006-web-first-clients-tauri-native-android.md),
@@ -40,16 +43,17 @@ contacts, channels, nodes, stats, state export/import), voice encode/decode, AVI
 OMPage verifiers (42 Rust tests). Android generates Kotlin bindings through
 `apps/android/scripts/build-ffi.sh`; there is no Swift generation or iOS packaging. The firmware
 has the BLE NUS companion compiled into all four boards; a host BLE NUS session (`Ping`/`Pong`,
-`Hello`/`HelloAck`) is verified on the T1000-E, with BLE advertising/coexistence on the RAK4631 and
-the other two boards still awaiting hardware bring-up. There is **no iOS app or iOS CI** in the
-tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
+`Hello`/`HelloAck`) is verified on the T1000-E; BLE advertising/coexistence is verified on the
+RAK4631; the other two boards are not yet hardware-brought-up. There is **no iOS app or iOS CI**
+in the tree (the only macOS runner in `release.yml` builds the bridge daemon and CLI).
 
 ### 1.2 Why a native iOS client, and why now
 
 - **The browser cannot be the phone companion.** Safari has no native Web Bluetooth (caniuse/MDN,
   2026-12-15), and iOS gives a web page no background BLE, no reliable background mesh and no
-  native notification path. The existing web/PWA client needs a reachable bridge (loopback by
-  default) and cannot talk to the radio directly. On an iPhone it is an interim, not a client.
+  notification path without a push service (OpenMesh runs none). The existing web/PWA client
+  needs a reachable bridge (loopback by default) and cannot talk to the radio directly. On an
+  iPhone it is an interim, not a client.
 - **Android proved the architecture.** A standalone phone client with the Rust engine on-device
   and a dumb radio over the companion protocol works; the FFI crate was written for "Android/iOS";
   the voice/image crates are pure Rust; the firmware already speaks the BLE NUS companion API.
@@ -60,8 +64,9 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
   simulator tests and (with a paid account + legal clearance) TestFlight uploads. This makes an iOS
   plan possible without buying a Mac, subject to the licence and Apple gates in §1.3.
 - **Sequencing.** v1.1.0 completes OpenWeb. The iOS client is an independent client deliverable
-  that can start now; **Apps & interop** (feeds, forms, WASM apps, NomadNet importer) needs the
-  planned ADR-0020 WASM sandbox before code and stays whole as **v1.3**. The current dependency
+  that can start now; **Apps & interop** (feeds, forms, WASM apps, NomadNet importer) moves whole
+  to **v1.3** — its WASM-app part needs the planned ADR-0020 sandbox before code, while
+  feeds/forms/importer do not. The current dependency
   sketch had labelled Apps & interop as v1.2 without a v1.2 section; this ADR makes the order
   explicit (v1.2 iOS → v1.3 Apps & interop).
 
@@ -175,9 +180,12 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
    archive/sign/upload step. Upload uses Apple's documented route — `xcrun altool --upload-app`
    (still documented on 2026-12-15; part of Xcode, macOS-only) or Transporter with an App Store
    Connect API key/JWT; no pure-Linux upload path is verified. The same sources must build under
-   xtool and Xcode/`xcodebuild`; the link packaging (staticlib vs XCFramework) and exact project
-   format are Phase 0 spikes (UniFFI can generate XCFramework-compatible modulemaps, but does not
-   build the XCFramework itself). Cloud-Mac rental is only for interactive bring-up. If the
+   xtool and Xcode/`xcodebuild`. Because xtool v1.24 has no iOS Simulator and cannot upload to
+   TestFlight, the simulator tests and the archive/upload step use Xcode/`xcodebuild` on the
+   macOS runner, and the App Store/TestFlight build uses the literal bundle ID (xtool-installed
+   device builds get the `XTL-…` prefix). The link packaging (staticlib vs XCFramework) and exact
+   project format are Phase 0 spikes (UniFFI can generate XCFramework-compatible modulemaps, but
+   does not build the XCFramework itself). Cloud-Mac rental is only for interactive bring-up. If the
    xtool/Xcode.xip use is not permitted, the fallback is macOS CI + TestFlight internal builds or
    a borrowed/rented Mac; that moves the paid program and legal decision into Phase 0
    prerequisites, and free-Apple-ID device installs without a Mac are not available.
@@ -213,8 +221,9 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
     notifications, and returns to suspended state after handling events; guideline 2.5.4 limits
     background services to their intended purposes and does not name BLE specifically. Do not
     declare background modes the app does not use.
-11. **Scope, FFI dependencies and non-goals.** v1.2.0 covers the Phase 1 + Phase 2 scope in
-    ROADMAP; non-goals are listed in §5. Required FFI additions are additive only: companion
+11. **Scope, FFI dependencies and non-goals.** v1.2.0 covers Phases 1–3 in ROADMAP (MVP,
+    pages/media/map/background delivery, then device QA/TestFlight/compliance); non-goals are
+    listed in §5. Required FFI additions are additive only: companion
     codec export, optional signed mirror metadata on `FfiManifestInfo`, OMBK1 export/restore
     (or an explicit deferral), a `staticlib`/iOS build path, and either page block-tree/catalog
     exports or a Swift fallback validated against the same fixtures; an RSSI/SNR `ingest_frame`
@@ -226,9 +235,11 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
     platform/shared-JSON unless the spike finds a gap. **No OMP/1, companion-framing, bridge-API,
     OMPage or firmware change.**
 12. **Acceptance is gated.** This ADR stays **Proposed** until Phase 0 is green and the owner
-    answers in §9 are recorded. A failed Phase 0 (including a failed fallback) or a legal "no" on
-    distribution is a recorded no-go, not a silent slip: do not start v1.2.0; re-scope the roadmap
-    or fall back to the recorded option. An Xcode.xip licence "no" selects the fallback branch.
+    answers in §9 are recorded. A failed Phase 0 (including a failed fallback) or a legal "no"
+    that also rules out own-device/outside-store distribution is a recorded no-go, not a silent
+    slip: do not start v1.2.0; re-scope the roadmap or fall back to the recorded option. An
+    Xcode.xip licence "no" selects the fallback branch; a legal "no" on Apple-channel
+    distribution selects own-device/outside-store builds or web/PWA.
     Until the app ships, FEATURES/README/user-guide/help keep saying there is no iOS app; the plan
     is linked from ROADMAP and this ADR.
 
@@ -236,16 +247,16 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
 
 | Option | Why not |
 | --- | --- |
-| **Web/PWA only in Safari** | No native Web Bluetooth, no background mesh, no native notifications, and the bridge API is loopback by default; a browser tab cannot be the phone companion. Kept as the zero-cost interim. |
+| **Web/PWA only in Safari** | No native Web Bluetooth, no background mesh, no notifications without a push service (OpenMesh runs none), and the bridge API is loopback by default; a browser tab cannot be the phone companion. Kept as the zero-cost interim. |
 | **Bridge-only iOS client** | Requires a reachable (and, by default, loopback-only) bridge; not a standalone phone client; loses the BLE-companion use case the firmware was built for. |
-| **Tauri 2 mobile (reuse the React UI)** | Would share the web UI, but CoreBluetooth background modes, Keychain, notifications and audio capture are still native; ADR-0006 records that Android needed vendored runtime patches; background BLE is exactly the hard part. |
+| **Tauri 2 mobile (reuse the React UI)** | Would share the web UI, but CoreBluetooth background modes, Keychain, notifications and audio capture are still native; Tauri on Android needed vendored runtime patches (ADR-0006), and background BLE is exactly the hard part. |
 | **Flutter or React Native** | Cross-platform UI, but BLE background/restoration, Keychain, notifications and audio still need native plugins; adds a third ecosystem and FFI/toolchain integration for one new platform; no repo experience. |
 | **Kotlin Multiplatform / Compose Multiplatform** | Reuses Android UI, but iOS CoreBluetooth/background/Keychain still need Swift; Kotlin/Native + Swift interop and Linux build risk; SwiftUI is the simpler native path. |
 | **Mac-only Xcode workflow** | The owner has no Mac; buying one or making every build depend on one is the cost this plan exists to avoid. Cloud Mac only for interactive debugging. |
 | **App Store-first / no TestFlight** | AGPL/App Store terms are unresolved; a public release before the legal decision risks takedown and licence breach. TestFlight-first gives device QA with a bounded audience. |
 | **Cloud push (APNs) for reliability** | Adds a server/account and a cloud dependency that contradicts the local-first design; local notifications + store-and-forward are the honest answer, with the background limits stated. |
 | **USB serial / MFi** | iOS has no general USB-CDC path; MFi/ExternalAccessory is certification-heavy; the firmware already exposes BLE NUS. |
-| **Wait for Apps & interop first / no iOS** | Apps & interop needs the unwritten ADR-0020 and does not depend on iOS; the iOS client can start now, and the web/PWA gap is a current product hole. |
+| **Wait for Apps & interop first / no iOS** | Apps & interop's WASM part needs the unwritten ADR-0020 and the arc does not depend on iOS; the iOS client can start now, and the web/PWA gap is a current product hole. |
 | **Reimplement the engine in Swift** | Duplicates crypto/protocol logic and breaks "one protocol, proven by two implementations"; the FFI exists and Android already proves it. |
 
 ## 4. Consequences
@@ -327,8 +338,9 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
   the single source; it still says "no iOS app" and is updated at ship time together with
   `content/help/index.json` (metadata exact), FEATURES, README, user-guide and the release runbook.
   Accessibility basics are verified in Phase 2/3 (VoiceOver, Dynamic Type, contrast, targets).
-- **Documentation and CI.** This ADR, ROADMAP v1.2 and the Phase 0 note
-  (`docs/research/ios-feasibility.md`) record what is planned, verified, spiked and deferred.
+- **Documentation and CI.** This ADR and ROADMAP v1.2 record what is planned, verified, spiked
+  and deferred; the planned Phase 0 note (`docs/research/ios-feasibility.md`) will record the
+  spike results.
   `check_docs`, `check_help`, `check_versions`, `check_openapi`, Android/Firmware CI and the vector
   drift check stay green. The release runbook currently has no iOS job, asset or signing section;
   adding them is ship-time work, along with any `check_versions.py` surface for the app version.
@@ -385,8 +397,10 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
 ## 9. Owner decisions (open; proposed — not confirmed)
 
 1. **Distribution and AGPL.** Confirm TestFlight-first gated on the owner/legal review of
-   AGPL-3.0-or-later vs Apple's TestFlight/App Store terms; no public App Store submission before a
-   written decision. FSF's 2010–2011 analysis says App Store terms conflict with GPL/AGPL; no
+   AGPL-3.0-or-later vs Apple's TestFlight/App Store terms (the review covers TestFlight as well
+   as the App Store; no distribution beyond the owner's own device before it is recorded); no
+   public App Store submission before a written decision. FSF's 2010–2011 analysis says App Store
+   terms conflict with GPL/AGPL; no
    source specifically settles AGPL + TestFlight; Apple's Review Guidelines do not mention
    open-source licences; this is not legal advice. Recommended: keep AGPL, start the legal review
    in Phase 0, use TestFlight internal testers for device QA only after the decision, and decide on
@@ -421,7 +435,7 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
    that clearly (it is bridge-only today and not externally reviewed).
 7. **App identity.** App name, bundle ID, icon (PNG, ideally 1024×1024), team ID, App Store
    Connect record; xtool-installed device builds get an `XTL-<identity>.` prefix today (including
-   paid accounts), while the App Store/TestFlight build uses the literal bundle ID.
+   paid accounts), while the CI/Xcode-built App Store/TestFlight build uses the literal bundle ID.
 8. **Hardware and testers.** Test iPhone(s)/iOS versions, BLE board(s) (T1000-E verified; RAK4631
    session open; Seeed/Heltec not brought up), second radio/peer, TestFlight internal (up to 100)
    / external (up to 10,000; first external build goes to Beta App Review) tester list, field-QA
@@ -429,8 +443,10 @@ tree (the only macOS runner in `release.yml` builds the desktop bridge and CLI).
 9. **Export-compliance classification.** Decide (owner/legal or a qualified adviser) whether OMP's
    custom XChaCha20-Poly1305/Ed25519/X25519/HKDF stack is exempt; every TestFlight/App Store
    submission asks the export questions, and "open source" is not an exemption on Apple's page.
-10. **Acceptance.** Accept this ADR after Phase 0 + answers 1–5, or reject/re-scope (iOS stays
-    web/PWA and v1.2 is re-planned). A no-go is recorded, not silently dropped.
+10. **Acceptance.** Accept this ADR after Phase 0 + answers 1–5 (the decisions needed to leave
+    Phase 0), or reject/re-scope (the iOS answer stays web/PWA and v1.2 is re-planned); items 6–9
+    are recorded before the first external TestFlight or App Store submission. A no-go is
+    recorded, not silently dropped.
 
 ## 10. References (retrieved 2026-12-15; re-verify at Phase 0 and before enrollment/upload)
 

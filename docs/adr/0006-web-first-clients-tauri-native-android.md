@@ -44,6 +44,9 @@ Kotlin/Jetpack Compose app for Android.**
 | Android (`apps/android`) | Kotlin + Jetpack Compose (Material 3), USB-serial (`usb-serial-for-android`) + BLE NUS (`Nordic`), ML Kit/zxing for QR, foreground service | companion API over USB/BLE, or bridge WS when on the same LAN | native scaffold in v0.1; planned GA in M2 |
 | iOS | not planned for v0.1 | — | Android-first because USB/BLE and sideloading are practical |
 
+*Updated 2026-12-15: the v0.1 iOS scoping above is superseded by [ADR 0021](0021-ios-client.md)
+(planned v1.2 native iOS client; not shipped).*
+
 ### 2.2 The shared contract is the bridge API, not a UI codebase
 
 All clients speak the same **WebSocket + REST API** ([WEBSOCKET-API.md](../architecture/WEBSOCKET-API.md)),
