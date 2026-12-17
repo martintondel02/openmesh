@@ -341,33 +341,40 @@ fn channel_message_is_signed_and_verified() {
 }
 
 #[test]
-fn channel_message_from_unknown_signer_is_dropped() {
-    // No contacts and no announces: b cannot resolve a's Ed25519 key.
+fn channel_message_from_unknown_signer_waits_for_the_probe_answer() {
+    // No contacts and no announces: b cannot resolve a's Ed25519 key when the text arrives. It
+    // must not surface the text then, but it keeps it for the announce that answers its probe
+    // (a is allowed to announce in reply, PROTOCOL.md §6.2), and delivers it with that identity.
     let a = client(21, "a");
     let b = client(22, "b");
     let mut mesh = Mesh::new(vec![a, b], vec![vec![false, true], vec![true, false]]);
     let psk = [9u8; 32];
     let channel = mesh.engine_mut(0).add_channel("family", &psk);
     mesh.engine_mut(1).add_channel("family", &psk);
+    let a_id = mesh.engine(0).node_id();
     let __now = mesh.now;
-    // a does not announce, so b cannot resolve a's Ed25519 key and must drop the message.
     let sent = mesh
         .engine_mut(0)
         .send_text(Target::Channel(channel), "hello", __now)
         .unwrap();
     mesh.submit(0, sent);
     mesh.pump();
+    let events = mesh.events_for(1);
+    let error_at = events
+        .iter()
+        .position(|event| matches!(event, Event::Error(_)))
+        .expect("reported as not verifiable yet");
+    let seen_at = events
+        .iter()
+        .position(|event| matches!(event, Event::NodeSeen(info) if info.node_id == a_id))
+        .expect("a answered the identity probe with an announce");
+    let delivered_at = events
+        .iter()
+        .position(|event| matches!(event, Event::GroupMessage(_)))
+        .expect("delivered once the sender's identity is known");
     assert!(
-        !mesh
-            .events_for(1)
-            .iter()
-            .any(|event| matches!(event, Event::GroupMessage(_))),
-        "unverifiable group message must not be surfaced"
-    );
-    assert!(
-        mesh.events_for(1)
-            .iter()
-            .any(|event| matches!(event, Event::Error(_)))
+        error_at < seen_at && seen_at < delivered_at,
+        "the text is not surfaced before the identity that answers the probe is learned"
     );
 }
 

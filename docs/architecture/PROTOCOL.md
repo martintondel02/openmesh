@@ -301,8 +301,12 @@ signature = Ed25519(sender.sign_sk,
 
 Receivers resolve the sender's Ed25519 public key from the local peer book (learned from
 announces or from a preceding `IDENTITY_INCLUDED` frame). If the signer is unknown, receivers
-MUST look for `payload_flags.IDENTITY_INCLUDED` in the frame; if the identity is still unknown
-the message MUST be dropped (it cannot be authenticated). This keeps the per-message overhead at
+MUST look for `payload_flags.IDENTITY_INCLUDED` in the frame and MAY send the sender an identity
+`Probe` (§6.2 allows an announce in reply). Until the identity is known the message MUST NOT be
+delivered (it cannot be authenticated). A receiver MAY keep the decrypted text for at most
+`PENDING_CHANNEL_TEXT_TTL_MS` (§12), bounded to a few messages per sender, and deliver it once the
+sender's identity is learned — otherwise the first message of a first contact would always be
+lost, because the probe answer arrives after it. This keeps the per-message overhead at
 8 + 64 bytes instead of repeating a 72-byte identity.
 
 If the sealed body would exceed `MAX_BODY` (about 60 characters of text in practice — and almost
@@ -630,6 +634,7 @@ on receive frame F on link L:
 | `RESOURCE_KEEP_MS` | 600 000 | after completion |
 | `RELAY_HOLD_MS` | 2 000 | relay copies of a resource burst wait this long after the sender's latest frame (§11) |
 | `RELAY_HOLD_MAX_MS` | 8 000 | upper bound of one burst's relay hold since its manifest (§11) |
+| `PENDING_CHANNEL_TEXT_TTL_MS` | 30 000 | a short channel text may be kept this long for its sender's identity (§7.3) |
 | `STORE_OFFER_INTERVAL_MS` | 300 000 | per peer |
 | `STORE_TTL_MS` | 259 200 000 | 72 h |
 | `PEER_EXPIRY_MS` | 86 400 000 | 24 h without traffic |

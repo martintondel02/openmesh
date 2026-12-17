@@ -219,6 +219,17 @@ pub const PAYLOAD_IS_MANIFEST: u8 = 0x04;
 /// Mask of defined `payload_flags` bits; anything else is a protocol error.
 pub const PAYLOAD_FLAGS_MASK: u8 = 0x07;
 
+/// How long a short channel text from a sender whose identity is not yet known is kept, in the
+/// expectation that the sender's announce (the answer to our identity probe) arrives meanwhile.
+///
+/// Without this the first message of a first contact was lost: its signature could not be
+/// verified, the probe asked for the announce, and only the *next* message surfaced (F16). The
+/// frame is already decrypted and authenticated by the channel key, so it is the Ed25519 key
+/// that is missing; one announce round trip (bounded by the probe burst) resolves it.
+pub const PENDING_CHANNEL_TEXT_TTL_MS: u64 = IDENTITY_PROBE_INTERVAL_MS;
+/// Maximum short channel texts kept while waiting for a sender identity.
+pub const MAX_PENDING_CHANNEL_TEXTS: usize = 32;
+
 /// Opaque identifier for a local transport interface (USB, BLE, UDP socket, simulator link, ...).
 pub type LinkId = u16;
 
@@ -691,6 +702,9 @@ pub struct Engine {
     orig_count: u32,
     /// Wall-clock interval between paced resource chunk batches (duty-aware hint).
     resource_pace_interval_ms: u64,
+    /// Short channel texts whose sender identity is not yet known, keyed by `(sender, msg id)`;
+    /// delivered when the sender's identity is learned (F16).
+    pending_channel_texts: HashMap<(NodeId, u32), PendingChannelText>,
     /// Scheduled duplicate transmissions of recent short channel text messages.
     channel_repeats: Vec<PendingChannelRepeat>,
     /// Identity-probe retry state for unknown channel senders, keyed by peer (F16).
@@ -709,6 +723,17 @@ pub struct Engine {
 struct PendingChannelRepeat {
     frame: Frame,
     due_ms: u64,
+}
+
+/// A short channel text kept until its sender's identity is known (see
+/// [`PENDING_CHANNEL_TEXT_TTL_MS`]).
+#[derive(Debug)]
+struct PendingChannelText {
+    channel: NodeId,
+    msg_ref: u32,
+    group: crate::services::GroupMessage,
+    link: LinkInfo,
+    received_ms: u64,
 }
 
 /// Identity-probe retry state for one unknown channel sender (see [`IDENTITY_PROBE_RETRY_MS`]).
@@ -993,6 +1018,7 @@ impl Engine {
             orig_window_start_ms: 0,
             orig_count: 0,
             resource_pace_interval_ms: RESOURCE_PACE_INTERVAL_MS,
+            pending_channel_texts: HashMap::new(),
             channel_repeats: Vec::new(),
             identity_probes: HashMap::new(),
             pending_channel_groups: HashMap::new(),
@@ -2103,6 +2129,30 @@ impl Engine {
         for id in incoming {
             self.send_window_ack(id, now_ms, out);
         }
+        // Short texts that waited for this identity (F16).
+        let texts: Vec<(NodeId, u32)> = self
+            .pending_channel_texts
+            .keys()
+            .filter(|(owner, _)| *owner == peer)
+            .copied()
+            .collect();
+        for key in texts {
+            let Some(text) = self.pending_channel_texts.remove(&key) else {
+                continue;
+            };
+            if let Some(signer) = self.peer_identity(peer) {
+                let link = text.link.clone();
+                self.deliver_channel_text(
+                    text.channel,
+                    text.msg_ref,
+                    text.group,
+                    Some(&link),
+                    &signer,
+                    now_ms,
+                    out,
+                );
+            }
+        }
     }
 
     /// Retain a completed channel long text until the sender's identity can verify it.
@@ -2313,6 +2363,7 @@ impl Engine {
         self.completed.clear();
         self.seen_msgs.clear();
         self.seen_refs.clear();
+        self.pending_channel_texts.clear();
         self.store = StoreQueue::new(capacity, ttl);
         self.store_offer_at.clear();
         self.store_offer_cursor.clear();
@@ -3167,12 +3218,61 @@ impl Engine {
             return;
         }
         let Some(signer) = self.peer_identity(group.sender) else {
+            // The channel key already authenticated the text; only the Ed25519 key that proves
+            // authorship is missing. Keep it for the announce that answers our probe (F16).
             self.stats.dropped_frames += 1;
             out.events
                 .push(Event::Error("group message from unknown signer".into()));
+            self.defer_channel_text(frame.dst, msg_ref, group, link, now_ms);
             return;
         };
-        let payload = group_signature_payload(&group.sender, &frame.dst, &group.message);
+        self.deliver_channel_text(frame.dst, msg_ref, group, link, &signer, now_ms, out);
+    }
+
+    /// Keep a short channel text until its sender's identity is learned; bounded, oldest first.
+    fn defer_channel_text(
+        &mut self,
+        channel: NodeId,
+        msg_ref: u32,
+        group: crate::services::GroupMessage,
+        link: Option<&LinkInfo>,
+        now_ms: u64,
+    ) {
+        if self.pending_channel_texts.len() >= MAX_PENDING_CHANNEL_TEXTS {
+            let oldest = self
+                .pending_channel_texts
+                .iter()
+                .min_by_key(|(_, text)| (text.received_ms, text.group.message.id))
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                self.pending_channel_texts.remove(&oldest);
+            }
+        }
+        self.pending_channel_texts.insert(
+            (group.sender, group.message.id),
+            PendingChannelText {
+                channel,
+                msg_ref,
+                group,
+                link: link.cloned().unwrap_or_default(),
+                received_ms: now_ms,
+            },
+        );
+    }
+
+    /// Verify a decoded channel text against the sender's known identity and surface it.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_channel_text(
+        &mut self,
+        channel: NodeId,
+        msg_ref: u32,
+        group: crate::services::GroupMessage,
+        link: Option<&LinkInfo>,
+        signer: &PublicIdentity,
+        now_ms: u64,
+        out: &mut Processed,
+    ) {
+        let payload = group_signature_payload(&group.sender, &channel, &group.message);
         let Ok(signature) = <[u8; 64]>::try_from(group.signature.as_slice()) else {
             self.stats.dropped_frames += 1;
             out.events
@@ -3193,7 +3293,7 @@ impl Engine {
                 }
             }
             out.events.push(Event::GroupMessage(ReceivedGroupMessage {
-                channel: frame.dst,
+                channel,
                 sender: group.sender,
                 message: group.message.clone(),
                 link: link.cloned().unwrap_or_default(),
@@ -3201,7 +3301,7 @@ impl Engine {
             if let Some(position) = &group.message.position {
                 out.events.push(Event::Position {
                     from: group.sender,
-                    channel: Some(frame.dst),
+                    channel: Some(channel),
                     position: position.clone(),
                 });
             }
@@ -4357,6 +4457,9 @@ impl Engine {
             .retain(|_, seen| now_ms.saturating_sub(*seen) < SEEN_MSG_TTL_MS);
         self.completed
             .retain(|_, (done, _, _)| now_ms.saturating_sub(*done) < RESOURCE_KEEP_MS);
+        self.pending_channel_texts.retain(|_, text| {
+            now_ms.saturating_sub(text.received_ms) < PENDING_CHANNEL_TEXT_TTL_MS
+        });
         self.ack_sent_at
             .retain(|_, at| now_ms.saturating_sub(*at) < SEEN_MSG_TTL_MS);
         self.ack_recipients
@@ -4745,128 +4848,6 @@ mod tests {
         assert_eq!(channel_frames(&sender.tick(10_000)), 0, "no extra copies");
     }
 
-    #[test]
-    fn channel_resource_probes_unknown_sender_and_surfaces_after_announce() {
-        // A channel long text arrives at a receiver that missed the sender's announce. The
-        // channel key authenticates the resource, but the embedded GroupMessage signature needs
-        // the sender's Ed25519 key: the receiver must probe the sender, keep the completed text
-        // until the announce resolves the key, and then ACK completion.
-        let mut sender = engine(231);
-        let mut receiver = engine(232);
-        let psk = [91u8; 32];
-        let channel = sender.add_channel("Public Mesh", &psk);
-        receiver.add_channel("Public Mesh", &psk);
-        let text = "long channel text ".repeat(5);
-        let sent = sender
-            .send_text(Target::Channel(channel), &text, 0)
-            .expect("send long channel text");
-        let frames: Vec<Frame> = sent.outbound.into_iter().map(|out| out.frame).collect();
-        assert_eq!(frames.len(), 3, "manifest + two chunks");
-        assert!(receiver.peer_identity(sender.node_id()).is_none());
-
-        let mut probes = Vec::new();
-        let mut completed = false;
-        let mut surfaced = false;
-        for frame in frames {
-            let processed = receiver.on_frame(frame, None, 0);
-            completed |= processed
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::ResourceReceived { .. }));
-            surfaced |= processed
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::GroupMessage(_)));
-            probes.extend(
-                processed
-                    .outbound
-                    .into_iter()
-                    .filter(|out| out.frame.typ == FrameType::Probe)
-                    .map(|out| out.frame),
-            );
-        }
-        assert!(completed, "resource reassembled and decrypted");
-        assert!(
-            !surfaced,
-            "group message cannot be verified before the sender key is known"
-        );
-        assert_eq!(probes.len(), 1, "one probe per unknown sender");
-        let probe = probes.pop().expect("probe frame");
-        assert_eq!(probe.dst, sender.node_id());
-        assert_eq!(receiver.pending_channel_groups.len(), 1);
-
-        // A retried manifest inside the 4 s first-contact retry interval must not add probe
-        // traffic (F16 retries are bounded; see the probe-retry tests below).
-        let retry_before = sender.tick(3_000);
-        let duplicate = retry_before
-            .outbound
-            .into_iter()
-            .find(|out| {
-                out.frame.typ == FrameType::Data
-                    && out
-                        .frame
-                        .body
-                        .first()
-                        .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
-            })
-            .expect("retry manifest")
-            .frame;
-        let duplicate = receiver.on_frame(duplicate, None, 3_000);
-        assert!(
-            duplicate
-                .outbound
-                .iter()
-                .all(|out| out.frame.typ != FrameType::Probe),
-            "probes are rate-limited per peer"
-        );
-
-        // The sender answers the probe with an announce; the receiver verifies and surfaces the
-        // deferred long text without waiting for another resource frame.
-        let probe_reply = sender.on_frame(probe, None, 4_000);
-        let announce = probe_reply
-            .outbound
-            .into_iter()
-            .find(|out| out.frame.typ == FrameType::Announce)
-            .expect("probe reply announce")
-            .frame;
-        let learned = receiver.on_frame(announce, None, 4_000);
-        assert!(learned.events.iter().any(|event| {
-            matches!(event, Event::GroupMessage(group) if group.message.text.as_deref() == Some(text.as_str()))
-        }));
-        assert!(receiver.pending_channel_groups.is_empty());
-
-        // The next retried manifest now produces the completion ACK and finishes the transfer.
-        let retry = sender.tick(6_000);
-        let retried_manifest = retry
-            .outbound
-            .into_iter()
-            .find(|out| {
-                out.frame.typ == FrameType::Data
-                    && out
-                        .frame
-                        .body
-                        .first()
-                        .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
-            })
-            .expect("retry manifest")
-            .frame;
-        let retried = receiver.on_frame(retried_manifest, None, 6_000);
-        let ack = retried
-            .outbound
-            .into_iter()
-            .find(|out| out.frame.typ == FrameType::Ack)
-            .expect("completion ack")
-            .frame;
-        let finished = sender.on_frame(ack, None, 6_000);
-        assert!(
-            finished
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::ResourceSent { .. }))
-        );
-        assert!(sender.outgoing.is_empty());
-    }
-
     /// A channel long text from `sender`, as the frames a radio puts on air back-to-back:
     /// the sealed manifest followed by its first chunk batch.
     fn resource_burst(seed: u8) -> (Engine, NodeId, Vec<Frame>) {
@@ -5069,6 +5050,128 @@ mod tests {
         );
         assert!(relay.held_relays.is_empty(), "no manifest, nothing held");
         assert!(relay.relay_hold_until.is_empty());
+    }
+
+    #[test]
+    fn channel_resource_probes_unknown_sender_and_surfaces_after_announce() {
+        // A channel long text arrives at a receiver that missed the sender's announce. The
+        // channel key authenticates the resource, but the embedded GroupMessage signature needs
+        // the sender's Ed25519 key: the receiver must probe the sender, keep the completed text
+        // until the announce resolves the key, and then ACK completion.
+        let mut sender = engine(231);
+        let mut receiver = engine(232);
+        let psk = [91u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+        let text = "long channel text ".repeat(5);
+        let sent = sender
+            .send_text(Target::Channel(channel), &text, 0)
+            .expect("send long channel text");
+        let frames: Vec<Frame> = sent.outbound.into_iter().map(|out| out.frame).collect();
+        assert_eq!(frames.len(), 3, "manifest + two chunks");
+        assert!(receiver.peer_identity(sender.node_id()).is_none());
+
+        let mut probes = Vec::new();
+        let mut completed = false;
+        let mut surfaced = false;
+        for frame in frames {
+            let processed = receiver.on_frame(frame, None, 0);
+            completed |= processed
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceReceived { .. }));
+            surfaced |= processed
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::GroupMessage(_)));
+            probes.extend(
+                processed
+                    .outbound
+                    .into_iter()
+                    .filter(|out| out.frame.typ == FrameType::Probe)
+                    .map(|out| out.frame),
+            );
+        }
+        assert!(completed, "resource reassembled and decrypted");
+        assert!(
+            !surfaced,
+            "group message cannot be verified before the sender key is known"
+        );
+        assert_eq!(probes.len(), 1, "one probe per unknown sender");
+        let probe = probes.pop().expect("probe frame");
+        assert_eq!(probe.dst, sender.node_id());
+        assert_eq!(receiver.pending_channel_groups.len(), 1);
+
+        // A retried manifest inside the 4 s first-contact retry interval must not add probe
+        // traffic (F16 retries are bounded; see the probe-retry tests below).
+        let retry_before = sender.tick(3_000);
+        let duplicate = retry_before
+            .outbound
+            .into_iter()
+            .find(|out| {
+                out.frame.typ == FrameType::Data
+                    && out
+                        .frame
+                        .body
+                        .first()
+                        .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
+            })
+            .expect("retry manifest")
+            .frame;
+        let duplicate = receiver.on_frame(duplicate, None, 3_000);
+        assert!(
+            duplicate
+                .outbound
+                .iter()
+                .all(|out| out.frame.typ != FrameType::Probe),
+            "probes are rate-limited per peer"
+        );
+
+        // The sender answers the probe with an announce; the receiver verifies and surfaces the
+        // deferred long text without waiting for another resource frame.
+        let probe_reply = sender.on_frame(probe, None, 4_000);
+        let announce = probe_reply
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Announce)
+            .expect("probe reply announce")
+            .frame;
+        let learned = receiver.on_frame(announce, None, 4_000);
+        assert!(learned.events.iter().any(|event| {
+            matches!(event, Event::GroupMessage(group) if group.message.text.as_deref() == Some(text.as_str()))
+        }));
+        assert!(receiver.pending_channel_groups.is_empty());
+
+        // The next retried manifest now produces the completion ACK and finishes the transfer.
+        let retry = sender.tick(6_000);
+        let retried_manifest = retry
+            .outbound
+            .into_iter()
+            .find(|out| {
+                out.frame.typ == FrameType::Data
+                    && out
+                        .frame
+                        .body
+                        .first()
+                        .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
+            })
+            .expect("retry manifest")
+            .frame;
+        let retried = receiver.on_frame(retried_manifest, None, 6_000);
+        let ack = retried
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Ack)
+            .expect("completion ack")
+            .frame;
+        let finished = sender.on_frame(ack, None, 6_000);
+        assert!(
+            finished
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::ResourceSent { .. }))
+        );
+        assert!(sender.outgoing.is_empty());
     }
 
     #[test]
@@ -5291,8 +5394,182 @@ mod tests {
         assert_eq!(
             receiver.stats().dropped_frames,
             1,
-            "only the first message was dropped"
+            "the first message left the fast path once (it was kept for the announce)"
         );
+    }
+
+    /// Two engines sharing a channel where the receiver has never seen the sender: the first
+    /// short text arrives, the probe is lost, and the sender's announce answers the retried probe.
+    fn first_contact(seed_sender: u8, seed_receiver: u8, text: &str) -> (Engine, Engine, NodeId) {
+        let mut sender = engine(seed_sender);
+        let mut receiver = engine(seed_receiver);
+        let psk = [67u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+        let first = sender
+            .send_text(Target::Channel(channel), text, 0)
+            .expect("first channel text");
+        let frame = first
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Data && out.frame.dst == channel)
+            .expect("channel frame")
+            .frame;
+        let seen = receiver.on_frame(frame, None, 0);
+        assert!(
+            seen.events
+                .iter()
+                .any(|event| matches!(event, Event::Error(_))),
+            "reported as not verifiable yet"
+        );
+        assert!(
+            !seen
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::GroupMessage(_))),
+            "not delivered before the identity is known"
+        );
+        assert_eq!(receiver.pending_channel_texts.len(), 1);
+        (sender, receiver, channel)
+    }
+
+    fn group_texts(events: &[Event], text: &str) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::GroupMessage(group) if group.message.text.as_deref() == Some(text))
+            })
+            .count()
+    }
+
+    #[test]
+    fn first_contact_channel_text_is_delivered_when_the_probe_answer_arrives() {
+        // F16 residual: the first short text of a first contact used to be lost (only the next
+        // one surfaced). It is kept until the announce that answers our probe resolves the key.
+        let text = "first contact (probe lost)";
+        let (mut sender, mut receiver, _channel) = first_contact(181, 182, text);
+        assert!(receiver.peer_identity(sender.node_id()).is_none());
+        let retried = receiver.tick(IDENTITY_PROBE_RETRY_MS);
+        let probe = retried
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Probe)
+            .expect("retried probe")
+            .frame;
+        let reply = sender.on_frame(probe, None, 4_100);
+        let announce = reply
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Announce)
+            .expect("probe reply announce")
+            .frame;
+        let learned = receiver.on_frame(announce, None, 4_200);
+        assert_eq!(
+            group_texts(&learned.events, text),
+            1,
+            "the first message is delivered with the announce that resolves its signer"
+        );
+        assert!(receiver.pending_channel_texts.is_empty());
+        // Delivered exactly once: a repeat copy or the same text again is deduplicated.
+        assert_eq!(group_texts(&receiver.tick(5_000).events, text), 0);
+    }
+
+    #[test]
+    fn first_contact_texts_accumulate_until_one_probe_answer_resolves_them() {
+        // Two texts from the still-unknown sender are both kept; the retried probe's answer
+        // (the announce) releases them together.
+        let text = "hello from a new node";
+        let (mut sender, mut receiver, channel) = first_contact(183, 184, text);
+        let again = sender
+            .send_text(Target::Channel(channel), "second text", 1_000)
+            .expect("second text");
+        let frame = again
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Data && out.frame.dst == channel)
+            .expect("channel frame")
+            .frame;
+        let _ = receiver.on_frame(frame, None, 1_000);
+        assert_eq!(receiver.pending_channel_texts.len(), 2);
+        let retried = receiver.tick(IDENTITY_PROBE_RETRY_MS);
+        let probe = retried
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Probe)
+            .expect("retried probe")
+            .frame;
+        let reply = sender.on_frame(probe, None, 2_000);
+        let announce = reply
+            .outbound
+            .into_iter()
+            .find(|out| out.frame.typ == FrameType::Announce)
+            .expect("announce")
+            .frame;
+        let learned = receiver.on_frame(announce, None, 2_100);
+        assert_eq!(group_texts(&learned.events, text), 1);
+        assert_eq!(group_texts(&learned.events, "second text"), 1);
+        assert!(receiver.pending_channel_texts.is_empty());
+    }
+
+    #[test]
+    fn deferred_channel_text_expires_without_the_sender_identity() {
+        let text = "never verified";
+        let (_sender, mut receiver, _channel) = first_contact(185, 186, text);
+        let _ = receiver.tick(PENDING_CHANNEL_TEXT_TTL_MS - 1);
+        assert_eq!(receiver.pending_channel_texts.len(), 1);
+        let _ = receiver.tick(PENDING_CHANNEL_TEXT_TTL_MS);
+        assert!(
+            receiver.pending_channel_texts.is_empty(),
+            "expired silently"
+        );
+        // Even a late identity does not deliver it any more.
+        let identity = Identity::from_seed(&[187u8; 32]).public();
+        receiver.add_contact(identity, None);
+        assert_eq!(
+            group_texts(
+                &receiver.tick(PENDING_CHANNEL_TEXT_TTL_MS + 10).events,
+                text
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn deferred_channel_texts_are_bounded() {
+        let mut sender = engine(188);
+        let mut receiver = engine(189);
+        let psk = [68u8; 32];
+        let channel = sender.add_channel("Public Mesh", &psk);
+        receiver.add_channel("Public Mesh", &psk);
+        for index in 0..(MAX_PENDING_CHANNEL_TEXTS + 2) {
+            let sent = sender
+                .send_text(
+                    Target::Channel(channel),
+                    &format!("text {index}"),
+                    index as u64,
+                )
+                .expect("text");
+            let frame = sent
+                .outbound
+                .into_iter()
+                .find(|out| out.frame.typ == FrameType::Data && out.frame.dst == channel)
+                .expect("channel frame")
+                .frame;
+            receiver.on_frame(frame, None, index as u64);
+        }
+        assert_eq!(
+            receiver.pending_channel_texts.len(),
+            MAX_PENDING_CHANNEL_TEXTS
+        );
+        assert!(
+            !receiver
+                .pending_channel_texts
+                .values()
+                .any(|text| text.group.message.text.as_deref() == Some("text 0")),
+            "the oldest text made room for the newest"
+        );
+        receiver.reset_mesh_data();
+        assert!(receiver.pending_channel_texts.is_empty());
     }
 
     #[test]
