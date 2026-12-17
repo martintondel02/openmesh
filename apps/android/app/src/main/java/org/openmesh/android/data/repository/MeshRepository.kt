@@ -96,7 +96,9 @@ import org.openmesh.android.data.transport.FramedCompanionClient
 import org.openmesh.android.data.transport.LinkError
 import org.openmesh.android.data.transport.LinkProgress
 import org.openmesh.android.data.transport.PacedFrameWriter
+import org.openmesh.android.data.transport.RadioAlerts
 import org.openmesh.android.data.transport.RadioErrorHints
+import org.openmesh.android.data.transport.RadioFaultSnackbarLimiter
 import org.openmesh.android.data.transport.RadioHealth
 import org.openmesh.android.data.transport.RadioHealthPolicy
 import org.openmesh.android.data.transport.RadioPhase
@@ -443,6 +445,11 @@ class MeshRepository(
     /** True while the user asked to disconnect, so the link watcher does not report "lost". */
     @Volatile private var userDisconnect = false
     @Volatile private var latestPrefs = org.openmesh.android.data.prefs.LocalPrefs()
+
+    // ---- Radio fault state (companion `radio_error` events): persistent card + rate-limited snackbar. ----
+    private val radioFaultLock = Any()
+    /** At most one snackbar per fault per 30 s; reset on recovery and on every READY handshake. */
+    private val radioFaultSnackbars = RadioFaultSnackbarLimiter()
 
     /**
      * Hands the engine's outbound frames to the companion radio one at a time under the bridge's
@@ -2275,8 +2282,14 @@ class MeshRepository(
                         health = RadioHealth.HEALTHY,
                         lastReplyMs = now,
                         deviceName = it.deviceName ?: "OpenMesh radio",
+                        // A new link starts with a clean radio-fault state; the firmware re-reports a
+                        // fault that is still present.
+                        radioAlert = null,
+                        radioErrorCount = 0,
+                        radioAlertSinceMs = null,
                     )
                 }
+                clearRadioFaultSnackbars()
                 // Fresh pacing session: nothing queued from the previous link survives, and the
                 // first frame after the handshake (the announce ~1 s later) is written immediately.
                 pacedWriter.restart()
@@ -2373,8 +2386,7 @@ class MeshRepository(
                 }
             }
 
-            is FramedCompanionClient.CompanionEvent.RadioEvent ->
-                postUiEvent(UiEvent.Snackbar("Radio: ${event.kind} ${event.detail}"))
+            is FramedCompanionClient.CompanionEvent.RadioEvent -> handleRadioEvent(event)
 
             is FramedCompanionClient.CompanionEvent.Failure ->
                 failCompanion(LinkError.UNKNOWN, event.message)
@@ -2384,6 +2396,49 @@ class MeshRepository(
             -> Unit
         }
     }
+
+    /**
+     * Companion `Event{kind, detail}` frames. `radio_error` is tracked in [RadioStatus] (persistent
+     * card on the Radio screen) and its snackbar is rate-limited to one per
+     * [RADIO_FAULT_SNACKBAR_MIN_INTERVAL_MS] per fault, because a failing radio can emit dozens of
+     * events per second; `radio_recovered` clears the fault state. Other kinds keep a snackbar each.
+     */
+    private fun handleRadioEvent(event: FramedCompanionClient.CompanionEvent.RadioEvent) {
+        val now = System.currentTimeMillis()
+        when (event.kind) {
+            "radio_error" -> {
+                val alert = RadioAlerts.alertText(event.detail)
+                updateRadio {
+                    it.copy(
+                        radioAlert = alert,
+                        radioErrorCount = it.radioErrorCount + 1,
+                        // A different fault starts a new alert; repeats of the same one keep their start.
+                        radioAlertSinceMs = if (it.radioAlert == alert) it.radioAlertSinceMs ?: now else now,
+                    )
+                }
+                MeshLog.w("radio fault: detail=$alert")
+                if (radioFaultSnackbarDue(alert, now)) {
+                    postUiEvent(UiEvent.Snackbar("Radio: ${event.kind} ${event.detail}"))
+                }
+            }
+
+            "radio_recovered" -> {
+                MeshLog.i("radio recovered: detail=${event.detail}")
+                updateRadio {
+                    it.copy(radioAlert = null, radioErrorCount = 0, radioAlertSinceMs = null)
+                }
+                clearRadioFaultSnackbars()
+            }
+
+            else -> postUiEvent(UiEvent.Snackbar("Radio: ${event.kind} ${event.detail}"))
+        }
+    }
+
+    /** First event of a fault shows at once; a repeat of the same fault at most once per 30 s. */
+    private fun radioFaultSnackbarDue(alert: String, nowMs: Long): Boolean =
+        synchronized(radioFaultLock) { radioFaultSnackbars.due(alert, nowMs) }
+
+    private fun clearRadioFaultSnackbars() = synchronized(radioFaultLock) { radioFaultSnackbars.clear() }
 
     /** Applies transport-published progress (scan/connect/handshake/error) to [RadioStatus]. */
     private fun applyTransportProgress(progress: LinkProgress) {

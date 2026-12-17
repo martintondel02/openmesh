@@ -293,6 +293,22 @@ fun RadioScreen(
                 }
             }
 
+            // Persistent radio-fault card: the radio itself reported an error (also on a ready
+            // link). Same help affordance as the error card; no new navigation.
+            RadioPresentation.radioAlertCard(radio)?.let { alert ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MeshError.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(alert.title, style = MaterialTheme.typography.titleMedium, color = MeshError)
+                        Text(alert.message, style = MaterialTheme.typography.bodyMedium)
+                        Text(alert.hint, style = MaterialTheme.typography.bodyMedium, color = MeshOnSurfaceVariant)
+                        TextButton(onClick = { onOpenHelp("troubleshooting") }) { Text("Open troubleshooting help") }
+                    }
+                }
+            }
+
             if (radio.phase == org.openmesh.android.data.transport.RadioPhase.READY && !demoMode) {
                 SectionTitle("Link health")
                 Card(colors = CardDefaults.cardColors(containerColor = MeshSurfaceHigh)) {

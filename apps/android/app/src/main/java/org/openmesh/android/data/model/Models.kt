@@ -159,6 +159,13 @@ data class RadioStatus(
     val lastReplyMs: Long = 0L,
     /** Messages the app is holding locally until the radio link is ready. */
     val queuedMessages: Int = 0,
+    // ---- Radio fault state (companion `radio_error` events; see RadioAlerts). ----
+    /** Detail of the last fault the radio reported ("receive"), or null while the radio is healthy. */
+    val radioAlert: String? = null,
+    /** `radio_error` events counted since the last `radio_recovered` or READY (re)connect. */
+    val radioErrorCount: Int = 0,
+    /** System.currentTimeMillis() when the current alert started; null when there is no alert. */
+    val radioAlertSinceMs: Long? = null,
 )
 
 /** Settings persisted locally; mirrors the subset of companion config keys we expose. */

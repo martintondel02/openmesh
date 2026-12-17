@@ -389,4 +389,57 @@ class RadioPresentationTest {
         )
         assertEquals(hint, card!!.hint)
     }
+
+    // ------------------------------------------------------------ radio fault card
+
+    private fun radioWithAlert(
+        alert: String? = "receive",
+        count: Int = 1,
+        sinceMs: Long? = 1_000L,
+        phase: RadioPhase = RadioPhase.READY,
+    ) = radio(phase = phase).copy(
+        radioAlert = alert,
+        radioErrorCount = count,
+        radioAlertSinceMs = sinceMs,
+    )
+
+    @Test
+    fun `no fault card while the radio is healthy`() {
+        assertNull(RadioPresentation.radioAlertCard(radio(phase = RadioPhase.READY)))
+        assertNull(RadioPresentation.radioAlertCard(radio()))
+    }
+
+    @Test
+    fun `fault card is plain language and keeps the fault code`() {
+        val card = RadioPresentation.radioAlertCard(radioWithAlert("receive"))!!
+        assertEquals("Radio problem", card.title)
+        assertEquals(
+            "The radio reported an error (receive): it may be missing incoming messages. " +
+                "Messages may not be sent or received until it recovers.",
+            card.message,
+        )
+        assertTrue(card.hint.startsWith("• Check that the radio is powered"))
+        // Beginner copy rules: no protocol jargon.
+        listOf("SF", "bandwidth", "PSK", "TTL", "MTU", "Invalid").forEach { word ->
+            assertFalse("$word leaked into the fault card", card.message.contains(word))
+        }
+    }
+
+    @Test
+    fun `fault card shows the repeat count only when repeated`() {
+        val once = RadioPresentation.radioAlertCard(radioWithAlert(count = 1))!!
+        assertFalse(once.message.contains("times"))
+        val many = RadioPresentation.radioAlertCard(radioWithAlert(count = 47))!!
+        assertTrue(many.message.endsWith("It has reported this 47 times."))
+        val unknown = RadioPresentation.radioAlertCard(radioWithAlert("something_new"))!!
+        assertTrue(unknown.message.startsWith("The radio reported an error (something_new): "))
+        assertTrue(unknown.message.contains("Messages may not be sent or received until it recovers."))
+    }
+
+    @Test
+    fun `fault card also shows on an error phase and never in demo copy`() {
+        // The fields are only set from real companion events; the card does not depend on the phase.
+        assertNotNull(RadioPresentation.radioAlertCard(radioWithAlert(phase = RadioPhase.ERROR)))
+        assertNull(RadioPresentation.radioAlertCard(RadioStatus(radioAlert = null)))
+    }
 }

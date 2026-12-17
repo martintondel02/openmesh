@@ -41,6 +41,9 @@ data class BannerCopy(val title: String, val subtitle: String, val tone: RadioTo
 /** Persistent error card copy (only shown while the phase is ERROR). */
 data class ErrorCopy(val title: String, val message: String, val hint: String)
 
+/** Persistent radio-fault card copy (while the radio reported a fault; see [RadioPresentation.radioAlertCard]). */
+data class RadioAlertCopy(val title: String, val message: String, val hint: String)
+
 /** Transport to retry with when the user taps "Try again" on the error card. */
 enum class RetryTransport { USB, BLE }
 
@@ -248,6 +251,37 @@ object RadioPresentation {
             title = "Could not set up the radio link",
             message = radio.lastError ?: "The radio link broke.",
             hint = radio.lastErrorHint ?: RadioErrorHints.hintFor(LinkError.UNKNOWN),
+        )
+    }
+
+    /**
+     * Persistent radio-fault card copy, shown while the radio itself reported a fault
+     * ([RadioStatus.radioAlert], from a companion `radio_error` event) — also on a READY link,
+     * because a connected radio can still fail to receive or send. Plain language per
+     * ux-help-system.md §6: what happened, what it means, what to try; the firmware's fault code
+     * stays in brackets so it can be quoted when asking for help.
+     */
+    fun radioAlertCard(radio: RadioStatus): RadioAlertCopy? {
+        val alert = radio.radioAlert ?: return null
+        val meaning = when (alert) {
+            "receive" -> "it may be missing incoming messages"
+            "reinit_failed", "reinit_failed_deep" -> "it could not restart its radio chip"
+            "init" -> "it could not start its radio chip"
+            "device_reset" -> "it restarted itself unexpectedly"
+            "reconfigure" -> "it could not apply its radio settings"
+            else -> "it may be missing messages or failing to send"
+        }
+        val repeats = if (radio.radioErrorCount > 1) {
+            " It has reported this ${radio.radioErrorCount} times."
+        } else {
+            ""
+        }
+        return RadioAlertCopy(
+            title = "Radio problem",
+            message = "The radio reported an error ($alert): $meaning. " +
+                "Messages may not be sent or received until it recovers.$repeats",
+            hint = "• Check that the radio is powered and its antenna cable is attached.\n" +
+                "• If this keeps happening, switch the radio off and on again, then reconnect.",
         )
     }
 
