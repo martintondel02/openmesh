@@ -4459,8 +4459,7 @@ impl Engine {
                 self.identity_probes.remove(&node);
             }
         }
-        self.relay_hold_until
-            .retain(|_, until| *until > now_ms);
+        self.relay_hold_until.retain(|_, until| *until > now_ms);
         if self.relay_hold_until.len() > MAX_RELAY_HOLD_SENDERS {
             let excess = self.relay_hold_until.len() - MAX_RELAY_HOLD_SENDERS;
             let mut oldest: Vec<(u64, NodeId)> = self
@@ -4903,7 +4902,10 @@ mod tests {
         // Frames of the same burst arrive inside the hold and are held; they do not move it.
         for (at, seq) in [(1_900, 10), (3_400, 11)] {
             let processed = relay.on_frame(chunk(seq), None, at);
-            assert!(relays_of(src, &processed).is_empty(), "frame at {at} ms is held");
+            assert!(
+                relays_of(src, &processed).is_empty(),
+                "frame at {at} ms is held"
+            );
         }
         assert_eq!(relay.relay_hold_until[&src], RELAY_HOLD_MS);
         // Once it has lapsed, the sender's later frames relay at once (a paced sender's
@@ -4912,7 +4914,11 @@ mod tests {
         assert_eq!(late.len(), 1, "not held at or after the lapse");
         let released = relays_of(src, &relay.tick(RELAY_HOLD_MS));
         let seqs: Vec<u32> = released.iter().map(|frame| frame.seq).collect();
-        assert_eq!(seqs, vec![frames[0].seq, 10, 11], "manifest copy + held frames, oldest first");
+        assert_eq!(
+            seqs,
+            vec![frames[0].seq, 10, 11],
+            "manifest copy + held frames, oldest first"
+        );
         assert!(relay.held_relays.is_empty());
         // A new manifest from the same sender starts a new hold.
         let again = Frame {
