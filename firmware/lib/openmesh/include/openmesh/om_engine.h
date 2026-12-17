@@ -255,7 +255,10 @@ public:
     // release time instead (see `relayHoldActive`), and a companion-attached node defers them like
     // chunk copies (the companion core relays). Announces, short texts and priority frames relay
     // at once. Wrap-safe in 32-bit millis().
-    static constexpr uint32_t kRelayHoldMs = 2000;
+    // Longer than a paced sender's next frame (2.7 s gap + ~0.6 s of airtime after the manifest
+    // reaches us): a shorter hold released on the loop let the relay copy go out on top of the
+    // sender's first chunk (2026-12-17 two-board soak).
+    static constexpr uint32_t kRelayHoldMs = 3500;
     // Upper bound of one sender's hold since its last manifest, however long its burst continues.
     static constexpr uint32_t kRelayHoldMaxMs = 8000;
     // Whether an outbox entry may be transmitted now (held relay copies are not due before

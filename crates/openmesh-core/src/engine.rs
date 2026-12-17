@@ -191,6 +191,13 @@ pub const MAX_PENDING_CHANNEL_GROUPS: usize = 16;
 /// How long a node holds the relay copies of a sender's frames after receiving a sealed resource
 /// manifest from it (the relay hold).
 ///
+/// The hold must outlast the sender's next frame when the sender already paces its frames: with
+/// the 2.7 s gap the first chunk is on air 2.7–3.3 s after the manifest was written, and a
+/// 2 s hold released on a 1 Hz tick let the relay copy go out right on top of it (measured on the
+/// 2026-12-17 two-board soak: the receiver lost chunk 0 of every second long text and needed the
+/// sender's 12 s repair). The manifest-armed ACK windows of a pacing transport keep the copies
+/// that follow clear of the second chunk and of the next batch.
+///
 /// A sender hands its manifest and the first chunk batch to the radio together (PROTOCOL.md
 /// §10), so they follow each other back-to-back on the half-duplex channel. A relay that
 /// rebroadcast the manifest at once was transmitting over the sender's next chunks: measured on
@@ -198,7 +205,7 @@ pub const MAX_PENDING_CHANNEL_GROUPS: usize = 16;
 /// T1000-E, and a phone's long texts never reached the bridge beyond the manifest. Holding the
 /// copies until the burst has passed costs no airtime and changes no frame; only senders that
 /// already space their frames wait up to one hold per resource for their relays.
-pub const RELAY_HOLD_MS: u64 = 2_000;
+pub const RELAY_HOLD_MS: u64 = 3_500;
 /// Upper bound of one sender's relay hold however long its burst continues.
 ///
 /// Every held frame extends the hold by [`RELAY_HOLD_MS`], so a burst still arriving when the
@@ -4891,9 +4898,10 @@ mod tests {
         }
         assert_eq!(relay.held_relays.len(), 3);
         assert_eq!(relay.stats().forwarded_frames, 0);
-        // The last frame arrived at 1400 ms; its hold lapses at 3400 ms.
-        assert!(relays_of(src, &relay.tick(3_399)).is_empty());
-        let copies = relays_of(src, &relay.tick(3_400));
+        // The last frame arrived at 1400 ms; its hold lapses at 1400 + RELAY_HOLD_MS.
+        let lapse = 1_400 + RELAY_HOLD_MS;
+        assert!(relays_of(src, &relay.tick(lapse - 1)).is_empty());
+        let copies = relays_of(src, &relay.tick(lapse));
         assert_eq!(copies.len(), 3, "every held copy is released");
         for (copy, original) in copies.iter().zip(frames.iter()) {
             assert_eq!(copy.ttl, original.ttl - 1, "a relay decrements the TTL");
