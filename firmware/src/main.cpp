@@ -398,16 +398,27 @@ void drainOutbox() {
         return;
     }
     uint8_t encoded[kMtu];
+    const size_t none = SIZE_MAX;
     while (g_engine.outbox().size() > 0) {
         // App-forwarded frames and the radio's own control frames jump ahead of relay copies:
         // relay work is best-effort and must never delay the phone's window ACKs.
-        size_t index = 0;
-        for (size_t i = 0; i < g_engine.outbox().size(); ++i) {
-            if (!g_engine.outbox().at(i).relay) {
-                index = i;
-                break;
+        const uint32_t now_ms = (uint32_t)millis();
+        size_t index = none;
+        for (size_t i = 0; i < g_engine.outbox().size() && index == none; ++i) {
+            if (!g_engine.outbox().at(i).relay) index = i;
+        }
+        if (index == none) {
+            // Only relay copies are queued: a copy held by the relay hold (F15/F20) stays queued
+            // until its release time, so the radio keeps receiving the sender's burst; the loop
+            // retries on its next iteration.
+            for (size_t i = 0; i < g_engine.outbox().size(); ++i) {
+                if (om::Engine::relayCopyDue(g_engine.outbox().at(i), now_ms)) {
+                    index = i;
+                    break;
+                }
             }
         }
+        if (index == none) break;
         const OutFrame& out = g_engine.outbox().at(index);
         const bool app_frame = out.app;
         const bool ack_frame = app_frame && isAckFrame(out.frame);

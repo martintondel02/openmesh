@@ -56,15 +56,20 @@ void u64ToText(uint64_t v, char* out, size_t cap) {
 
 // --- Outbox / EventQueue --------------------------------------------------------------------
 bool Outbox::push(const Frame& frame, bool broadcast, const NodeId& peer, bool relay,
-                  bool app) {
+                  bool app, uint32_t not_before_ms) {
     if (count_ >= kCapacity) return false;
     items_[count_].frame = frame;
     items_[count_].broadcast = broadcast;
     items_[count_].peer = peer;
     items_[count_].relay = relay;
     items_[count_].app = app;
+    items_[count_].not_before_ms = not_before_ms;
     ++count_;
     return true;
+}
+
+bool Engine::relayCopyDue(const OutFrame& out, uint32_t now_ms) {
+    return out.not_before_ms == 0 || static_cast<int32_t>(now_ms - out.not_before_ms) >= 0;
 }
 
 void Outbox::popFront() {
@@ -125,6 +130,8 @@ bool Engine::begin(const Identity& identity, const EngineConfig& config, RngFn r
     store_slot_valid_ = false;
     companion_active_until_ms_ = 0;
     resource_active_until_ms_ = 0;
+    relay_hold_armed_ms_ = 0;
+    relay_hold_until_ms_ = 0;
     companion_link_active_ = false;
     wall_valid_ = false;
     power_ = PowerPolicy{};
@@ -211,7 +218,7 @@ bool Engine::transmitBudgetOk(size_t frame_len, uint64_t now_ms) {
 }
 
 bool Engine::queueTx(const Frame& frame, bool broadcast, const NodeId& peer, uint64_t now_ms,
-                     bool is_relay) {
+                     bool is_relay, uint32_t not_before_ms) {
     if (tx_blocked_) {
         // Fail closed: no new frame leaves the node after an unrecoverable sequence or RNG
         // fault. Existing queued frames are dropped by the firmware TX path (see drainOutbox).
@@ -241,7 +248,7 @@ bool Engine::queueTx(const Frame& frame, bool broadcast, const NodeId& peer, uin
         return false;
     }
     if (!transmitBudgetOk(len, now_ms)) return false;
-    if (!outbox_.push(frame, broadcast, peer, is_relay, /*app=*/false)) {
+    if (!outbox_.push(frame, broadcast, peer, is_relay, /*app=*/false, not_before_ms)) {
         ++stats_.dropped;
         return false;
     }
@@ -303,6 +310,14 @@ void Engine::onFrame(const Frame& frame, Link link, int16_t rssi, int16_t snr, u
     // active, relay copies are deferred so reception and ACK transmission win the airtime.
     if (frame.type == FrameType::Resource) {
         resource_active_until_ms_ = now_ms + kResourceActiveWindowMs;
+    }
+    // The sealed resource manifest that opens a sender's burst counts as that transfer too, and
+    // starts the relay hold: its copy must not go out over the sender's first chunk batch.
+    if (frame.src != identity_.nodeId() && frame.type == FrameType::Data &&
+        (frame.flags & kFlagEncrypted) != 0 && frame.body_len >= 1 &&
+        (frame.body[0] & kPayloadFlagIsManifest) != 0) {
+        resource_active_until_ms_ = now_ms + kResourceActiveWindowMs;
+        armRelayHold(frame.src, static_cast<uint32_t>(now_ms));
     }
     const bool for_me = (frame.dst == identity_.nodeId());
     const bool for_my_channel = (channelIndex(frame.dst) >= 0);
@@ -645,10 +660,38 @@ void Engine::deliverChannel(const Frame& frame, Link link, int16_t rssi, int16_t
 }
 
 // --- Flooding / store -----------------------------------------------------------------------
+void Engine::armRelayHold(const NodeId& src, uint32_t now_ms) {
+    if (src == identity_.nodeId()) return;
+    relay_hold_src_ = src;
+    relay_hold_armed_ms_ = now_ms;
+    relay_hold_until_ms_ = now_ms + kRelayHoldMs;
+}
+
+bool Engine::relayHoldActive(const NodeId& src, uint32_t now_ms, uint32_t* not_before_ms) {
+    if (relay_hold_until_ms_ == 0 || !(relay_hold_src_ == src) ||
+        static_cast<int32_t>(now_ms - relay_hold_until_ms_) >= 0) {
+        return false;
+    }
+    // Every held frame extends the hold by kRelayHoldMs, but never past the bound since the
+    // sender's manifest: a burst still arriving stays covered, a non-stop sender does not keep
+    // its relays held for longer than kRelayHoldMaxMs.
+    const uint32_t bound = relay_hold_armed_ms_ + kRelayHoldMaxMs;
+    uint32_t extended = now_ms + kRelayHoldMs;
+    if (static_cast<int32_t>(extended - bound) > 0) extended = bound;
+    if (static_cast<int32_t>(extended - relay_hold_until_ms_) > 0) {
+        relay_hold_until_ms_ = extended;
+    }
+    *not_before_ms = relay_hold_until_ms_;
+    return true;
+}
+
 void Engine::maybeRelay(const Frame& frame, uint64_t now_ms) {
     if (!config_.relay_role) return;
     if (frame.ttl == 0) return;
     if (!isFloodable(frame.type)) return;
+    uint32_t not_before_ms = 0;
+    const bool held = (frame.flags & kFlagPriority) == 0 &&
+                      relayHoldActive(frame.src, static_cast<uint32_t>(now_ms), &not_before_ms);
     // Companion-aware best-effort relaying: while the app is active, do not let relay copies
     // compete with the phone's window-ACK frames or with a media transfer in progress.
     if ((companion_link_active_ || companionActive(now_ms)) &&
@@ -658,7 +701,12 @@ void Engine::maybeRelay(const Frame& frame, uint64_t now_ms) {
     }
     Frame relay;
     if (!frame.relayCopy(relay)) return;
-    if (queueTx(relay, true, NodeId::zero(), now_ms, /*is_relay=*/true)) ++stats_.relayed;
+    if (queueTx(relay, true, NodeId::zero(), now_ms, /*is_relay=*/true, not_before_ms)) {
+        ++stats_.relayed;
+        if (held) ++stats_.relay_held;
+    }
+    // A held copy that did not fit is not re-queued: like every deferred relay copy it is
+    // best-effort (the next node on the path relays the original).
 }
 
 void Engine::maybeStore(const Frame& frame, uint64_t now_ms) {

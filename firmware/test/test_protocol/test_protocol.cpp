@@ -1896,6 +1896,109 @@ void test_engine_relay_decrements_ttl() {
     TEST_ASSERT_EQUAL_UINT32(1, relay->engine->stats().duplicates);
 }
 
+// A sealed channel manifest as a relay that is not in the channel sees it: only the header flags
+// and the first sealed-body byte (payload flags) are readable, the rest is opaque.
+static Frame sealedManifestFrom(const Node& sender, uint32_t seq, FrameType type = FrameType::Data,
+                                 uint8_t payload_flags = kPayloadFlagIsManifest) {
+    Frame f;
+    f.type = type;
+    f.flags = kFlagEncrypted;
+    f.ttl = kDefaultTtl;
+    f.src = sender.id.nodeId();
+    f.dst = NodeId::broadcast();
+    f.seq = seq;
+    f.body_len = 8;
+    f.body[0] = payload_flags;
+    for (size_t i = 1; i < f.body_len; ++i) f.body[i] = 0xA5;
+    return f;
+}
+
+// F15/F20 relay hold: a sender's manifest and first chunk batch are on air back-to-back; the
+// relay's copy of the manifest must wait for the burst instead of transmitting over the chunks.
+void test_engine_relay_hold_queues_burst_copies() {
+    auto sender = makeNode(0x71, false, false);
+    // Several frames arrive within a few seconds: lift the duty budget so the queue, not the
+    // airtime budget, decides what is transmitted.
+    EngineConfig config = defaultEngineConfig(0x72, true, false, false);
+    config.duty_override_pct = 100;
+    auto relay = makeNodeWithConfig(0x72, config);
+    const Frame manifest = sealedManifestFrom(*sender, 100);
+    relay->engine->onFrame(manifest, Link::Lora, -70, 4, 2100);
+    TEST_ASSERT_EQUAL_UINT32(1, (unsigned)relay->engine->outbox().size());
+    const OutFrame& held = relay->engine->outbox().at(0);
+    TEST_ASSERT_TRUE(held.relay);
+    TEST_ASSERT_EQUAL_UINT8(kDefaultTtl - 1, held.frame.ttl);
+    TEST_ASSERT_EQUAL_UINT32(2100 + Engine::kRelayHoldMs, held.not_before_ms);
+    TEST_ASSERT_EQUAL_UINT32(1, relay->engine->stats().relay_held);
+    TEST_ASSERT_EQUAL_UINT32(1, relay->engine->stats().relayed);
+    // Not transmittable before the release time, transmittable from it on.
+    TEST_ASSERT_FALSE(Engine::relayCopyDue(held, 2100 + Engine::kRelayHoldMs - 1));
+    TEST_ASSERT_TRUE(Engine::relayCopyDue(held, 2100 + Engine::kRelayHoldMs));
+    TEST_ASSERT_TRUE(Engine::relayCopyDue(OutFrame{}, 0));
+
+    // The next frames of the burst are held too, and each extends the hold.
+    Frame chunk = sealedManifestFrom(*sender, 101, FrameType::Resource, 0);
+    relay->engine->onFrame(chunk, Link::Lora, -70, 4, 2600);
+    TEST_ASSERT_EQUAL_UINT32(2, (unsigned)relay->engine->outbox().size());
+    TEST_ASSERT_EQUAL_UINT32(2600 + Engine::kRelayHoldMs,
+                             relay->engine->outbox().at(1).not_before_ms);
+    TEST_ASSERT_EQUAL_UINT32(2, relay->engine->stats().relay_held);
+
+    // Priority frames and other senders' traffic relay at once.
+    Frame priority = sealedManifestFrom(*sender, 102, FrameType::Resource, 0);
+    priority.flags |= kFlagPriority;
+    relay->engine->onFrame(priority, Link::Lora, -70, 4, 2700);
+    TEST_ASSERT_EQUAL_UINT32(2, relay->engine->stats().relay_held);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(2).not_before_ms);
+    auto other = makeNode(0x73, false, false);
+    Frame announce;
+    TEST_ASSERT_TRUE(other->engine->buildAnnounce(2750, announce));
+    relay->engine->onFrame(announce, Link::Lora, -70, 4, 2800);
+    TEST_ASSERT_EQUAL_UINT32(2, relay->engine->stats().relay_held);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(3).not_before_ms);
+
+    // The hold never grows past its bound since the manifest: a frame arriving inside the
+    // bound is held to the bound, one arriving after it relays at once.
+    // The hold never grows past its bound since the manifest: a burst still arriving at the
+    // bound is held to the bound, and a frame arriving after it relays at once.
+    relay->engine->outbox().clear();
+    const uint32_t bound = 2100 + Engine::kRelayHoldMaxMs;
+    uint32_t seq = 103;
+    for (uint32_t at = 3900; at < bound - 100; at += 1900, ++seq) {
+        relay->engine->onFrame(sealedManifestFrom(*sender, seq, FrameType::Resource, 0), Link::Lora,
+                               -70, 4, at);
+    }
+    relay->engine->onFrame(sealedManifestFrom(*sender, seq, FrameType::Resource, 0), Link::Lora,
+                           -70, 4, bound - 100);
+    // Each copy carries the release time that applied when it arrived; the last one is held to
+    // the bound, and the earlier ones would have been released before it.
+    TEST_ASSERT_EQUAL_UINT32(3900 + Engine::kRelayHoldMs, relay->engine->outbox().at(0).not_before_ms);
+    TEST_ASSERT_EQUAL_UINT32(bound,
+                             relay->engine->outbox().at(relay->engine->outbox().size() - 1)
+                                 .not_before_ms);
+    relay->engine->outbox().clear();
+    relay->engine->onFrame(sealedManifestFrom(*sender, seq + 1, FrameType::Resource, 0), Link::Lora,
+                           -70, 4, bound + 1);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(0).not_before_ms);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->stats().budget_drops);
+    // manifest + chunk + three loop frames + the frame held to the bound.
+    TEST_ASSERT_EQUAL_UINT32(7, relay->engine->stats().relay_held);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->outbox().at(0).not_before_ms);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->stats().relay_deferred);
+}
+
+// With a companion core attached, the manifest copy is deferred like chunk copies (the
+// companion relays), instead of being the one frame the radio transmits over the burst.
+void test_engine_manifest_counts_as_resource_for_companion_relay_deferral() {
+    auto sender = makeNode(0x74, false, false);
+    auto relay = makeNode(0x75, true, false);
+    relay->engine->setCompanionLinkActive(true);
+    relay->engine->onFrame(sealedManifestFrom(*sender, 200), Link::Lora, -70, 4, 2100);
+    TEST_ASSERT_EQUAL_UINT32(0, (unsigned)relay->engine->outbox().size());
+    TEST_ASSERT_EQUAL_UINT32(1, relay->engine->stats().relay_deferred);
+    TEST_ASSERT_EQUAL_UINT32(0, relay->engine->stats().relayed);
+}
+
 void test_relay_priority_for_companion_traffic() {
     auto relay = makeNode(0x61, true, false);
     auto other = makeNode(0x62, false, false);

@@ -52,6 +52,8 @@ void test_resource_blob_roundtrip();
 void test_engine_announce_and_peer_book();
 void test_engine_direct_message_and_ack();
 void test_engine_relay_decrements_ttl();
+void test_engine_relay_hold_queues_burst_copies();
+void test_engine_manifest_counts_as_resource_for_companion_relay_deferral();
 void test_relay_priority_for_companion_traffic();
 void test_engine_channel_position();
 void test_engine_store_forward_handshake();

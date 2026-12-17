@@ -115,13 +115,16 @@ struct OutFrame {
     bool relay = false;
     // Frame supplied by the companion app (transmitted unchanged). Used for TX-path diagnostics.
     bool app = false;
+    // Relay hold: a relay copy with a future `not_before_ms` (millis()) stays queued until then
+    // and must not be transmitted earlier (see `Engine::relayHoldActive`); 0 = transmittable now.
+    uint32_t not_before_ms = 0;
 };
 
 class Outbox {
 public:
     static constexpr size_t kCapacity = OM_OUTBOX_CAPACITY;
     bool push(const Frame& frame, bool broadcast = true, const NodeId& peer = NodeId::zero(),
-              bool relay = false, bool app = false);
+              bool relay = false, bool app = false, uint32_t not_before_ms = 0);
     size_t size() const { return count_; }
     const OutFrame& at(size_t i) const { return items_[i]; }
     void popFront();
@@ -202,6 +205,7 @@ struct EngineStats {
     // or evicted from a full outbox to make room for an app-forwarded frame.
     uint32_t relay_deferred = 0;
     uint32_t relay_evicted = 0;
+    uint32_t relay_held = 0;  // relay copies queued behind the relay hold (F15/F20)
 };
 
 class Engine {
@@ -244,6 +248,19 @@ public:
     // the bridge paces resource batches ~12 s apart, which is longer than a traffic-recency window,
     // so relay deferral must key off the attached link, not off the last frame.
     void setCompanionLinkActive(bool active);
+    // Relay hold (F15/F20). A sealed resource manifest marks the start of a sender's burst: its
+    // manifest and first chunk batch follow each other back-to-back on air, and a relay copy
+    // transmitted at once goes out over the sender's next chunks (the receiver then misses them).
+    // For kRelayHoldMs after the sender's last frame, relay copies of its frames are queued with a
+    // release time instead (see `relayHoldActive`), and a companion-attached node defers them like
+    // chunk copies (the companion core relays). Announces, short texts and priority frames relay
+    // at once. Wrap-safe in 32-bit millis().
+    static constexpr uint32_t kRelayHoldMs = 2000;
+    // Upper bound of one sender's hold since its last manifest, however long its burst continues.
+    static constexpr uint32_t kRelayHoldMaxMs = 8000;
+    // Whether an outbox entry may be transmitted now (held relay copies are not due before
+    // `not_before_ms`).
+    static bool relayCopyDue(const OutFrame& out, uint32_t now_ms);
     // Persist the store queue when dirty (rate-limited by the caller). Writes a complete
     // snapshot to the inactive record slot, reads it back, and only then retires the old slot.
     // Returns true when committed and verified.
@@ -346,7 +363,13 @@ private:
                    size_t name_len, NodeClass cls, uint16_t caps, uint8_t hops, int16_t rssi,
                    int16_t snr, uint64_t now_ms);
     bool queueTx(const Frame& frame, bool broadcast, const NodeId& peer, uint64_t now_ms,
-                 bool is_relay = false);
+                 bool is_relay = false, uint32_t not_before_ms = 0);
+    // Starts or restarts the relay hold for `src` (a sealed resource manifest was received).
+    void armRelayHold(const NodeId& src, uint32_t now_ms);
+    // While `src`'s relay hold is active, returns true and sets `not_before_ms` to the earliest
+    // time the relay copy may be transmitted; each held frame extends the hold, bounded by
+    // kRelayHoldMaxMs since the manifest.
+    bool relayHoldActive(const NodeId& src, uint32_t now_ms, uint32_t* not_before_ms);
     bool companionActive(uint64_t now_ms) const { return now_ms < companion_active_until_ms_; }
     bool resourceActive(uint64_t now_ms) const { return now_ms < resource_active_until_ms_; }
     bool sealAndQueue(Frame& frame, const uint8_t* plaintext, size_t plaintext_len,
@@ -390,6 +413,10 @@ private:
     // Activity windows for companion-aware relay prioritisation (see noteCompanionActivity).
     uint64_t companion_active_until_ms_ = 0;
     uint64_t resource_active_until_ms_ = 0;
+    // Relay hold (see `armRelayHold`): 0 = no hold; millis()-based, wrap-safe.
+    uint32_t relay_hold_armed_ms_ = 0;
+    uint32_t relay_hold_until_ms_ = 0;
+    NodeId relay_hold_src_{};  // sender whose burst is being received
     bool companion_link_active_ = false;
     struct RngGate {
         RngFn fn = nullptr;
