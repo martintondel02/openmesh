@@ -602,6 +602,15 @@ on receive frame F on link L:
   honouring an active regulatory override (§9.5).
 * Nodes MUST NOT originate more than `MAX_ORIGINATE_PER_MIN` frames in a minute unless the
   frames are ACKs or probe replies.
+* **Relay hold (implementation default, no wire field).** A sender hands a resource manifest and
+  its first chunk batch to the radio together (§10), so they follow each other back-to-back on
+  the half-duplex channel. A relay that rebroadcast the manifest at once transmitted over the
+  sender's next chunks and then missed them (measured on the RAK4631/T1000-E bench, 2026-12-17).
+  While a node is receiving one sender's resource burst it therefore holds that sender's relay
+  copies for `RELAY_HOLD_MS` after the sender's latest frame, bounded to `RELAY_HOLD_MAX_MS` since
+  the manifest, and then transmits them unchanged and in order; a node whose companion app relays
+  on its behalf (§13) MAY defer those copies to the app instead. `PRIORITY` frames (ACKs), announces
+  and short texts are never held. The frames themselves, their TTL and dedup are unchanged.
 
 ---
 
@@ -619,6 +628,8 @@ on receive frame F on link L:
 | `RESOURCE_RTO_MS` | 3 000 | ×2 backoff |
 | `MAX_RESOURCE_RETRIES` | 32 | 6 when a companion radio is attached (bounded retry budget) |
 | `RESOURCE_KEEP_MS` | 600 000 | after completion |
+| `RELAY_HOLD_MS` | 2 000 | relay copies of a resource burst wait this long after the sender's latest frame (§11) |
+| `RELAY_HOLD_MAX_MS` | 8 000 | upper bound of one burst's relay hold since its manifest (§11) |
 | `STORE_OFFER_INTERVAL_MS` | 300 000 | per peer |
 | `STORE_TTL_MS` | 259 200 000 | 72 h |
 | `PEER_EXPIRY_MS` | 86 400 000 | 24 h without traffic |

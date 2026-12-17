@@ -188,6 +188,27 @@ pub const IDENTITY_PROBE_RETRY_MS: u64 = 4_000;
 pub const IDENTITY_PROBE_MAX_ATTEMPTS: u8 = 4;
 /// Maximum number of completed channel long texts retained while waiting for the sender identity.
 pub const MAX_PENDING_CHANNEL_GROUPS: usize = 16;
+/// How long a node holds the relay copies of a sender's frames after receiving a sealed resource
+/// manifest from it (the relay hold).
+///
+/// A sender hands its manifest and the first chunk batch to the radio together (PROTOCOL.md
+/// §10), so they follow each other back-to-back on the half-duplex channel. A relay that
+/// rebroadcast the manifest at once was transmitting over the sender's next chunks: measured on
+/// the 2026-12-17 bench, the RAK4631 missed chunks 0 and 1 of an unpaced three-frame burst from the
+/// T1000-E, and a phone's long texts never reached the bridge beyond the manifest. Holding the
+/// copies until the burst has passed costs no airtime and changes no frame; only senders that
+/// already space their frames wait up to one hold per resource for their relays.
+pub const RELAY_HOLD_MS: u64 = 2_000;
+/// Upper bound of one sender's relay hold however long its burst continues.
+///
+/// Every held frame extends the hold by [`RELAY_HOLD_MS`], so a burst still arriving when the
+/// first hold would expire stays covered, while a sender streaming without pause cannot keep its
+/// relays held for longer than this since its last manifest.
+pub const RELAY_HOLD_MAX_MS: u64 = 8_000;
+/// Maximum relay copies held by the relay hold at once; the oldest are dropped first.
+pub const MAX_HELD_RELAYS: usize = 64;
+/// Maximum senders with a relay hold at once; the earliest to lapse are dropped first.
+pub const MAX_RELAY_HOLD_SENDERS: usize = 256;
 
 /// `payload_flags` bit 0: the body carries the sender's 72-byte public identity.
 pub const PAYLOAD_IDENTITY_INCLUDED: u8 = 0x01;
@@ -677,6 +698,10 @@ pub struct Engine {
     /// Completed channel long texts waiting for the sender's identity before they can be
     /// signature-verified and surfaced, keyed by `(sender, msg_id)`.
     pending_channel_groups: HashMap<(NodeId, u32), PendingChannelGroup>,
+    /// Relay-hold state per sender whose resource burst is being received (see [`RELAY_HOLD_MS`]).
+    relay_hold_until: HashMap<NodeId, RelayHold>,
+    /// Relay copies waiting for their sender's relay hold to lapse, oldest first.
+    held_relays: Vec<HeldRelay>,
 }
 
 /// A channel-text frame scheduled for duplicate transmission on a later tick.
@@ -693,6 +718,23 @@ struct IdentityProbe {
     last_sent_ms: u64,
     /// Probes sent in the current burst, capped at [`IDENTITY_PROBE_MAX_ATTEMPTS`].
     attempts: u8,
+}
+
+/// Relay-hold state for one sender (see [`RELAY_HOLD_MS`]).
+#[derive(Clone, Copy, Debug)]
+struct RelayHold {
+    /// When the hold was armed by the sender's most recent resource manifest.
+    armed_ms: u64,
+    /// When relay copies of this sender's frames may be transmitted again.
+    until_ms: u64,
+}
+
+/// A relay copy waiting for its sender's relay hold to lapse (see [`RELAY_HOLD_MS`]).
+#[derive(Debug)]
+struct HeldRelay {
+    src: NodeId,
+    frame: Frame,
+    mode: SendMode,
 }
 
 /// A completed channel long-text resource whose `GroupMessage` could not be verified yet because
@@ -954,6 +996,8 @@ impl Engine {
             channel_repeats: Vec::new(),
             identity_probes: HashMap::new(),
             pending_channel_groups: HashMap::new(),
+            relay_hold_until: HashMap::new(),
+            held_relays: Vec::new(),
         }
     }
 
@@ -1102,6 +1146,19 @@ impl Engine {
             return out;
         }
 
+        // A sealed resource manifest starts (or restarts) the relay hold for this sender: its
+        // manifest and first chunk batch are on air back-to-back, and our relay copy of one
+        // would be transmitted over the next (see [`RELAY_HOLD_MS`]).
+        if is_sealed_manifest(&frame) {
+            self.relay_hold_until.insert(
+                frame.src,
+                RelayHold {
+                    armed_ms: now_ms,
+                    until_ms: now_ms.saturating_add(RELAY_HOLD_MS),
+                },
+            );
+        }
+
         let direct_heard = self.note_heard(&frame, link.as_ref(), now_ms);
         self.learn_link_stats(&frame, link.as_ref(), now_ms);
 
@@ -1157,12 +1214,24 @@ impl Engine {
             self.maybe_store(&frame, now_ms);
         }
 
-        // Managed flooding: rebroadcast with a decremented TTL, body and flags untouched.
+        // Managed flooding: rebroadcast with a decremented TTL, body and flags untouched. While
+        // the sender's resource burst is on air the copy waits in the relay hold instead.
         if allow_relay && frame.ttl > 0 && frame.typ.is_floodable() {
             if let Some(relay) = frame.relay_copy() {
-                self.stats.forwarded_frames += 1;
                 let mode = self.relay_mode(&frame);
-                self.emit_frame(&mut out, relay, mode);
+                if self.relay_hold_active(&frame, now_ms) {
+                    if self.held_relays.len() >= MAX_HELD_RELAYS {
+                        self.held_relays.remove(0);
+                    }
+                    self.held_relays.push(HeldRelay {
+                        src: frame.src,
+                        frame: relay,
+                        mode,
+                    });
+                } else {
+                    self.stats.forwarded_frames += 1;
+                    self.emit_frame(&mut out, relay, mode);
+                }
             }
         }
 
@@ -2256,6 +2325,8 @@ impl Engine {
         self.channel_repeats.clear();
         self.identity_probes.clear();
         self.pending_channel_groups.clear();
+        self.relay_hold_until.clear();
+        self.held_relays.clear();
     }
 
     /// Known nodes, sorted by node id.
@@ -2325,6 +2396,9 @@ impl Engine {
         self.tick_outgoing_resources(now_ms, &mut out);
         self.prune_incoming(now_ms);
         self.tick_incoming_resources(now_ms, &mut out);
+        // Relay copies held out of a sender's resource burst go out once its hold has lapsed,
+        // after this node's own text, ACKs and retries of this tick.
+        self.release_held_relays(now_ms, &mut out);
         // F16: first-contact probes are retried on a bounded timer while the peer stays unknown.
         self.tick_identity_probes(now_ms, &mut out);
 
@@ -2566,6 +2640,46 @@ impl Engine {
             mode,
             link: None,
         });
+    }
+
+    /// Whether the relay copy of `frame` waits in the relay hold (see [`RELAY_HOLD_MS`]).
+    ///
+    /// Priority frames (ACKs) are never held. A held frame extends its sender's hold by
+    /// [`RELAY_HOLD_MS`] so a burst longer than the first hold stays covered, bounded by
+    /// [`RELAY_HOLD_MAX_MS`] since the sender's last manifest.
+    fn relay_hold_active(&mut self, frame: &Frame, now_ms: u64) -> bool {
+        if frame.flags.contains(Flags::PRIORITY) {
+            return false;
+        }
+        let Some(hold) = self.relay_hold_until.get_mut(&frame.src) else {
+            return false;
+        };
+        if hold.until_ms <= now_ms {
+            return false;
+        }
+        let extended = now_ms
+            .saturating_add(RELAY_HOLD_MS)
+            .min(hold.armed_ms.saturating_add(RELAY_HOLD_MAX_MS));
+        hold.until_ms = hold.until_ms.max(extended);
+        true
+    }
+
+    /// Emit the held relay copies whose sender's relay hold has lapsed, oldest first.
+    fn release_held_relays(&mut self, now_ms: u64, out: &mut Processed) {
+        let mut index = 0;
+        while index < self.held_relays.len() {
+            let still_held = self
+                .relay_hold_until
+                .get(&self.held_relays[index].src)
+                .is_some_and(|hold| hold.until_ms > now_ms);
+            if still_held {
+                index += 1;
+                continue;
+            }
+            let relay = self.held_relays.remove(index);
+            self.stats.forwarded_frames += 1;
+            self.emit_frame(out, relay.frame, relay.mode);
+        }
     }
 
     fn can_originate(&mut self, now_ms: u64) -> bool {
@@ -4263,6 +4377,20 @@ impl Engine {
                 self.identity_probes.remove(&node);
             }
         }
+        self.relay_hold_until
+            .retain(|_, hold| hold.until_ms > now_ms);
+        if self.relay_hold_until.len() > MAX_RELAY_HOLD_SENDERS {
+            let excess = self.relay_hold_until.len() - MAX_RELAY_HOLD_SENDERS;
+            let mut oldest: Vec<(u64, NodeId)> = self
+                .relay_hold_until
+                .iter()
+                .map(|(node, hold)| (hold.until_ms, *node))
+                .collect();
+            oldest.sort_unstable_by_key(|(until, _)| *until);
+            for (_, node) in oldest.into_iter().take(excess) {
+                self.relay_hold_until.remove(&node);
+            }
+        }
         self.pending_channel_groups
             .retain(|_, group| now_ms.saturating_sub(group.completed_ms) < RESOURCE_KEEP_MS);
         self.store_offer_at
@@ -4290,6 +4418,17 @@ struct AckSnapshot {
     msg_id: u32,
     progress: Option<(u16, u16)>,
     ack: Ack,
+}
+
+/// A sealed `Data` frame whose plaintext is a `ResourceManifest`, seen without keys: the
+/// payload flag sits in the first body byte (PROTOCOL.md §5, §10).
+fn is_sealed_manifest(frame: &Frame) -> bool {
+    frame.typ == FrameType::Data
+        && frame.flags.contains(Flags::ENCRYPTED)
+        && frame
+            .body
+            .first()
+            .is_some_and(|flags| flags & PAYLOAD_IS_MANIFEST != 0)
 }
 
 /// Keep at most `capacity` entries in a timestamp map by dropping the oldest.
@@ -4726,6 +4865,210 @@ mod tests {
                 .any(|event| matches!(event, Event::ResourceSent { .. }))
         );
         assert!(sender.outgoing.is_empty());
+    }
+
+    /// A channel long text from `sender`, as the frames a radio puts on air back-to-back:
+    /// the sealed manifest followed by its first chunk batch.
+    fn resource_burst(seed: u8) -> (Engine, NodeId, Vec<Frame>) {
+        let mut sender = engine(seed);
+        let channel = sender.add_channel("Public Mesh", &[93u8; 32]);
+        let sent = sender
+            .send_text(Target::Channel(channel), &"long channel text ".repeat(5), 0)
+            .expect("send long channel text");
+        let frames: Vec<Frame> = sent.outbound.into_iter().map(|out| out.frame).collect();
+        assert_eq!(frames.len(), 3, "manifest + two chunks");
+        assert!(is_sealed_manifest(&frames[0]));
+        assert!(!is_sealed_manifest(&frames[1]));
+        (sender, channel, frames)
+    }
+
+    /// The relay copies of `sender`'s frames in `processed` (a node's own announce is not one).
+    fn relays_of(sender: NodeId, processed: &Processed) -> Vec<Frame> {
+        processed
+            .outbound
+            .iter()
+            .filter(|out| out.frame.src == sender)
+            .map(|out| out.frame.clone())
+            .collect()
+    }
+
+    #[test]
+    fn relay_copies_of_a_resource_burst_are_held_until_the_burst_has_passed() {
+        // F15/F20: a sender's manifest and chunks follow each other back-to-back on air. A relay
+        // that rebroadcast the manifest at once transmits over the sender's next chunks (the
+        // receiver then misses them). The copies wait for the burst, unchanged and in order.
+        let (sender, _channel, frames) = resource_burst(241);
+        let src = sender.node_id();
+        let mut relay = engine(242);
+        assert!(relay.channels.is_empty(), "the relay is not in the channel");
+        for (index, frame) in frames.iter().enumerate() {
+            let processed = relay.on_frame(frame.clone(), None, index as u64 * 700);
+            assert!(
+                relays_of(src, &processed).is_empty(),
+                "frame {index}: no relay copy while the burst is on air"
+            );
+        }
+        assert_eq!(relay.held_relays.len(), 3);
+        assert_eq!(relay.stats().forwarded_frames, 0);
+        // The last frame arrived at 1400 ms; its hold lapses at 3400 ms.
+        assert!(relays_of(src, &relay.tick(3_399)).is_empty());
+        let copies = relays_of(src, &relay.tick(3_400));
+        assert_eq!(copies.len(), 3, "every held copy is released");
+        for (copy, original) in copies.iter().zip(frames.iter()) {
+            assert_eq!(copy.ttl, original.ttl - 1, "a relay decrements the TTL");
+            assert_eq!(copy.seq, original.seq);
+            assert_eq!(copy.dst, original.dst);
+            assert_eq!(copy.flags, original.flags);
+            assert_eq!(copy.body, original.body, "body and flags are untouched");
+        }
+        assert!(relay.held_relays.is_empty());
+        assert_eq!(relay.stats().forwarded_frames, 3);
+        assert!(
+            relays_of(src, &relay.tick(10_000)).is_empty(),
+            "nothing is released twice"
+        );
+    }
+
+    #[test]
+    fn relay_hold_follows_a_longer_burst_up_to_its_bound() {
+        let (sender, _channel, frames) = resource_burst(243);
+        let src = sender.node_id();
+        let mut relay = engine(244);
+        let chunk = |seq: u32| Frame {
+            seq,
+            ..frames[1].clone()
+        };
+        assert!(relays_of(src, &relay.on_frame(frames[0].clone(), None, 0)).is_empty());
+        // Each held frame inside the hold extends it by RELAY_HOLD_MS, but never past
+        // armed + RELAY_HOLD_MAX_MS.
+        let mut arrivals = Vec::new();
+        for (at, seq) in [
+            (1_900, 10),
+            (3_800, 11),
+            (5_700, 12),
+            (7_600, 13),
+            (7_900, 14),
+        ] {
+            arrivals.push(at);
+            let processed = relay.on_frame(chunk(seq), None, at);
+            assert!(
+                relays_of(src, &processed).is_empty(),
+                "frame at {at} ms is still held"
+            );
+            assert_eq!(relay.held_relays.len(), arrivals.len() + 1);
+        }
+        assert_eq!(
+            relay.relay_hold_until[&src].until_ms, 8_000,
+            "the hold never grows past armed + RELAY_HOLD_MAX_MS"
+        );
+        // After the bound the sender's frames relay at once again.
+        let late = relays_of(src, &relay.on_frame(chunk(15), None, 8_000));
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].seq, 15);
+        let released = relays_of(src, &relay.tick(8_000));
+        assert_eq!(released.len(), 6, "manifest copy + five held frames");
+        let seqs: Vec<u32> = released.iter().map(|frame| frame.seq).collect();
+        assert_eq!(
+            seqs,
+            vec![frames[0].seq, 10, 11, 12, 13, 14],
+            "oldest first"
+        );
+        assert!(relay.held_relays.is_empty());
+    }
+
+    #[test]
+    fn priority_frames_and_traffic_without_a_manifest_relay_immediately() {
+        let (mut sender, channel, frames) = resource_burst(245);
+        let src = sender.node_id();
+        let mut relay = engine(246);
+        // Short channel text and announces carry no burst: relayed in the same `Processed`.
+        let short = sender
+            .send_text(Target::Channel(channel), "short", 0)
+            .expect("short channel text");
+        assert_eq!(short.outbound.len(), 1);
+        let processed = relay.on_frame(short.outbound[0].frame.clone(), None, 0);
+        assert_eq!(
+            relays_of(src, &processed).len(),
+            1,
+            "short text relayed at once"
+        );
+        let announce = sender
+            .announce(0)
+            .expect("announce")
+            .outbound
+            .remove(0)
+            .frame;
+        let processed = relay.on_frame(announce, None, 1);
+        assert_eq!(
+            relays_of(src, &processed).len(),
+            1,
+            "announce relayed at once"
+        );
+        assert!(relay.held_relays.is_empty());
+
+        // Inside a hold, priority frames (ACKs) still relay at once.
+        relay.on_frame(frames[0].clone(), None, 2_000);
+        let mut priority = frames[1].clone();
+        priority.seq = 20;
+        priority.flags = Flags::from_bits(Flags::PRIORITY);
+        let processed = relay.on_frame(priority, None, 2_100);
+        let copies = relays_of(src, &processed);
+        assert_eq!(copies.len(), 1, "priority frames are never held");
+        assert_eq!(copies[0].ttl, DEFAULT_TTL - 1);
+    }
+
+    #[test]
+    fn held_relay_queue_is_bounded_and_drops_the_oldest() {
+        let (sender, _channel, frames) = resource_burst(247);
+        let src = sender.node_id();
+        let mut relay = engine(248);
+        relay.on_frame(frames[0].clone(), None, 0);
+        let manifest_seq = frames[0].seq;
+        // Distinct sequence numbers that cannot collide with the sender's own (dedup is per
+        // `(src, seq)`).
+        let first = frames[2].seq + 1_000;
+        let last = first + MAX_HELD_RELAYS as u32;
+        for seq in first..=last {
+            let frame = Frame {
+                seq,
+                ..frames[1].clone()
+            };
+            relay.on_frame(frame, None, 10);
+        }
+        assert_eq!(relay.held_relays.len(), MAX_HELD_RELAYS);
+        let released = relays_of(src, &relay.tick(RELAY_HOLD_MAX_MS + RELAY_HOLD_MS));
+        let seqs: Vec<u32> = released.iter().map(|frame| frame.seq).collect();
+        assert_eq!(seqs.len(), MAX_HELD_RELAYS);
+        assert!(
+            !seqs.contains(&manifest_seq),
+            "the oldest copy (the manifest) made room for the newest"
+        );
+        assert_eq!(seqs.last().copied(), Some(last));
+    }
+
+    #[test]
+    fn relay_hold_is_cleared_by_reset_and_pruned_when_lapsed() {
+        let (_sender, _channel, frames) = resource_burst(249);
+        let mut relay = engine(250);
+        relay.on_frame(frames[0].clone(), None, 0);
+        relay.on_frame(frames[1].clone(), None, 100);
+        assert_eq!(relay.relay_hold_until.len(), 1);
+        assert_eq!(relay.held_relays.len(), 2);
+        let src = _sender.node_id();
+        relay.reset_mesh_data();
+        assert!(relay.relay_hold_until.is_empty());
+        assert!(relay.held_relays.is_empty());
+        assert!(relays_of(src, &relay.tick(60_000)).is_empty());
+
+        let mut relay = engine(251);
+        let processed = relay.on_frame(frames[2].clone(), None, 0);
+        assert_eq!(
+            relays_of(src, &processed).len(),
+            1,
+            "no manifest: relayed at once"
+        );
+        assert!(relay.held_relays.is_empty(), "no manifest, nothing held");
+        assert!(relay.relay_hold_until.is_empty());
     }
 
     #[test]
