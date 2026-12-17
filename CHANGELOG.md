@@ -5,6 +5,51 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+Hardware-QA hardening from the 2026-12-16/17 bench sessions (RAK4631, Seeed T1000-E, Android phone;
+[report](docs/research/hw-test-2026-12-16.md) §17–§21). **No OMP/1 wire change**; golden vectors are
+byte-identical.
+
+### Fixed
+- **Firmware — nRF52 boards reset on every BLE disconnect and on a bridge handshake** (RAK4631
+  solar, T1000-E, Solar Node P1). The firmware's main loop ran on the FreeRTOS default 4 KiB stack
+  while using about 4.9 KiB; the overflow corrupted the scheduler's saved context and ended in a
+  HardFault. The loop task now gets 8 KiB. **The v1.1.0 release images carry this bug** — flash a
+  build from this revision.
+- **Long texts and pages between a bridge and a phone**, both directions. A receiver relayed a
+  sender's resource manifest at once, transmitting over the sender's next chunks and losing them, so
+  a phone's long text reached the bridge only as a manifest. Fixed on every relayer: the engine
+  holds relay copies for 3.5 s after a received manifest (core and firmware), relay copies released
+  together go out back-to-back instead of one TX gap apart (bridge and Android app), and the
+  Android app now spaces the frames it hands to the radio the way the bridge already did (2.7 s,
+  keeping the receiver's ACK windows clear, ACKs first).
+- Bridge: TX pacing on the serial radio link; relay copies of frames addressed to the bridge itself
+  are no longer echoed back.
+- Receivers acknowledge resource chunks per two-chunk batch, with a quiet-time fallback instead of
+  fixed 5 s / 10 s delays after the manifest ([PROTOCOL §9.3](docs/architecture/PROTOCOL.md)).
+- A bridge restart no longer forgets the identities of peers it has already announced with; a lost
+  identity probe is retried on a bounded schedule; the first channel text from a sender whose
+  identity is not yet known is kept for up to 30 s and delivered once the identity is learned
+  instead of being dropped.
+- Android: with a repeater nearby the app attached to whichever radio had the strongest signal; it
+  now prefers the radio it last completed a handshake with.
+
+### Added
+- Firmware: self-recovery for a radio chip that stops answering — immediate re-initialisation, a
+  deeper re-initialisation, and a device reset only after the radio ran healthy for a minute since
+  boot and at most once per 10 min; `radio_error` Events are paced to one per fault, and
+  `radio_recovered` marks the end.
+- Android: a persistent "Radio problem" card on the Radio screen while the radio reports a fault.
+- Bridge: `--serial-tx-gap` diagnostic and a log line for every frame written to a serial radio.
+
+### Known limitations (measured on the bench)
+- Two long messages started within a fraction of a second of each other can defeat each other's
+  retries, which follow the same 12 s cadence; one of them then fails after its retries. Short
+  messages are unaffected.
+- The radio self-recovery above is built and flashed but has not yet been exercised by a real
+  lock-up; on the bench the failure it targets could not be provoked on the fixed firmware.
+
 ## [1.1.0] - 2026-12-15
 
 OpenWeb completion + the user-facing documentation overhaul. 1.1.0 delivers the last v0.9 exit

@@ -19,6 +19,11 @@ No accounts. No cell towers. No cloud. Just radios, repeaters and your people.
 > use". **v1.1.0** adds opt-in OpenWeb mirroring, explicit page fetching in the web/CLI, message
 > links and the Android mesh page pipeline. Roadmap and owner gates: [docs/ROADMAP.md](docs/ROADMAP.md).
 >
+> **On `main` since v1.1.0:** the fixes from the [2026-12-16/17 hardware QA](docs/research/hw-test-2026-12-16.md)
+> — nRF52 boards no longer reset on a BLE disconnect or bridge handshake, long texts and pages
+> transfer correctly between a phone and a bridge in both directions, the phone app keeps to its own
+> radio — not yet in a tagged release; see the [CHANGELOG](CHANGELOG.md).
+>
 > **Start here:** [What it can do](docs/FEATURES.md) · [User guide](docs/guides/user-guide.md) ·
 > [Quick start](docs/QUICKSTART.md) · [Install](docs/INSTALL.md) ·
 > [Flash a radio](docs/guides/flashing.md) · [Pages](docs/guides/pages.md) ·
@@ -157,6 +162,11 @@ The v1.1.0 release carries ready-to-flash images for the four reference boards �
 full walkthrough (bootloader entry per board, browser vs CLI, first boot, recovery and integrity)
 is the **[flashing guide](docs/guides/flashing.md)**.
 
+> **Known issue in the v1.1.0 images of the three nRF52 boards (RAK4631 solar, T1000-E, Solar
+> Node P1):** the board resets every time a phone disconnects over BLE or a bridge starts talking
+> to it. Fixed on `main` (8 KiB stack for the firmware's main loop, [CHANGELOG](CHANGELOG.md));
+> until the next release, [build the firmware from source](docs/guides/flashing.md#6-build-from-source).
+
 ```sh
 # browser flasher (Chromium/Edge for WebSerial on the ESP32 board)
 cd apps/flasher && python3 -m http.server 8000     # http://localhost:8000
@@ -194,8 +204,10 @@ UF2 write. Board details: [hardware reference](docs/hardware/boards.md).
 **Android (sideload):** install the debug APK from the release with
 `adb install openmesh-v1.1.0-android-debug.apk`, then complete onboarding and pair a BLE/USB radio.
 v1.1.0 adds the Android mesh page pipeline (explicit flow-C fetch,
-on-device cache, Public Mesh catalog hints, Rust-core verification); it still lacks a bridge REST
-client, page image fetching, passive page serving and device QA. A signed release APK is
+on-device cache, Public Mesh catalog hints, Rust-core verification). Builds from `main` additionally
+prefer the radio the phone last used over the strongest nearby signal, space the frames they hand to
+the radio, and show a persistent "Radio problem" card while the radio reports a fault. The app still
+lacks a bridge REST client, page image fetching, passive page serving and device QA. A signed release APK is
 owner-gated on the Android keystore. Details: [apps/android/README.md](apps/android/README.md) ·
 [FEATURES §9](docs/FEATURES.md#9-android).
 

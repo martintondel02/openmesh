@@ -1,6 +1,6 @@
 # OpenMesh roadmap
 
-**Status:** living document · current release **v1.1.0** · last updated **2026-12-15**
+**Status:** living document · current release **v1.1.0** · last updated **2026-12-17**
 **How to read it:** shipped releases are facts; future releases are intent with measurable exit
 criteria. Dates are deliberately relative — a solo maintainer working with an AI agent team (DeepSeek
 Harness) ships in focused increments, not calendar promises.
@@ -63,8 +63,18 @@ tool (33 tools total), and a user-facing documentation overhaul: [FEATURES](FEAT
 [user guide](guides/user-guide.md), [flashing guide](guides/flashing.md),
 [field-QA plan](operations/field-qa.md) and
 [security-review packet](operations/security-review-packet.md). The tree carries **691 Rust tests**, **626 web tests**, **301 Android JVM test methods** and **75 firmware host cases (4,463 assertions)**; golden vectors are byte-identical since v0.5 and OMP/1 has no wire change.
-**Owner-gated, not claimed complete:** real-radio field QA, signed-APK keystore secrets, external
-crypto/security review of OBB/2, the identity-backup format and the mirroring fetch/sanitizer,
+**Hardware QA on the bench (2026-12-16/17, not a field report):** RAK4631 solar + Seeed T1000-E +
+one Android phone — short and long text both ways, OpenWeb page fetch, BLE disconnect/reconnect
+cycles, bridge restarts and a 30-minute soak are verified on the current `main` firmware and APK
+([report](research/hw-test-2026-12-16.md) §17–§21); the fixes it produced are on `main` and go into
+the next release. Still open from it: the radio self-recovery has not met a real lock-up, two long
+messages started at the same instant can defeat each other's retries, the phone app has no "forget
+radio" action, phone↔phone and a long soak with the phone are untested.
+
+**Owner-gated, not claimed complete:** real-radio field QA (range, repeater store-and-forward,
+Solar P1/Heltec, power budget — the bench report above covers none of these), signed-APK keystore
+secrets, external crypto/security review of OBB/2, the identity-backup format and the mirroring
+fetch/sanitizer,
 ADR-0017 device/hardware QA, and mirroring activation (off by default). Owner decisions recorded
 2026-12-15: ADR-0019 and ADR-0015 accepted, ADR-0016 design accepted with OBB/2 still default-off,
 delta metric settled as 100–800 B changed content inside a ≈1 KiB signed envelope.
@@ -212,7 +222,10 @@ icons); payload is mesh data. That is how "pretty" and "fast" coexist with LoRa 
     pending).
   - [x] Playwright e2e in CI; identity backup/export UX; release automation, version checker and
     runbook; Vite 8.
-  - [ ] real-radio field report with measured numbers and dated limitations — **owner/hardware**.
+  - [ ] real-radio field report with measured numbers and dated limitations — **owner/hardware**
+    (first step done: the 2026-12-16/17 [bench report](research/hw-test-2026-12-16.md) with one
+    phone and two boards; range, repeater store-and-forward, Solar P1/Heltec and the power budget
+    are not covered).
   - [ ] reproducible **signed** release APK — **owner keystore/secrets**.
   - [ ] external crypto/security review findings triaged and fixed — **owner/external review**;
     this also gates flipping OBB/2's default and the ADR-0015/0016/0019 acceptances.

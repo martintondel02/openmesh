@@ -525,7 +525,7 @@ is not a hidden toggle.
 | --- | --- | --- |
 | **External security audit** | No independent review of OMP/1, OBB/2, OMBK1, the update path or the mirroring sanitizer. Do not treat "encrypted" as "audited". | [security review packet](operations/security-review-packet.md) · [ROADMAP §4.4](ROADMAP.md) |
 | **Cross-session forward secrecy** | Static ECDH direct messages and shared channel keys do not ratchet. A recovered seed can decrypt old captures. | OMP/2 in [ROADMAP §5](ROADMAP.md); [ADR 0003](adr/0003-static-ecdh-then-ratchet.md) |
-| **Real-radio field report** | No dated measured range/profile/duty, media round-trip or power report from physical boards. All airtime numbers are model estimates. | [field QA plan](operations/field-qa.md) · [ROADMAP §4.4](ROADMAP.md) |
+| **Real-radio field report** | No dated measured range/profile/duty, media round-trip or power report from physical boards. All airtime numbers are model estimates. The 2026-12-16/17 [bench report](research/hw-test-2026-12-16.md) covers one phone and two boards only. | [field QA plan](operations/field-qa.md) · [ROADMAP §4.4](ROADMAP.md) |
 | **Signed release APK** | Releases carry a debug APK (and an unsigned release APK unless the keystore is configured); a verified signed release APK requires the owner's keystore secrets. | [ROADMAP §4.4](ROADMAP.md) · [apps/android/README.md](../apps/android/README.md) |
 | **OBB/2 by default** | OBB/2 is implemented behind `protocol: "v2"` or `"auto"`, but the default is `v1` until external review. | [ADR 0016](adr/0016-obb-2-trust-model.md) · [BACKBONE.md](architecture/BACKBONE.md) |
 | **Android bridge REST client, page images and page serving** | The Android page pipeline in v1.1.0 can fetch over flow C, cache, list Public Mesh catalog hints and verify. It still has no bridge REST client (no bridge-connected catalog/mirror/settings), no page image fetch/render UI, no passive page-block ingest, no serving of cached pages to peers, and peer discovery only among engine-known nodes. | [ROADMAP §4.4 v1.1](ROADMAP.md) · [pages guide](guides/pages.md) · [Android README](../apps/android/README.md) |
@@ -537,6 +537,8 @@ is not a hidden toggle.
 | **Hosted service, accounts, cloud backup** | OpenMesh is local-first by design; there is no account, recovery service or cloud sync. | [ARCHITECTURE.md](architecture/ARCHITECTURE.md) |
 | **Regular-web browsing over LoRa** | The mesh does not proxy the web; pages are small signed documents. | [ROADMAP §3](ROADMAP.md) |
 | **Room-server channel history** | The `room_server` class exists, but channel history for late joiners is not a shipped feature. | [PROTOCOL.md §10](architecture/PROTOCOL.md) |
+| **Simultaneous long messages** | Two long messages (or pages) started within a fraction of a second of each other can defeat each other's retries; one of them then fails after its retries. Short messages are unaffected. | [bench report §21.11](research/hw-test-2026-12-16.md) · [ROADMAP §7](ROADMAP.md) |
+| **Radio self-recovery, exercised** | The firmware's recovery for a radio chip that stops answering is built and flashed, but no lock-up has been provoked on the fixed firmware, so the recovery path has not run for real. | [bench report §21.5, §21.11](research/hw-test-2026-12-16.md) |
 
 ## Where the numbers come from
 

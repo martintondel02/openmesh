@@ -198,6 +198,10 @@ pio test -e native
 
 * **Update**: repeat the flash path. Your settings and identity normally survive an app-only flash;
   `--erase` (CLI) / the browser's erase prompt wipes settings and identity, so export a backup first.
+* **v1.1.0 images on the nRF52 boards reset on BLE disconnect / bridge start** (fixed on `main`,
+  [CHANGELOG](../../CHANGELOG.md)): if a RAK4631 solar, T1000-E or Solar Node P1 running the v1.1.0
+  image goes silent whenever a phone disconnects or a bridge connects, flash a build from `main`
+  ([§6](#6-build-from-source)) until a release with the fix is published.
 * **Bad flash / no boot on nRF52**: re-enter the UF2 bootloader (double-tap/double-reset above) and
   copy the image again. The bootloader itself is not overwritten by an app flash.
 * **RAK4631 without a UF2 bootloader**: use `nrfutil` with a DFU package or a J-Link/SWD probe; the
