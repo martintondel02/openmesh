@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Protocol changes are called out
 explicitly.
 
+## [Unreleased]
+
+No changes yet.
+
 ## [1.1.1] - 2026-12-17
 
 Hardware-QA hardening from the 2026-12-16/17 bench sessions (RAK4631, Seeed T1000-E, Android phone;
